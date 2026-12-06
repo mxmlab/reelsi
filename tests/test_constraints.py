@@ -144,6 +144,19 @@ def test_ci_ставит_и_аудирует_с_constraints():
     assert "--ignore-vuln" in audit[0], "в pip-audit пропали исключения --ignore-vuln"
 
 
+def test_smoke_в_ci_ставит_без_constraints():
+    """Джоба smoke идёт на Python 3.12–3.14, а constraints.txt — версии под 3.10.
+
+    С constraints под 3.14 pip собирал scipy из исходников и падал (готовых сборок закреплённых
+    версий под 3.14 нет). Строка установки smoke обязана быть без constraints.txt.
+    """
+    lines = [ln for ln in _read(CI_WORKFLOW).splitlines() if "pip install numpy scipy soundfile flask" in ln
+             and "pillow" not in ln]
+    assert len(lines) == 1, f"строка установки джобы smoke не найдена однозначно: {lines}"
+    assert "constraints.txt" not in lines[0], (
+        f"джоба smoke ставит с constraints.txt (версии под 3.10): {lines[0].strip()}")
+
+
 # --------------------------------------------------------------------------- #
 # 5. Санити
 # --------------------------------------------------------------------------- #

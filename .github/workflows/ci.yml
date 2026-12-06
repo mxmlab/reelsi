@@ -222,10 +222,13 @@ jobs:
       # sync/vad (numpy, scipy), gigaam_cut.pipeline/tune (soundfile), webui.py —
       # команда `reelsi` (flask импортируется на верхнем уровне).
       # compileall зависимостей не требует (проверяет только синтаксис).
+      # Без constraints.txt нарочно: там точные версии дерева под Python 3.10, а эта джоба идёт на
+      # 3.12–3.14. Под 3.14 готовых сборок numpy 2.2.6 и scipy 1.15.3 нет — pip собирал scipy из
+      # исходников и падал на OpenBLAS. Здесь проверяется запуск точек входа на новых Python, а не версии.
       - name: Install minimal dependencies for CLI smoke
         run: |
           python -m pip install --upgrade pip
-          pip install numpy scipy soundfile flask -c constraints.txt
+          pip install numpy scipy soundfile flask
           pip install -e . --no-deps
 
       - name: Byte-compile all modules

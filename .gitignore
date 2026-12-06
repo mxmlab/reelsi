@@ -39,6 +39,9 @@ analyze_report.txt
 blob_selftest.txt
 # профили ИИ-провайдеров — содержит API-ключи, в гит НЕЛЬЗЯ
 ai_config.json
+# копия перед переносом ключей в подключения (ai_config.json.bak-connections, у тестового
+# профиля ai_config.test.json.bak-connections) — тоже с ключами
+ai_config*.bak*
 # кэш каталога моделей (models.dev) — рядом с ai_config.json, у изолированного
 # профиля свой (models_dev.test.json)
 models_dev*.json
@@ -104,7 +107,7 @@ docs/speakers-calibration.md
 # в репозитории остаётся
 breath_model.*.json
 ui_state.test.json
-job.lock
+job.lock*
 job.test.lock
 # межпроцессный замок видеокарты (core/gpulock.py): путь = замок джоба + ".gpu"
 job.lock.gpu
@@ -127,3 +130,11 @@ _voicefx/
 # то же у изолированного профиля (REELSI_VOICEFX_DIR в webui_test.py)
 _voicefx.test/
 scratch/
+# кадры стенда калибровки эффектов (cal_fx.jsx): большие PNG, в git не нужны
+tools/fx_cal/out/
+# самообучение ступени «Голос» (VD): модели и состояние спикеров — личные; базовый набор и замки — локальные.
+# Общая модель data/voice_keep_model.json под эти маски не попадает.
+voice_keep_model.*.json
+voice_keep_state.*.json
+voice_keep_base.npz
+voice_learn.*.lock

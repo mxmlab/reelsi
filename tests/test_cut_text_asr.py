@@ -11,13 +11,13 @@
   обязательно выгружается (на Windows занятая VRAM вешает машину).
 - Субтитры пишутся в XML сразу при нарезке, но только когда настройка включена.
 """
-import contextlib
 import json
 import os
 
 import pytest
 
 from core import aicut
+from core import model_service
 from core import transcribe as transcribe_mod
 from core import terms
 from core import xml2ae
@@ -92,9 +92,8 @@ def test_set_active_cut_text_asr_rejects_ctc():
 
 @pytest.fixture
 def no_gpu(monkeypatch):
-    """Без замка GPU и без словаря; счётчик выгрузок модели."""
+    """Без словаря; счётчик выгрузок модели в этом процессе (модели здесь не грузятся — список пуст)."""
     released = []
-    monkeypatch.setattr(textpass, "gpu_lock", lambda *a, **k: contextlib.nullcontext())
     monkeypatch.setattr(terms, "fix_words", lambda words, emit=None: list(words))
     monkeypatch.setattr(transcribe_mod, "release_model", lambda: released.append(1) or True)
     return released
@@ -103,7 +102,7 @@ def no_gpu(monkeypatch):
 def test_text_pass_fixes_text_keeps_ctc_timing(monkeypatch, no_gpu):
     ctc = [{"w": "кус", "start": 1.0, "end": 1.3}]
     whisper = [{"w": "Курс,", "start": 1.02, "end": 1.33}]
-    monkeypatch.setattr(transcribe_mod, "transcribe", lambda *a, **k: whisper)
+    monkeypatch.setattr(model_service, "asr_words", lambda *a, **k: whisper)
 
     cut, sub = textpass.text_pass("x.wav", ctc, "whisper:large-v3-turbo", lambda *a, **k: None)
 
@@ -111,24 +110,37 @@ def test_text_pass_fixes_text_keeps_ctc_timing(monkeypatch, no_gpu):
     assert cut[0]["start"] == 1.0 and cut[0]["end"] == 1.3
     assert sub is not None
     assert sub[0]["w"] == "Курс,"
-    assert len(no_gpu) == 1
+    assert no_gpu == [], "в этом процессе модель Whisper не выгружаем: её здесь не грузили"
 
 
-def test_text_pass_failure_returns_ctc_and_releases_model(monkeypatch, no_gpu):
+def test_text_pass_failure_returns_ctc(monkeypatch, no_gpu):
+    """Сбой самого движка (сервис ответил ошибкой счёта) — откат к тексту CTC, нарезка идёт дальше."""
     ctc = [{"w": "кус", "start": 1.0, "end": 1.3}]
 
     def boom(*a, **k):
         raise RuntimeError("VRAM")
 
-    monkeypatch.setattr(transcribe_mod, "transcribe", boom)
+    monkeypatch.setattr(model_service, "asr_words", boom)
     seen = []
 
     cut, sub = textpass.text_pass("x.wav", ctc, "whisper:large-v3-turbo", _collect_emit(seen))
 
     assert cut is ctc
     assert sub is None
-    assert len(no_gpu) == 1
     assert any("не отработал" in s for s in seen)
+
+
+def test_text_pass_без_сервиса_ReelsiError(monkeypatch, no_gpu):
+    """Сервиса нет: второй проход не молчит и не откатывается к CTC — `ReelsiError` (запасного пути нет, 30.10)."""
+    ctc = [{"w": "кус", "start": 1.0, "end": 1.3}]
+
+    def refused(*a, **k):
+        raise model_service.ServiceUnavailable("сервис моделей не запустился")
+
+    monkeypatch.setattr(model_service, "asr_words", refused)
+    monkeypatch.setattr(transcribe_mod, "transcribe", lambda *a, **k: pytest.fail("Whisper загружен в процессе клиента"))
+    with pytest.raises(ReelsiError):
+        textpass.text_pass("x.wav", ctc, "whisper:large-v3-turbo", lambda *a, **k: None)
 
 
 # --------------------------------------------------------------------------- #
@@ -158,10 +170,12 @@ def pipe(monkeypatch, tmp_path):
     ]
     text = " ".join(w["w"] for w in ctc_words)
     monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text, ctc_words))
-    monkeypatch.setattr(pipeline, "decide_markup", lambda *a, **k: (set(range(3)), set(), "", []))
+    # Голова GigaAM идёт в сервис моделей (запасного пути нет): он отдаёт слова, как и здесь.
+    monkeypatch.setattr(model_service, "transcribe", lambda wav, head: [dict(w) for w in ctc_words])
+    monkeypatch.setattr(pipeline, "decide_markup_voted", lambda *a, **k: (set(range(3)), set(), "", []))
 
     monkeypatch.setattr(pipeline, "_silence_bounds", lambda *a, **k: [])
-    stages = {"pauses": "speech", "sense": False, "dedupe": False,
+    stages = {"voice": False, "pauses": "speech", "sense": False, "dedupe": False,
               "refine": False, "breath": False, "draft": False}
     out = str(tmp_path / "out.xml")
 
@@ -179,7 +193,9 @@ def test_pipeline_text_engine_off_writes_no_sidecar(monkeypatch, pipe):
     assert not os.path.exists(os.path.splitext(pipe["out"])[0] + ".words.json")
 
 
-def test_pipeline_text_engine_on_writes_subs_and_sidecar(monkeypatch, pipe):
+def test_pipeline_text_engine_on_writes_srcwords_without_subs(monkeypatch, pipe):
+    """Второй проход работает (разрез по его тексту), но субтитров в XML и .words.json нет:
+    решение владельца 27.10, субтитры считает шаг 2. Слова исходника пишутся для правок."""
     monkeypatch.setattr(pipeline.aicut, "cut_text_asr_engine", lambda *a, **k: "whisper:large-v3-turbo")
     sub_src = [
         {"w": "Первый,", "start": 0.0, "end": 1.0},
@@ -198,12 +214,11 @@ def test_pipeline_text_engine_on_writes_subs_and_sidecar(monkeypatch, pipe):
     pipe["run"]()
 
     assert calls == ["whisper:large-v3-turbo"]
-    sub_words = pipe["built"][0]
-    assert isinstance(sub_words, list) and sub_words
-    assert all(isinstance(x["start"], int) for x in sub_words)   # кадры при 60 fps
-    side_path = os.path.splitext(pipe["out"])[0] + ".words.json"
-    assert os.path.isfile(side_path)
-    with open(side_path, encoding="utf-8") as f:
-        side = json.load(f)
-    assert [x["w"] for x in side] == ["Первый,", "Второй.", "Третий"]
-    assert side[0]["start"] == 0.0 and side[-1]["end"] == 3.0
+    assert pipe["built"] == [None]                                # в XML субтитров нет
+    stem = os.path.splitext(pipe["out"])[0]
+    assert not os.path.exists(stem + ".words.json")
+    assert not os.path.exists(stem + ".srt")
+    with open(stem + ".srcwords.json", encoding="utf-8") as f:
+        src = json.load(f)
+    assert [x["w"] for x in src] == ["Первый,", "Второй.", "Третий"]
+    assert src[0]["start"] == 0.0 and src[-1]["end"] == 3.0

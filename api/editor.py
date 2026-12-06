@@ -478,7 +478,6 @@ def api_gen_subs() -> Response:
             from core import xmlbuild
             from core import asr_backends
             from core import sync as _sync
-            from core.gpulock import gpu_lock
             p = _ensure_project(xml)                      # сайдкар или реконструкция из XML
             cams = p["cams"]; offsets = p["offsets"]; N = len(cams)
             keep = [(float(s), float(e)) for s, e in p["keep"]]
@@ -510,13 +509,9 @@ def api_gen_subs() -> Response:
                 # Единая точка входа в плаггable ASR-бэкенды (каждый сам управляет VRAM
                 # и выгружает свою модель после транскрипции).
                 # emit — чтобы подмены по словарю терминов были видны в логе, а не молча
-                # Под замком видеокарты: распознавание идёт в ПРОЦЕССЕ сервера, а gpu_lock
-                # заведён ровно на «две модели на карте не живут». Без него субтитры
-                # поверх идущей нарезки — это Whisper и GigaAM разом: на 4 ГБ OOM, на
-                # 16 ГБ тихая деградация. Берём той же строкой, что нарезка
-                # (core/gigaam_cut/pipeline.py).
-                with gpu_lock("субтитры", emit=emit):
-                    words = asr_backends.transcribe_words(tmp, engine=subengine, emit=emit)  # [{w,start,end}] сек на cut-таймлайне
+                # Распознавание — в сервисе моделей (веса там, запасного пути нет, 30.10): слоты сервиса
+                # делят карту сами, файловый замок `gpu_lock` здесь не нужен.
+                words = asr_backends.transcribe_words(tmp, engine=subengine, emit=emit)  # [{w,start,end}] сек на cut-таймлайне
                 words_path = sidecar_path(xml, ".words.json")
                 atomic_json_dump(words_path, words, indent=1)
             finally:

@@ -8,15 +8,21 @@
 Результат кэшируется в сайдкар <стем>.head.json рядом с XML.
 """
 from __future__ import annotations
+import contextlib
+import contextvars
 import json
 import os
 import subprocess
-from typing import Any, Callable, Sequence, Mapping
+import uuid
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence, Mapping
 
-from core import fileio, roto
+if TYPE_CHECKING:  # только для аннотации hx_from_mask: numpy здесь грузится лениво
+    import numpy as np
+
+from core import fileio, model_service, roto
 from core.app_meta import wrap_emit
 from core.xml2ae.parse import Cancelled
-from core.umsg import ReelsiError
+from core.umsg import ReelsiError, umsg
 from core.applog import get_logger
 
 log = get_logger(__name__)
@@ -190,7 +196,28 @@ def _mask_head_width(m: Any, row: int, col: int) -> float:
     return (right - left + 1) / float(w)
 
 
-def track(video: str, ranges: Sequence[Any], emit: Callable[..., Any] | None = None, cancel: Callable[[], bool] | None = None, fps: int = 10, heads: bool = False) -> dict[str, Any]:
+def hx_from_mask(mask: "np.ndarray") -> float | None:
+    """Позиция головы (доля ширины) по булевой маске кадра: центр верхней полосы 12 % высоты силуэта.
+
+    Вынесено из track() в функцию, чтобы метрику головы можно было сверить с масками рото
+    без трекинга (стенд tools/bench_render_pre.py). Логика и округление — побайтово прежние:
+    на них держится формат .head.json.
+    """
+    import numpy as np
+
+    if not np.any(mask):
+        return None
+    oh, ow = mask.shape
+    ys, xs = np.where(mask)
+    top = int(ys.min())
+    stripe = (ys >= top) & (ys < top + 0.12 * oh)
+    stripe_xs = xs[stripe]
+    if len(stripe_xs) == 0:
+        return None
+    return round(float(np.mean(stripe_xs)) / ow, 4)
+
+
+def track(video: str, ranges: Sequence[Any], emit: Callable[..., Any] | None = None, cancel: Callable[[], bool] | None = None, fps: int = 10, heads: bool = False, release: bool = True, device: str | None = None) -> dict[str, Any]:
     """RVM-трекинг головы спикера по участкам исходника ranges ([(a, b), ...]).
 
     На кадр: alpha > 0.5, верхняя строка силуэта top, полоса [top, top + 0.12*h),
@@ -198,6 +225,9 @@ def track(video: str, ranges: Sequence[Any], emit: Callable[..., Any] | None = N
     Ответ: {"v": 1, "fps": 10, "w": w_src, "h": h_src, "pts": [[t_src, hx], ...]}.
     heads=True: каждая точка — [t_src, hx, heads_from_mask(маска)], в ответе "heads": True.
     Без heads ответ и формат точек прежние (на них держится кэш .head.json).
+    release=False — модель не выгружать по окончании: её делит сервис моделей между
+    параллельными вызовами, и выгрузка одного вызова выбила бы её у остальных.
+    device — устройство RVM ('cuda'|'cpu'|None = как в настройках).
     """
     emit = wrap_emit(emit)
     video = os.path.abspath(video)
@@ -220,7 +250,7 @@ def track(video: str, ranges: Sequence[Any], emit: Callable[..., Any] | None = N
     oh = int(round((h_src * 432.0 / w_src) / 2.0)) * 2
     frame_bytes = ow * oh * 3
 
-    model, dev, dtype = roto._load()
+    model, dev, dtype = roto._load(device)
     downsample_ratio = 0.5
     chunk = 8 if dev == "cuda" else 2
     pts = []
@@ -258,17 +288,7 @@ def track(video: str, ranges: Sequence[Any], emit: Callable[..., Any] | None = N
                         for t_idx in range(len(frames)):
                             mask = alphas[t_idx]
                             t_src = round(a + (frame_idx + t_idx) / float(fps), 4)
-                            if not np.any(mask):
-                                hx = None
-                            else:
-                                ys, xs = np.where(mask)
-                                top = int(ys.min())
-                                stripe = (ys >= top) & (ys < top + 0.12 * oh)
-                                stripe_xs = xs[stripe]
-                                if len(stripe_xs) == 0:
-                                    hx = None
-                                else:
-                                    hx = round(float(np.mean(stripe_xs)) / ow, 4)
+                            hx = hx_from_mask(mask)
                             if heads:
                                 pts.append([t_src, hx, heads_from_mask(mask)])
                             else:
@@ -289,12 +309,13 @@ def track(video: str, ranges: Sequence[Any], emit: Callable[..., Any] | None = N
                         except OSError:
                             pass  # поток уже закрыт
     finally:
-        try:
-            roto.release(emit=emit)
-        except ReelsiError: raise
-        except Exception as ex:
-            log.warning("RVM не выгрузился после трекинга головы: %s — "
-                        "видеопамять остаётся занятой", ex)
+        if release:
+            try:
+                roto.release(emit=emit)
+            except ReelsiError: raise
+            except Exception as ex:
+                log.warning("RVM не выгрузился после трекинга головы: %s — "
+                            "видеопамять остаётся занятой", ex)
 
     return {"v": 1, "fps": fps, "w": w_src, "h": h_src, "pts": pts, **extra}
 
@@ -334,8 +355,83 @@ def load_cached(xml_path: str | None, video: str, ranges: Sequence[Any] | None =
     return None
 
 
+def _track_via_service(video: str, merged: Sequence[tuple[float, float]], fps: int,
+                       cancel: Callable[[], bool], emit: Callable[..., Any],
+                       heads: bool = False) -> dict[str, Any]:
+    """Трек головы через сервис моделей: каждый слитый участок — отдельным вызовом, разом.
+
+    Сервис сам решает, сколько участков считать одновременно. Склейка `pts` в порядке участков
+    даёт тот же результат, что один последовательный `track()`: там рекуррентное состояние RVM
+    обнуляется на каждом участке. Сервис недоступен — `ReelsiError` с причиной: запасного пути нет
+    (решение владельца, 30.10), `track()` в процессе клиента не зовётся (он грузит RVM сюда).
+    Пустой `merged` сюда не передают: вызывающие берут пустой трек через `track()` сами.
+    `heads` — как у `track(heads=...)`: макушки в точках, для голов подкаста.
+    """
+    job = model_service.current_job() or "rvm-" + uuid.uuid4().hex[:12]
+    items = [(k, a, b) for k, (a, b) in enumerate(merged)]
+    got: dict[int, dict[str, Any]] = {}
+    reasons: list[str] = []      # причина отказа сервиса — в текст ошибки задачи
+
+    def send(item: tuple[int, float, float]) -> dict[str, Any]:
+        _k, a, b = item
+        try:
+            return model_service.rvm_head(video, [(a, b)], fps, None, job, heads=heads)
+        except model_service.ServiceUnavailable as ex:
+            reasons.append(str(ex))
+            raise
+
+    def on_done(item: tuple[int, float, float], track_res: dict[str, Any]) -> None:
+        got[item[0]] = track_res
+
+    def on_error(_item: tuple[int, float, float], ex: BaseException) -> None:
+        raise ex                       # отказ счёта — как у локального `track`: наверх
+
+    roto.fan_out_service(items, send, job=job, cancel=cancel, on_done=on_done, on_error=on_error)
+    if len(got) < len(merged):         # не все участки посчитаны: «Стоп» или сервис недоступен
+        if cancel():
+            raise Cancelled()          # «Стоп» — не «сервиса нет»: считать здесь нельзя
+        # Без причины и без «Стопа» — вызов снят веером из-за другого участка, а не «не ответил».
+        why = reasons[0] if reasons else "вызов снят, сервис моделей отказал другому участку"
+        raise ReelsiError(umsg("head_no_service",
+                               "сервис моделей не запустился: {why} — трек головы не посчитан",
+                               why=why))
+    pts: list[Any] = []
+    for k in range(len(merged)):
+        pts.extend(got[k]["pts"])
+    return {**got[0], "pts": pts}
+
+
+# Приёмник хода счёта для очереди заданий: сборка рендера ставит его на время своей сборки, а
+# трек сообщает, что считает голову ("head") и что закончил (""). Контекстная переменная, а не
+# аргумент: трек зовут и через превью, и через сборку, тащить приёмник через все сигнатуры незачем.
+# Сборка идёт в одном потоке, поэтому переменная доходит до самого счёта.
+_STEP_SINK: contextvars.ContextVar[Callable[[str], Any] | None] = contextvars.ContextVar(
+    "reelsi_head_step_sink", default=None)
+
+
+@contextlib.contextmanager
+def step_scope(sink: Callable[[str], Any] | None) -> Iterator[None]:
+    """Приёмник хода счёта на время одной сборки клипа (см. `_STEP_SINK`)."""
+    token = _STEP_SINK.set(sink)
+    try:
+        yield
+    finally:
+        _STEP_SINK.reset(token)
+
+
+def _report_step(code: str) -> None:
+    """Сообщить приёмнику ход счёта; без приёмника (подкаст, CLI) — молча."""
+    sink = _STEP_SINK.get()
+    if sink is not None:
+        sink(code)
+
+
 def load_or_track(xml_path: str | None, video: str, ranges: Sequence[Any], emit: Callable[..., Any] | None = None, cancel: Callable[[], bool] | None = None, fps: int = 10, cam: int = 1) -> dict[str, Any]:
-    """Загрузить трек из сайдкара или посчитать заново и сохранить."""
+    """Загрузить трек из сайдкара или посчитать заново и сохранить.
+
+    Ход в очередь сообщаем только при счёте: из кэша считать нечего, и подпись «считаю трекинг»
+    там врала бы. Сообщение «конец» уходит и при сбое счёта, иначе подпись осталась бы навсегда.
+    """
     emit = wrap_emit(emit)
     video = os.path.abspath(video)
     if not os.path.isfile(video):
@@ -352,7 +448,15 @@ def load_or_track(xml_path: str | None, video: str, ranges: Sequence[Any], emit:
         return cached
 
     emit(f"  · трек головы Камеры {cam} (RVM)...")
-    res = track(video, merged_ranges, emit=emit, cancel=cancel, fps=fps)
+    _report_step("head")
+    try:
+        if merged_ranges:
+            res = _track_via_service(video, merged_ranges, fps, cancel or (lambda: False), emit)
+        else:
+            # Пусто — нечего считать: `track` вернёт пустой трек раньше загрузки модели.
+            res = track(video, merged_ranges, emit=emit, cancel=cancel, fps=fps)
+    finally:
+        _report_step("")
     data = dict(res)
     data["video"] = video
     data["size"] = size

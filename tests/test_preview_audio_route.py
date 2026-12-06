@@ -147,11 +147,17 @@ def test_auto_clean_keeps_the_camera_audio(tmp_path):
     """Звук камеры — такой же кэш по файлу камеры, как прокси: авто-уборка его бережёт."""
     tdir = tmp_path / "_tmp"
     tdir.mkdir()
+    src = tmp_path / "cam.mp4"
+    src.write_bytes(b"\0" * 1024)
     pa = tdir / "pa_0123456789ab.wav"
     pa.write_bytes(b"x" * 10)
+    # звук — живой кэш только с паспортом (как его пишет build_preview_audio)
+    draftrender._write_passport(str(pa), str(src))
     junk = tdir / "junk.wav"
     junk.write_bytes(b"y" * 7)
     freed = draftrender.clean_tmp(str(tmp_path), emit=lambda *a, **k: None, proxies=False)
     assert pa.is_file(), "авто-уборка снесла звук камеры редактора"
     assert not junk.exists() and freed == 7
-    assert draftrender.proxy_size(str(tmp_path)) == 10, "звук камеры не учтён в размере кэша"
+    pp = (tdir / "pa_0123456789ab.wav.src.json").stat().st_size
+    assert draftrender.classify_tmp(str(tmp_path))["live"]["bytes"] == 10 + pp, \
+        "звук камеры не учтён в живом кэше"

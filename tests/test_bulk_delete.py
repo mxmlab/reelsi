@@ -636,18 +636,22 @@ def test_disk_prepare_disables_the_checkbox_without_free_sources():
         "исходники уходят в запросе, даже когда галка недоступна")
 
 
-def test_trash_settings_block_is_in_cut_tab_with_counter():
-    """⚙ → «Нарезка»: блок «Корзина» с «!»-справкой, счётчиком и кнопкой очистки; сводка
-    обновляется при заходе на вкладку."""
+def test_trash_settings_block_is_in_tools_tab_with_counter():
+    """⚙ → «Инструменты»: блок «Корзина» с «!»-справкой, счётчиком и кнопкой очистки, сразу под
+    «Временными файлами»; сводка обновляется при заходе на вкладку."""
     html = io.open(HTML, encoding="utf-8").read()
     js = io.open(os.path.join(ROOT, "static", "app", "10-settings.js"), encoding="utf-8").read()
+    tools = html[html.index('id="aistab_tools"'):html.index('id="aistab_cut"')]
     cut = html[html.index('id="aistab_cut"'):html.index('id="aistab_podcast"')]
-    assert 'id="trashEmptyBtn"' in cut and 'onclick="trashEmpty()"' in cut, (
-        "в ⚙ → «Нарезка» нет кнопки очистки корзины")
-    assert 'id="trashSum"' in cut, "в ⚙ → «Нарезка» нет счётчика корзины"
-    assert "Корзина" in cut and 'data-t="Удалённые клипы и подкасты' in cut, (
+    assert 'id="trashEmptyBtn"' in tools and 'onclick="trashEmpty()"' in tools, (
+        "в ⚙ → «Инструменты» нет кнопки очистки корзины")
+    assert 'id="trashSum"' in tools, "в ⚙ → «Инструменты» нет счётчика корзины"
+    assert "Корзина" in tools and 'data-t="Удалённые клипы и подкасты' in tools, (
         "блок «Корзина» без справки о дообучении")
-    assert "if(tab==='cut')trashCountLoad()" in js, "сводка корзины не обновляется при заходе"
+    assert 'id="trashEmptyBtn"' not in cut, "кнопка очистки корзины осталась во вкладке «Нарезка»"
+    assert tools.index("Временные файлы") < tools.index("Корзина") < tools.index("Экспорт"), (
+        "блок «Корзина» стоит не сразу под «Временными файлами»")
+    assert "if(tab==='tools')trashCountLoad()" in js, "сводка корзины не обновляется при заходе"
 
 
 def test_trash_request_sends_podcast_root_and_guards_empty_folders():

@@ -59,7 +59,9 @@ def test_fixture_never_reads_the_working_config(aicut_cfg):
     """Фикстура не тянет боевой ai_config.json — иначе тесты зависят от настроек машины."""
     aicut_cfg.load_ai_config()
     cfg = aicut_cfg.config.AI_CONFIG_PATH
-    assert os.path.exists(cfg) and os.path.getsize(cfg) < 200, (
+    # Порог — грубый: настоящий рабочий конфиг — это килобайты (стоки, стили, подключения),
+    # а собственный конфиг стенда — сотни байт; перенос в подключения его чуть раздувает.
+    assert os.path.exists(cfg) and os.path.getsize(cfg) < 1000, (
         "_seed_ai_config снял копию рабочего конфига — тест читает чужие настройки")
     assert aicut_cfg.resolve_image_prompt_cfg("a")["extra"] == ""
     assert aicut_cfg.resolve_image_prompt_cfg("b")["extra"] == ""

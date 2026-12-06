@@ -5,16 +5,16 @@
 Всё, что нужно ВСЕМ группам роутов и не относится ни к одной из них. Модули роутов
 импортируют отсюда `bp` и вешают на него свои @bp.route.
 
-Механика состояния задания (лог, журнал, очередь этапов, межпроцессный лок,
-разбор пользовательских ошибок) уехала в `core/jobstate.py`: она не трогает Flask и
+Механика состояния задания (лог, журнал, очередь этапов, разбор пользовательских ошибок)
+уехала в `core/jobstate.py`: она не трогает Flask и
 нужна ещё и оркестрации рендера (`core/render_job.py`). Имена перенесённого
 импортируются сюда и раздаются модулям роутов как раньше — те не правятся.
 ЭКЗЕМПЛЯРЫ состояния (JOB, LOCK, их джобы) остаются здесь: у них один владелец.
 """
-import glob, os, threading, time, traceback
-from typing import Any
+import functools, glob, os, threading, time, traceback, uuid
+from typing import Any, Callable
 
-from core import jobstate, paths
+from core import jobstate, model_service, paths
 
 # HERE — корень репозитория: личные файлы пользователя (job.lock, ui_state.json)
 # лежат там, а не в пакете. Корень считает ровно один модуль — core/paths.py,
@@ -31,7 +31,7 @@ from core.applog import get_logger
 # или подменяются в тестах — реэкспорт приводил бы к устареванию копии в api._core.
 from core.jobstate import (  # noqa: F401
     _JOURNAL_BOUND, _JOB_INTERRUPTED,
-    JOURNAL_LOCK, _cross_lock_acquire, _cross_lock_release, cross_lock_task,
+    JOURNAL_LOCK,
     item_done, item_fail, item_set, items_init, journal_bind, journal_boot,
     journal_finish, journal_interrupted, journal_touch, journal_write, kill_tree,
     log_entry, sysexit_text, task_popen_kwargs, umsg_err)
@@ -605,57 +605,69 @@ def _ai_end(ep: int, unload: bool = False) -> None:
         aicut.end_call(ep)
 
 
-# Межпроцессный лок задач (job.lock) и журнал заданий (job_state.json) переехали в
-# core/jobstate.py: их берут и роуты (через этот модуль), и оркестрация рендера.
-# Импорт и имена — в шапке файла; здесь остаётся то, что привязано к ЭКЗЕМПЛЯРАМ
-# состояния этого модуля (JOB, LOCK) — их владелец один.
+# Журнал заданий (job_state.json) переехал в core/jobstate.py: им пользуются и роуты (через
+# этот модуль), и оркестрация рендера. Импорт и имена — в шапке файла; здесь остаётся то,
+# что привязано к ЭКЗЕМПЛЯРАМ состояния этого модуля (JOB, LOCK) — их владелец один.
+# Межпроцессного лока задач больше нет (SV7b): задания не ждут друг друга, очередь за
+# ресурсом ведёт сервис ресурсов (см. «Сервис ресурсов» в docs/ARCHITECTURE.md).
 
 
 def job_finish() -> None:
-    """Джоб закончился: снять running и отпустить межпроцессный лок."""
+    """Джоб закончился: снять running. Метку задания для сервиса снимает поток задания —
+    `job_thread` держит её на всё время своего тела."""
     with LOCK:
         JOB["running"] = False
         JOB["done"] = True
     journal_finish(JOB)          # закрытая запись в журнале: «не оборвано»
-    _cross_lock_release()
 
 
-def lock_owner_text(fallback: str) -> str:
-    """Текст отказа «занято» с именем задачи, которая держит межзадачный лок.
+def job_busy_text(fallback: str) -> str:
+    """Текст отказа «JOB уже занят» — двойной клик по СВОЕМУ держателю (нарезка/сборка/черновик).
 
-    Раньше отказ был один на все случаи — «Уже выполняется другая задача — дождись
-    или смотри Логи» — и не называл ни задачи, ни места, где виден её прогресс:
-    сборка прокси превью держит тот же лок, что нарезка, но живёт в своём окне.
-    Имя владелец записывает при захвате (`cross_lock_task`), строку прогресса
-    отдаёт его подсказка. Владельца нет (старая копия интерфейса, лок снят
-    аварией) — возвращаем прежний текст: врать про незнакомую задачу хуже, чем
-    молчать о ней. Код ошибки остаётся на месте вызова — по нему интерфейс берёт
-    перевод (`ERR_<код>`), поэтому здесь только текст."""
-    owner = jobstate.cross_lock_owner()
-    if not owner:
-        return fallback
-    prog = jobstate.cross_lock_progress()
-    if prog:
-        return f"Уже выполняется: {owner} ({prog})"
-    return f"Уже выполняется: {owner} — прогресс в Логах"
+    Раньше отказ шёл и от соседней копии интерфейса («Уже выполняется: <задача>»), теперь
+    другие задания не мешают — отказ остаётся только при повторном нажатии в этом же
+    держателе, и называть задачу имеет смысл: её прогресс виден в Логах."""
+    with LOCK:
+        label = str(JOB.get("label") or "")
+    if label:
+        return f"Уже выполняется: {label} — прогресс в Логах"
+    return fallback
+
+
+def job_tag() -> str:
+    """Метка задания для сервиса ресурсов: по ней «Стоп» снимает его вызовы (`cancel_job`)."""
+    return str(JOB.get("sched_tag") or "")
+
+
+def job_thread(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Тело потока задания — в его метке (`job_tag`) и с приёмником журнала.
+
+    Метка — контекстная переменная, а новый поток стартует с ПУСТЫМ контекстом: без этой
+    обёртки вызовы сервиса из потока нарезки уходили бы без метки, и «Стоп» (`cancel_job`)
+    их не нашёл бы. Приёмник — строка «жду ресурсы» в журнал задания, когда его вызов стоит
+    в очереди сервиса. Метку берём в момент обёртки: поток создаётся сразу после job_start."""
+    tag = job_tag()
+
+    @functools.wraps(fn)     # имя цели потока — прежнее: по нему тесты и журнал видят задание
+    def _run(*args: Any, **kwargs: Any) -> Any:
+        with model_service.job_scope(tag, emit=emit):
+            return fn(*args, **kwargs)
+    return _run
 
 
 def job_start(kind: str = "", label: str = "", **extra: Any) -> bool:
     """Атомарно занять JOB (защита от двойного клика). True = заняли, False = уже идёт.
-    kind/label — структурный тип задачи для клиента (никакого сниффинга лога)."""
+    kind/label — структурный тип задачи для клиента (никакого сниффинга лога).
+
+    Межпроцессного лока нет (SV7b): задание стартует сразу, даже если рендер или другая
+    копия интерфейса уже работают. Тяжёлый вызов, которому не хватает памяти, встанет в
+    очередь сервиса ресурсов, а журнал задания скажет, что он ждёт."""
     with LOCK:
         if JOB["running"]:
             return False
         JOB.update(running=True, log=[], results=[], failed=[], done=False, cancel=False,
                    log_base=0, kind=kind, label=label, progress=None, insmoved={},
-                   items=[], stalled=False, **extra)
-    # Имя задачи — ДО захвата: владелец пишет его в файл лока, чтобы отказ назвал
-    # того, кто держит видеокарту (нарезка/сборка/черновик).
-    cross_lock_task(label or kind)
-    if not _cross_lock_acquire():          # соседний интерфейс уже что-то считает
-        with LOCK:
-            JOB["running"] = False
-        return False
+                   items=[], stalled=False, sched_tag="job-" + uuid.uuid4().hex, **extra)
     try:
         from core import aicut
         aicut.clear_cancel()   # прошлый «Стоп» не должен убивать ИИ-шаги нового джоба

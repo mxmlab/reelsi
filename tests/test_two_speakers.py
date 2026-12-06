@@ -474,7 +474,7 @@ def test_voice_profile_of_the_panel_belongs_to_the_clip(tmp_path):
     """
     script = (HARNESS + _door()
               + _funcs(PREVIEW_JS, ("vtProfileFx",))
-              + _funcs(STYLES_JS, ("pvVoicePanel",)) + VOICE_STUBS
+              + _funcs(STYLES_JS, ("speakerFresh", "speakerRefresh", "pvVoicePanel")) + VOICE_STUBS
               + _tail(r"""(async()=>{
   const out={fx:{}};
   out.fx.a=vtProfileFx({xml:CLIPS[0].xml});

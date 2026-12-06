@@ -26,17 +26,18 @@ CLI:  python insertlib.py scan <dir1> <dir2> ...
       python insertlib.py import <since YYYY-MM-DD> <dest> <src1> [src2 ...]
       python insertlib.py stats
 """
-import base64, gc, os, re, json, math, threading, time
+import base64, os, re, json, math, queue, threading, time
 from collections import Counter
 from typing import Any, Callable, Sequence, cast
 import numpy as np
 from core.fileio import atomic_bytes_write, atomic_json_dump, quarantine_unreadable
 from core.media import probe_duration
 
-from core import device, embedder, model_service, paths, rembg_run
+from core import embedder, model_service, paths
 from core.clipstore import TRASH_DIR
 from core.app_meta import env, console_emit, wrap_emit
-from core.umsg import ReelsiError, cli_error
+from core.umsg import ReelsiError, cli_error, umsg
+from core.xml2ae.parse import Cancelled
 from core.applog import get_logger
 
 log = get_logger(__name__)
@@ -350,6 +351,7 @@ def _emb_call(fn: Callable[[], list[list[float]]], n: int) -> list[list[float]] 
     try:
         vecs = fn()
     except ReelsiError: raise
+    except Cancelled: raise          # «Стоп» — не отказ эмбеддера: тихо уйти на токены нельзя
     except Exception as e:
         log.warning("эмбеддинги не получены (%s) — поиск по вставкам без векторов", e)
         return None
@@ -1157,79 +1159,11 @@ def _save(data: dict[str, Any]) -> None:
         _CACHE["N"] = 0
 
 
-_RB_SESSION = None                                       # сессия rembg (модель грузится 1 раз на модель)
-_RB_SESSION_NAME = None                                  # имя модели, под которую создана сессия
-_RB_RUN_LOCK = threading.Lock()                          # прогоны фона по одному — как `model_service._rembg_run_lock`
-_RB_LOCK = threading.Lock()                              # создание сессии — под локом
 # Метка модели в PNG-вырезке (tEXt). По ней кэш <стем>.nobg.png различает модели: имя
 # файла оставляем прежним (его читают интерфейс и список базы), а смена модели в
 # настройках пересчитывает кэш, а не отдаёт прошлую вырезку. Кэш без метки — u2net:
 # до выбора модели была только она, такие кэши не пересчитываем.
 REMBG_TAG = "reelsi_rembg_model"
-
-# Простой сессии фона — и на видеокарте, и на процессоре: сессия на видеокарте занимает
-# ~10 ГБ VRAM (замер — в докстринге `core/rembg_run.py`), а на Windows переполнение VRAM
-# вешает машину (правило проекта: держать запас). Поэтому простой дольше `rembg_run.IDLE_S`
-# выгружает сессию; следующая очистка откроет её заново и снова спросит видеокарту.
-_RB_SESSION_GPU = False                                  # сессия открыта на видеокарте, а не на процессоре
-_RB_IDLE_TIMER: threading.Timer | None = None            # таймер выгрузки сессии по простою
-_RB_IDLE_GEN = 0                                         # поколение таймера: сработавший устаревший молчит
-
-
-def _rb_arm_idle_timer() -> None:
-    """Перезапустить таймер выгрузки сессии по простою. Вызывать под `_RB_LOCK`.
-    Старый таймер отменяем; поколение отсекает его, если он уже сработал и ждёт лок."""
-    global _RB_IDLE_TIMER, _RB_IDLE_GEN
-    _RB_IDLE_GEN += 1
-    if _RB_IDLE_TIMER is not None:
-        _RB_IDLE_TIMER.cancel()
-    timer = threading.Timer(rembg_run.IDLE_S, _rb_idle_unload, args=(_RB_IDLE_GEN,))
-    timer.daemon = True
-    _RB_IDLE_TIMER = timer
-    timer.start()
-
-
-def _rb_idle_unload(gen: int) -> None:
-    """Выгрузить сессию фона после простоя (с видеокарты — чтобы отдать VRAM). Сработавший таймер
-    устаревшего поколения (вызов успел перезапустить таймер, пока он ждал лок) ничего не делает."""
-    global _RB_SESSION, _RB_SESSION_NAME, _RB_SESSION_GPU, _RB_IDLE_TIMER
-    with _RB_LOCK:
-        if gen != _RB_IDLE_GEN:
-            return
-        _RB_IDLE_TIMER = None
-        _RB_SESSION = None
-        _RB_SESSION_NAME = None
-        _RB_SESSION_GPU = False
-        gc.collect()
-
-
-def _rb_local_png(img_bytes: bytes, name: str, emit: Any) -> bytes:
-    """Снять фон в ЭТОМ процессе — запасной путь, когда сервиса моделей нет.
-
-    Сессия держится здесь же (кэш `_RB_SESSION`), простой выгружает её по `rembg_run.IDLE_S`.
-    Открытие сессии — в `rembg_run.open_session`: одно правило и для этого пути, и для сервиса.
-
-    Открытие и прогон — под `_RB_RUN_LOCK`, по одному на процесс. Замер на железе: один прогон
-    BiRefNet берёт ~8.5–9 ГБ арены, два разом в потолок 10 ГиБ не помещаются (падают «Available
-    memory … smaller than requested»). Открытие второй модели при идущем прогоне — то же
-    переполнение, поэтому открываем под тем же замком. `_RB_LOCK` — только на подмену сессии.
-    """
-    global _RB_SESSION, _RB_SESSION_NAME, _RB_SESSION_GPU
-    with _RB_RUN_LOCK:
-        with _RB_LOCK:                                   # одна сессия на модель
-            if _RB_SESSION is None or _RB_SESSION_NAME != name:
-                _RB_SESSION = None                       # старую отпускаем до загрузки новой
-                # Устройство то же, что у сервиса моделей («Где считать модели»). Свободную VRAM
-                # меряем только когда на видеокарту и правда идём: nvidia-smi — отдельный процесс.
-                want_gpu = model_service._service_device() != "cpu"
-                free = device.nvidia_free_mib() if want_gpu else None
-                _RB_SESSION, _RB_SESSION_GPU, why = rembg_run.open_session(name, want_gpu, free)
-                _RB_SESSION_NAME = name
-                if why:
-                    emit("  фон снимается процессором: {why}", why=why)
-            session = _RB_SESSION
-            _rb_arm_idle_timer()                         # простой у любой сессии: и у процессорной тоже
-        return rembg_run.predict(session, img_bytes)
 
 
 def remove_bg(img_bytes: bytes, trim: bool = True, emit: Any = None) -> bytes:
@@ -1245,18 +1179,17 @@ def remove_bg(img_bytes: bytes, trim: bool = True, emit: Any = None) -> bytes:
     from core import aicut                               # ленивый: aicut тянет настройки ИИ, ядру вставок не нужны
     name = aicut.rembg_model()
     try:
-        # Сервис моделей первым: одна копия модели на машину, сверка VRAM, выгрузка по простою.
-        got: dict[str, Any] | None = model_service.remove_bg(img_bytes, name)
-    except model_service.ServiceUnavailable:
-        # Сервиса нет (не поднялся, не ответил) — считаем здесь. Отказ живого сервиса — `ReelsiError`,
-        # сюда он не попадает: вторая копия модели рядом с занятой картой хуже ошибки.
-        got = None
-    if got is None:
-        raw = _rb_local_png(img_bytes, name, emit)
-    else:
-        if got["note"]:                                  # сервис открыл сессию процессором — та же строка в журнал
-            emit("  фон снимается процессором: {why}", why=got["note"])
-        raw = got["png"]
+        # Веса грузит только сервис моделей: одна копия на машину, сверка VRAM, выгрузка по простою.
+        got: dict[str, Any] = model_service.remove_bg(img_bytes, name)
+    except model_service.ServiceUnavailable as ex:
+        # Запасного пути нет (решение владельца, 30.10): сервиса нет — фон не снимаем, задача падает.
+        # Модель здесь не грузим: её копия рядом с занятой картой вешала машину.
+        raise ReelsiError(umsg("bg_no_service",
+                               "сервис моделей не запустился: {why} — фон не снят",
+                               why=str(ex))) from ex
+    if got["note"]:                                      # сервис открыл сессию процессором — та же строка в журнал
+        emit("  фон снимается процессором: {why}", why=got["note"])
+    raw = got["png"]
     from PIL import Image
     from PIL.PngImagePlugin import PngInfo
     im = Image.open(io.BytesIO(raw)).convert("RGBA")
@@ -1287,7 +1220,153 @@ def _nobg_model(path: str) -> str:
         return ""
 
 
-def nobg_path(media: str, emit: Any = None) -> str:
+# --- Снятие фона в фоне: план сцены для превью не ждёт сервис моделей ---
+# Превью шага 2/3 (/api/scene) строит план сцены. Карта занята нарезкой, очередь сервиса
+# длинная — синхронное снятие держало план минутами, и превью показывало вставки без
+# стиля. Поэтому `wait=False`: нет свежего кэша — задача уходит в ОДИН фоновый поток, а
+# вставка идёт с исходником до готовности (план помечает её nobg_pending, фронт
+# перезапрашивает план). Сбой фонового снятия запоминается по пути и mtime исходника:
+# без этого превью опрашивало бы сбойный файл вечно. Сбой не роняет поток: ReelsiError
+# сервиса (он бросает remove_bg при недоступном сервисе) — тоже просто сбой.
+_NOBG_LOCK = threading.Lock()
+_NOBG_Q: "queue.Queue[str]" = queue.Queue()
+_NOBG_BUSY: dict[str, threading.Event] = {}      # исходник -> событие «кэш готов или сбой»; есть, пока в очереди или в работе
+_NOBG_FAILED: dict[str, float] = {}              # исходник -> mtime, на котором снятие упало
+_NOBG_THREAD: threading.Thread | None = None
+
+
+def _nobg_dst(p: str) -> str:
+    """Кэш рядом с исходником: <папка>/<имя>.<расш>.nobg.png."""
+    return os.path.join(os.path.dirname(p), os.path.basename(p) + ".nobg.png")
+
+
+def _nobg_fresh(p: str, dst: str) -> bool:
+    """Кэш есть, НОВЕЕ исходника и сделан выбранной моделью (см. REMBG_TAG)."""
+    from core import aicut
+    try:
+        return (os.path.isfile(dst) and os.path.getmtime(dst) >= os.path.getmtime(p)
+                and _nobg_model(dst) == aicut.rembg_model())
+    except OSError:
+        return False                                     # mtime не прочитался — считаем заново
+
+
+def _nobg_failed_now(p: str) -> bool:
+    """Снятие на этом исходнике уже падало, и он с тех пор не менялся — повторно не ставим."""
+    mt = _NOBG_FAILED.get(p)
+    if mt is None:
+        return False
+    try:
+        return os.path.getmtime(p) == mt
+    except OSError:
+        return False
+
+
+def _nobg_build(p: str, dst: str, emit: Any) -> bool:
+    """Снять фон у одной картинки и записать кэш. False — фон не снят, вставка идёт как есть."""
+    try:
+        with open(p, "rb") as f:
+            data = f.read()
+        try:
+            # SystemExit отдельно и ТОЛЬКО тут: без пакета rembg/onnxruntime remove_bg
+            # не бросает исключение, а выходит из процесса — сборка со вставкой «на
+            # подложке» падала целиком вместо отката на исходник. ReelsiError — сервис
+            # моделей недоступен (OP): тоже откат на исходник, а не падение потока.
+            out = remove_bg(data, trim=True, emit=emit)
+        except (ReelsiError, SystemExit) as e:
+            emit("  фон у {name} не убран ({err}) — вставка как есть",
+                 name=os.path.basename(p), err=e)
+            return False
+        atomic_bytes_write(dst, out)                     # «Стоп»/сбой не оставит обгрызок кэша
+    except ReelsiError: raise
+    except Cancelled: raise                              # «Стоп» — сборка стоит, а не берёт исходник
+    except Exception as e:
+        emit("  фон у {name} не убран ({err}) — вставка как есть",
+             name=os.path.basename(p), err=e)
+        return False
+    return True
+
+
+def _bg_emit(line: str = "", /, **vars: Any) -> None:
+    """Журнал фонового снятия: пишущий запрос к этому моменту давно ушёл — строки в журнал сервера."""
+    log.info("%s", line.format(**vars) if vars else line)
+
+
+def _nobg_worker() -> None:
+    """Единственный фоновый поток снятия фона. Не умирает от сбоя одного файла: сбой
+    запоминается (путь + mtime) и очередь идёт дальше."""
+    while True:
+        p = _NOBG_Q.get()
+        dst = _nobg_dst(p)
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            mt = -1.0
+        ok = False
+        try:
+            ok = _nobg_build(p, dst, _bg_emit)
+        except BaseException as e:                       # поток не должен умереть из-за одного файла
+            log.warning("фоновое снятие фона у %s не вышло: %s", p, e)
+        finally:
+            with _NOBG_LOCK:
+                ev = _NOBG_BUSY.pop(p, None)
+                if ok:
+                    _NOBG_FAILED.pop(p, None)
+                else:
+                    _NOBG_FAILED[p] = mt
+            if ev is not None:
+                ev.set()
+            _NOBG_Q.task_done()
+
+
+def _nobg_enqueue(p: str) -> None:
+    """Под _NOBG_LOCK: поставить снятие в очередь единственного фонового потока (поднимается лениво)."""
+    global _NOBG_THREAD
+    _NOBG_BUSY[p] = threading.Event()
+    _NOBG_Q.put(p)
+    if _NOBG_THREAD is None or not _NOBG_THREAD.is_alive():
+        _NOBG_THREAD = threading.Thread(target=_nobg_worker, name="reelsi-nobg", daemon=True)
+        _NOBG_THREAD.start()
+
+
+def nobg_request(media: str, emit: Any = None, wait: bool = True) -> tuple[str, bool]:
+    """(путь, pending): путь как у nobg_path; pending — фон ещё снимается в фоне.
+
+    wait=True — прежнее поведение: кэш берётся или снимается здесь же (сборка .jsx,
+    предрасчёт). Если тот же файл уже снимается в фоне, ждём его событие, а не запускаем
+    вторую копию (сервис моделей — одна на машину).
+    wait=False — превью: не ждём. Свежий кэш — его путь. Иначе задача в фоновой очереди
+    (один раз на файл), а путь — исходный, pending=True: план помечает вставку
+    `nobg_pending`. Сбой по этому исходнику (и его mtime) повторно не ставится: pending=False.
+    """
+    emit = wrap_emit(emit)
+    p = os.path.abspath(media or "")
+    if not p:
+        return media, False
+    if os.path.basename(p).lower().endswith(".nobg.png"):
+        return media, False
+    if _media_kind(p) != "photo":
+        return media, False
+    dst = _nobg_dst(p)
+    if _nobg_fresh(p, dst):
+        return dst, False
+    if not wait:
+        with _NOBG_LOCK:
+            if p in _NOBG_BUSY:
+                return media, True
+            if not os.path.isfile(p) or _nobg_failed_now(p):
+                return media, False
+            _nobg_enqueue(p)
+        return media, True
+    with _NOBG_LOCK:
+        ev = _NOBG_BUSY.get(p)
+    if ev is not None:
+        ev.wait()                                        # фон уже снимается в фоне — ждём его, вторую копию не зовём
+        if _nobg_fresh(p, dst):
+            return dst, False
+    return (dst if _nobg_build(p, dst, emit) else media), False
+
+
+def nobg_path(media: str, emit: Any = None, wait: bool = True) -> str:
     """Путь к PNG с уже снятым фоном РЯДОМ с исходником: <папка>/<стем>.<расш>.nobg.png.
 
     Галка стиля «без фона»: и сборка (.jsx), и предпросмотр (/api/media?nobg=1)
@@ -1298,43 +1377,9 @@ def nobg_path(media: str, emit: Any = None) -> str:
     иначе на экране осталась бы прошлая картинка. Кэш сделан ДРУГОЙ моделью, чем выбрана
     в настройках, — тоже считаем заново (см. REMBG_TAG). Не картинка (видео) или rembg
     упал — возвращаем ИСХОДНЫЙ путь: вставка с фоном лучше пропавшей.
+    wait=False — не ждать снятия (см. nobg_request): пока фон снимается, путь исходный.
     """
-    emit = wrap_emit(emit)
-    p = os.path.abspath(media or "")
-    if not p:
-        return media
-    if os.path.basename(p).lower().endswith(".nobg.png"):
-        return media
-    if _media_kind(p) != "photo":
-        return media
-    dst = os.path.join(os.path.dirname(p),
-                       os.path.basename(p) + ".nobg.png")
-    from core import aicut
-    try:
-        if (os.path.isfile(dst) and os.path.getmtime(dst) >= os.path.getmtime(p)
-                and _nobg_model(dst) == aicut.rembg_model()):
-            return dst
-    except OSError:
-        pass                                             # mtime не прочитался — считаем заново
-    try:
-        with open(p, "rb") as f:
-            data = f.read()
-        try:
-            # SystemExit отдельно и ТОЛЬКО тут: без пакета rembg/onnxruntime remove_bg
-            # не бросает исключение, а выходит из процесса — сборка со вставкой «на
-            # подложке» падала целиком вместо отката на исходник.
-            out = remove_bg(data, trim=True, emit=emit)
-        except (ReelsiError, SystemExit) as e:
-            emit("  фон у {name} не убран ({err}) — вставка как есть",
-                 name=os.path.basename(p), err=e)
-            return media
-        atomic_bytes_write(dst, out)                     # «Стоп»/сбой не оставит обгрызок кэша
-    except ReelsiError: raise
-    except Exception as e:
-        emit("  фон у {name} не убран ({err}) — вставка как есть",
-             name=os.path.basename(p), err=e)
-        return media
-    return dst
+    return nobg_request(media, emit=emit, wait=wait)[0]
 
 
 # --- Что читает After Effects. ЕДИНСТВЕННОЕ место: verify_jsx.py импортирует эти три

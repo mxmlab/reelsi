@@ -30,8 +30,9 @@ from core import device as _device
 
 from . import catalog
 from .config import (GLITCH_GLOW_MODES, OMNI_LOCAL, OMNI_LOCAL_ENGINES, REASONING_LEVELS,
-                     STEP_REASONING_DEFAULT, normalize_base_url, parse_headers_text,
-                     step_profile, unmask_ai_key, unmask_headers)
+                     STEP_REASONING_DEFAULT, _conn_fields, _prov, normalize_base_url,
+                     parse_headers_text, step_profile, unmask_ai_key, unmask_headers,
+                     unmask_key_value)
 from .images import IMAGE_OFF, REMBG_MODELS
 from .video import VIDEO_OFF, video_caps, video_model_cfg
 
@@ -85,7 +86,7 @@ def set_reasoning_step(cfg: dict[str, Any], d: dict[str, Any]) -> None:
     if not valid:
         prof = step_profile(step)
         pp = (cfg.get("profiles") or {}).get(prof) or {}
-        valid = catalog.valid_level(pp.get("provider"), pp.get("model"), lvl)
+        valid = catalog.valid_level(_prov(cfg, pp), pp.get("model"), lvl)
     if not valid:
         raise ReelsiError(umsg("unknown_reasoning_level", f"Неизвестный уровень «{lvl}»",
                               lvl=lvl))
@@ -112,6 +113,44 @@ def set_step_profile(cfg: dict[str, Any], d: dict[str, Any]) -> None:
         sp[step] = name
     else:
         sp.pop(step, None)          # сброс на общий active
+
+
+def _step_profile_name(cfg: dict[str, Any], base: str, conn: str) -> str:
+    """Свободное имя профиля для шага: «gemini-3.8-flash», при занятом — « (<подключение>)»,
+    затем « 2», « 3». Чужое имя не перезаписываем никогда."""
+    profiles = cfg.get("profiles") or {}
+    if base not in profiles:
+        return base
+    name = f"{base} ({conn})"
+    i = 2
+    while name in profiles:
+        name, i = f"{base} ({conn}) {i}", i + 1
+    return name
+
+
+def set_step_model(cfg: dict[str, Any], d: dict[str, Any]) -> None:
+    """Модель шага выбирается ПРЯМО из списка провайдера (подключение + модель): профиль
+    заводится сам. Есть профиль с тем же подключением и моделью — переиспользуем его;
+    нет — создаём `<последняя часть id модели>` и привязываем шаг к нему. Чужие профили
+    (их могут делить другие шаги, картинки, видео, omni) не меняются никогда."""
+    step, conn = _s(d, "step"), _s(d, "connection").strip()
+    model = _s(d, "model").strip()
+    if step not in STEP_REASONING_DEFAULT:
+        raise ReelsiError(umsg("unknown_step", f"Неизвестный шаг «{step}»", step=step))
+    if not conn or conn not in (cfg.get("connections") or {}):
+        raise ReelsiError(umsg("no_connection",
+            f"Подключение «{conn}» не найдено — выбери его в ⚙ «Подключения»", conn=conn))
+    if not model:
+        raise ReelsiError(umsg("empty_model", "Не выбрана модель"))
+    profiles = cfg.setdefault("profiles", {})
+    found = next((n for n, p in profiles.items()
+                  if isinstance(p, dict) and p.get("connection") == conn
+                  and p.get("model") == model), None)
+    if found is None:
+        base = model.rsplit("/", 1)[-1].strip() or model
+        found = _step_profile_name(cfg, base, conn)
+        profiles[found] = {"connection": conn, "model": model}
+    cfg.setdefault("step_profiles", {})[step] = found
 
 
 def set_model_device(cfg: dict[str, Any], d: dict[str, Any]) -> None:
@@ -162,6 +201,59 @@ def set_step_concurrency(cfg: dict[str, Any], d: dict[str, Any]) -> None:
     cfg.setdefault("step_concurrency_override", {})[step] = val
 
 
+def set_cut_votes(cfg: dict[str, Any], d: dict[str, Any]) -> None:
+    """Прогонов решения нарезки: 1 (выключено), 2 или 3 — голосование большинством.
+
+    Настройка МАШИННАЯ: она про этот конфиг, а не про ролик. Пусто и 1 — убрать ключ,
+    как с переопределением шага: умолчание «один прогон» в файле не хранится.
+    Всё прочее — отказ: иначе `cut_votes()` молча вернул бы 1, а настройка бы врала.
+    """
+    raw = d.get("value")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        cfg.pop("cut_votes", None)
+        return
+    # bool — не число: True прошёл бы как 1 и молча снял бы голосование
+    if isinstance(raw, bool):
+        raise ReelsiError(umsg("cut_votes_invalid", "Прогонов решения: 1, 2 или 3"))
+    try:
+        val = int(raw if isinstance(raw, int) else str(raw).strip())
+    except (ValueError, TypeError):
+        raise ReelsiError(umsg("cut_votes_invalid", "Прогонов решения: 1, 2 или 3"))
+    if val not in (1, 2, 3):
+        raise ReelsiError(umsg("cut_votes_invalid", "Прогонов решения: 1, 2 или 3"))
+    if val == 1:
+        cfg.pop("cut_votes", None)
+        return
+    cfg["cut_votes"] = val
+
+
+def set_cut_audio_tags(cfg: dict[str, Any], d: dict[str, Any]) -> None:
+    """Слушать звук при решении нарезки: True (умолчание, ключ убираем) или False.
+
+    Только настоящий bool: строка «false» или 0 молча выключили бы метки, поэтому отказ.
+    """
+    raw = d.get("value")
+    if not isinstance(raw, bool):
+        raise ReelsiError(umsg("cut_audio_tags_invalid", "Слушать звук при решении: вкл или выкл"))
+    if raw:
+        cfg.pop("cut_audio_tags", None)
+        return
+    cfg["cut_audio_tags"] = False
+
+
+def set_cut_path(cfg: dict[str, Any], d: dict[str, Any]) -> None:
+    """Путь решения нарезки: "text" или "audio" — оба пишутся в ключ ЯВНО.
+
+    Умолчание теперь «звук», и отсутствие ключа значит «по умолчанию», а не «текст»;
+    явный выбор отличается от умолчания (см. `cut_path_effective`), поэтому ключ не убираем.
+    Строго одно из двух: опечатка не должна молча выбрать путь, который шлёт ролик провайдеру.
+    """
+    raw = d.get("value")
+    if not isinstance(raw, str) or raw not in ("text", "audio"):
+        raise ReelsiError(umsg("cut_path_invalid", "Путь решения нарезки: текст или звук"))
+    cfg["cut_path"] = raw
+
+
 def set_active(cfg: dict[str, Any], d: dict[str, Any]) -> None:
     """Общий активный профиль: модель по умолчанию для всех шагов."""
     name = _s(d, "name")
@@ -177,7 +269,8 @@ def set_active_omni(cfg: dict[str, Any], d: dict[str, Any]) -> None:
     if name not in OMNI_LOCAL_ENGINES:      # локальные движки (qwen/gigaam) — ок
         if name not in cfg["profiles"]:
             raise ReelsiError(umsg("no_profile", f"Нет профиля «{name}»", name=name))
-        prof = cfg["profiles"][name]
+        # провайдер — из подключения профиля (ключ и адрес живут там, а не в профиле)
+        prof = _conn_fields(cfg, cfg["profiles"][name], name=name)
         if (prof.get("provider") or "") == "anthropic":
             raise ReelsiError(umsg("claude_no_audio",
                 "Claude API не принимает аудио — выбери аудио-модель "
@@ -249,7 +342,7 @@ def set_active_image(cfg: dict[str, Any], d: dict[str, Any]) -> None:
     if name != IMAGE_OFF:
         if name not in cfg["profiles"]:
             raise ReelsiError(umsg("no_profile", f"Нет профиля «{name}»", name=name))
-        if (cfg["profiles"][name].get("provider") or "") in ("anthropic", "lmstudio"):
+        if (_prov(cfg, cfg["profiles"][name]) or "") in ("anthropic", "lmstudio"):
             raise ReelsiError(umsg("provider_no_images",
                 "Этот провайдер не генерит картинки — нужен "
                 "OpenRouter/OpenAI-совместимый с image-моделью", provider=name))
@@ -263,7 +356,7 @@ def set_active_video(cfg: dict[str, Any], d: dict[str, Any]) -> None:
     if name != VIDEO_OFF:
         if name not in cfg["profiles"]:
             raise ReelsiError(umsg("no_profile", f"Нет профиля «{name}»", name=name))
-        if (cfg["profiles"][name].get("provider") or "") in ("anthropic", "lmstudio"):
+        if (_prov(cfg, cfg["profiles"][name]) or "") in ("anthropic", "lmstudio"):
             raise ReelsiError(umsg("provider_no_video",
                 "Этот провайдер не генерит видео — нужен "
                 "OpenRouter/совместимый с видео-моделью", provider=name))
@@ -379,8 +472,133 @@ def set_video_encoder(cfg: dict[str, Any], d: dict[str, Any]) -> None:
     draftrender.reset_cache()
 
 
+def _rename_profile(cfg: dict[str, Any], old_name: str | None, name: str) -> None:
+    """Переименование профиля: привязки к старому имени переезжают на новое. Без этого
+    переименованный профиль молча отключал бы генерацию картинки/видео и шаги."""
+    if old_name and old_name != name and old_name in cfg["profiles"]:
+        del cfg["profiles"][old_name]          # переименование
+        if cfg.get("active") == old_name:
+            cfg["active"] = name
+        # активные привязки к старому имени переезжают на новое (без этого
+        # переименованный профиль молча отключал генерацию картинки/видео)
+        for k in ("active_omni", "active_image", "active_video"):
+            if cfg.get(k) == old_name:
+                cfg[k] = name
+        # пошаговые привязки к старому имени переезжают на новое
+        sp = cfg.get("step_profiles") or {}
+        for k, v in list(sp.items()):
+            if v == old_name:
+                sp[k] = name
+
+
+def _parse_concurrency(raw_c: Any) -> int | None:
+    """Поле «одновременных запросов» профиля/подключения: пусто -> None, иначе 1..16."""
+    if raw_c is None or (isinstance(raw_c, str) and raw_c.strip() == ""):
+        return None
+    if isinstance(raw_c, bool):
+        raise ReelsiError(umsg("bad_concurrency", "Одновременных запросов: число от 1 до 16"))
+    try:
+        c_val = int(raw_c if isinstance(raw_c, int) else str(raw_c).strip())
+        if 1 <= c_val <= 16:
+            return c_val
+        raise ValueError()
+    except (ValueError, TypeError):
+        raise ReelsiError(umsg("bad_concurrency", "Одновременных запросов: число от 1 до 16"))
+
+
 def save_profile(cfg: dict[str, Any], d: dict[str, Any]) -> None:
-    """Профиль из формы: провайдер, адрес, ключ, модель, свои заголовки.
+    """Профиль: подключение + модель (новый формат) или старая форма «провайдер, адрес,
+    ключ» (без `connection`, для старых клиентов). Новый формат — основной путь: ключ
+    живёт в подключении, профиль его не хранит."""
+    p = d.get("profile")
+    conn_name = _s(p, "connection").strip() if isinstance(p, dict) else ""
+    if not conn_name:
+        _save_profile_legacy(cfg, d)
+        return
+    name = _s(d, "name").strip()
+    if not name:
+        raise ReelsiError(umsg("empty_profile_name", "Пустое имя профиля"))
+    conns = cfg.get("connections") or {}
+    if conn_name not in conns:
+        raise ReelsiError(umsg("no_connection",
+            f"Подключение «{conn_name}» не найдено — выбери его в ⚙ «Подключения»",
+            conn=conn_name))
+    old_name = _s(d, "old_name") or None
+    old = cfg["profiles"].get(old_name or name) or {}
+    newp: dict[str, Any] = {"connection": conn_name, "model": _s(p, "model").strip()}
+    c_val = _parse_concurrency((p or {}).get("concurrency"))
+    if c_val is not None:
+        newp["concurrency"] = c_val
+    # «Ум» в профиле не редактируется (переехал на страницы), но старое значение не затираем
+    if old.get("reasoning"):
+        newp["reasoning"] = old["reasoning"]
+    _rename_profile(cfg, old_name, name)
+    cfg["profiles"][name] = newp
+    if d.get("set_active") or cfg.get("active") not in cfg["profiles"]:
+        cfg["active"] = name
+
+
+def save_connection(cfg: dict[str, Any], d: dict[str, Any]) -> None:
+    """Подключение из формы: провайдер, адрес, ключ, свои заголовки. Ключ вводится один раз.
+
+    Ключ-маска «•••…» значит «ключ не менял», но адрес и провайдер приходят из тела: как и
+    у профиля, сохранённый ключ к чужому адресу не подставляется (`key_mask_address_changed`).
+    Переименование переводит на новое имя все профили, которые ссылались на старое."""
+    name = _s(d, "name").strip()
+    if not name:
+        raise ReelsiError(umsg("empty_connection_name", "Пустое имя подключения"))
+    c = d.get("connection")
+    if not isinstance(c, dict):
+        raise ReelsiError(umsg("bad_connection", "Поле connection должно быть объектом"))
+    old_name = _s(d, "old_name") or None
+    conns: dict[str, Any] = cfg.setdefault("connections", {})
+    saved = conns.get(old_name or name) or {}
+    provider = _s(c, "provider") or "lmstudio"
+    base_url = normalize_base_url(_s(c, "base_url"))
+    saved_url = normalize_base_url(_s(saved, "base_url"))
+    key_in = _s(c, "api_key").strip()
+    if (key_in.startswith("•••") and saved
+            and (base_url != saved_url or provider != (saved.get("provider") or "lmstudio"))):
+        raise ReelsiError(umsg("key_mask_address_changed",
+            "Сменился адрес или провайдер — введи ключ заново: сохранённый ключ "
+            "к новому адресу не подставляется"))
+    newc: dict[str, Any] = {"provider": provider, "base_url": base_url,
+                            "api_key": unmask_key_value(key_in, saved.get("api_key"))}
+    hdrs = (c.get("headers") if isinstance(c.get("headers"), dict)
+            else parse_headers_text(_s(c, "headers_text")))
+    if hdrs:
+        newc["headers"] = unmask_headers(hdrs, saved.get("headers"))
+    if old_name and old_name != name and old_name in conns:
+        if name in conns:
+            raise ReelsiError(umsg("connection_exists",
+                f"Подключение «{name}» уже есть — выбери другое имя", name=name))
+        del conns[old_name]                    # переименование: профили переезжают
+        for p in (cfg.get("profiles") or {}).values():
+            if isinstance(p, dict) and p.get("connection") == old_name:
+                p["connection"] = name
+    conns[name] = newc
+
+
+def delete_connection(cfg: dict[str, Any], d: dict[str, Any]) -> None:
+    """Удаление подключения. Занятое профилями не удаляем: иначе они молча остались бы
+    без адреса и ключа — сначала пусть перейдут на другое подключение."""
+    name = _s(d, "name")
+    conns = cfg.get("connections") or {}
+    if name not in conns:
+        raise ReelsiError(umsg("no_connection",
+            f"Подключение «{name}» не найдено — выбери его в ⚙ «Подключения»", conn=name))
+    users = [n for n, p in (cfg.get("profiles") or {}).items()
+             if isinstance(p, dict) and p.get("connection") == name]
+    if users:
+        raise ReelsiError(umsg("connection_in_use",
+            f"Подключение «{name}» используют профили: {', '.join(users)} — "
+            "сначала переведи их на другое",
+            name=name, profiles=", ".join(users)))
+    del conns[name]
+
+
+def _save_profile_legacy(cfg: dict[str, Any], d: dict[str, Any]) -> None:
+    """Профиль из формы: провайдер, адрес, ключ, модель, свои заголовки (старый формат).
 
     Ключ-маска «•••…» значит «ключ не менял». Но base_url и provider приходят из ТЕЛА
     запроса: подставить к ним настоящий сохранённый ключ — это увести ключ прежнего
@@ -395,7 +613,9 @@ def save_profile(cfg: dict[str, Any], d: dict[str, Any]) -> None:
         raise ReelsiError(umsg("bad_profile", "Поле profile должно быть объектом"))
     p = p or {}
     old_name = _s(d, "old_name") or None
-    saved_prof = cfg["profiles"].get(old_name or name) or {}
+    # сохранённый профиль — уже с ключом и адресом своего подключения (если он на подключении)
+    saved_prof = _conn_fields(cfg, cfg["profiles"].get(old_name or name) or {},
+                              name=old_name or name, strict=False)
     provider = _s(p, "provider") or "lmstudio"
     base_url = normalize_base_url(_s(p, "base_url"))
     saved_url = normalize_base_url(_s(saved_prof, "base_url"))
@@ -433,20 +653,7 @@ def save_profile(cfg: dict[str, Any], d: dict[str, Any]) -> None:
     _old = cfg["profiles"].get(old_name or name) or {}
     if _old.get("reasoning"):
         newp["reasoning"] = _old["reasoning"]
-    if old_name and old_name != name and old_name in cfg["profiles"]:
-        del cfg["profiles"][old_name]          # переименование
-        if cfg.get("active") == old_name:
-            cfg["active"] = name
-        # активные привязки к старому имени переезжают на новое (без этого
-        # переименованный профиль молча отключал генерацию картинки/видео)
-        for k in ("active_omni", "active_image", "active_video"):
-            if cfg.get(k) == old_name:
-                cfg[k] = name
-        # пошаговые привязки к старому имени переезжают на новое
-        sp = cfg.get("step_profiles") or {}
-        for k, v in list(sp.items()):
-            if v == old_name:
-                sp[k] = name
+    _rename_profile(cfg, old_name, name)
     cfg["profiles"][name] = newp
     if d.get("set_active") or cfg.get("active") not in cfg["profiles"]:
         cfg["active"] = name
@@ -540,7 +747,11 @@ def delete_profile(cfg: dict[str, Any], d: dict[str, Any]) -> None:
 ACTIONS = {
     "set_reasoning_step": set_reasoning_step,
     "set_step_profile": set_step_profile,
+    "set_step_model": set_step_model,
     "set_step_concurrency": set_step_concurrency,
+    "set_cut_votes": set_cut_votes,
+    "set_cut_audio_tags": set_cut_audio_tags,
+    "set_cut_path": set_cut_path,
     "set_model_device": set_model_device,
     "set_active": set_active,
     "set_active_omni": set_active_omni,
@@ -561,4 +772,6 @@ ACTIONS = {
     "save_profile": save_profile,
     "clone_profile": clone_profile,
     "delete_profile": delete_profile,
+    "save_connection": save_connection,
+    "delete_connection": delete_connection,
 }

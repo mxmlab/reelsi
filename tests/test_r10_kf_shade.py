@@ -57,6 +57,8 @@ INTRO = [
 SHADE_768 = {
     "x": -4, "y": 553, "scale": 94, "w": 1416, "h": 1052,
     "ox": -20, "oy": 610, "blur": 653, "op": 100.0,
+    # blur_css = box_blur_css_px(653) = sqrt(3·653·654/3) ≈ 653.5 (сигма Box Blur, 3 итерации)
+    "blur_css": 653.5,
 }
 
 

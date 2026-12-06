@@ -41,4 +41,8 @@ paths = [
   # «abcdef123456»: в фикстуре ai_config (X-Token) и в проверке resolve_header_mask.
   # Строка выдумана в тесте, никуда не отправляется и секретом быть не может.
   '''tests/test_security_fixes\.py''',
+  # tests/test_connections.py:277 — подставной ключ профиля «sk-plain-1234» в тесте
+  # совместимости старого тела запроса (save_profile без connection): значение выдумано
+  # в тесте, профиль живёт в словаре в памяти, в сеть тест не ходит.
+  '''tests/test_connections\.py''',
 ]

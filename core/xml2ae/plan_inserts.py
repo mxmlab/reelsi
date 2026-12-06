@@ -114,6 +114,9 @@ class InsertsInputs:
     style: StyleValues
     # Лог: сюда уходит сообщение о снятом фоне (nobg_path).
     emit: Callable[..., Any]
+    # Предпросмотр (/api/scene): фон у фото не ждём — вставка идёт с исходником и помечается
+    # nobg_pending, фронт перезапрашивает план. Сборка .jsx и всё остальное ждут (False).
+    preview: bool = False
 
 
 @dataclass(frozen=True)
@@ -319,9 +322,12 @@ def plan_inserts(inp: InsertsInputs) -> InsertsPlan:
         # случая — «на подложке» и «без фона»; у видео не действует (_is_image).
         media_src = x.get("media") or ""
         media = media_src
+        pending = False
         if _is_image(media_src) and ((x.get("plate") and _plate_path) or x.get("nobg")):
-            from core.insertlib import nobg_path
-            media = nobg_path(media_src, emit=emit)
+            from core.insertlib import nobg_request
+            # превью не ждёт фон (inp.preview): пока он снимается, вставка с исходником и
+            # nobg_pending — план сцены переснимут, когда кэш будет готов (OQ)
+            media, pending = nobg_request(media_src, emit=emit, wait=not inp.preview)
         out: dict[str, Any] = {"t": x.get("type") or "photo", "style": x.get("style") or "cam2",
                "media": media, "start": _r(t0), "end": _r(t1),
                "scale": _r(x.get("scale") or 44), "mosaic": bool(x.get("mosaic")),
@@ -337,6 +343,9 @@ def plan_inserts(inp: InsertsInputs) -> InsertsPlan:
         # с карточкой по исходнику — по этой метке снимает суффикс кэша (insCardKey)
         if media != media_src:
             out["nobg"] = True
+        # фон ещё снимается в фоне (превью): план неполный — фронт перезапросит его, когда кэш готов
+        if pending:
+            out["nobg_pending"] = True
         # геометрия из Python: видео — масштаб заполнения и запас панорамы
         # (fit/slack — те же числа, что AE считал из item.width/height), фото — окна
         # входа/выхода cam2-анимации. Размеры не прочитались -> полей нет: вставку

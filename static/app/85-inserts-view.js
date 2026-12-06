@@ -7,7 +7,7 @@
 // Порядок важен — объявления функций поднимаются в пределах своего файла.
 
 // ---- предпросмотр вставок: виртуальный плеер в окне «Вставки» ----
-// МУЛЬТИКАМ как в PV: звук всегда камера 1 (vids[0], ведущий плейхед), картинка — активный
+// Мультикам: звук всегда камера 1 (vids[0], ведущий плейхед), картинка — активный
 // ракурс по EDL segs (opacity, не display — иначе застывший кадр). В нужный момент поверх
 // кадра — вставка: файл (фото/видео) или заглушка с query. Два режима (IPVMODE):
 //   'clips' — вставки шага 2 (CLIPS[curIns].inserts, поля start_sec/duration_sec);
@@ -71,7 +71,8 @@ function ipvPlanBody(){
   // Страница рендера без AE присылает тело сборки ГОТОВЫМ: своего интерфейса у неё нет,
   // а второй сборки тех же полей (уже в Python) быть не должно — план обязан считаться
   // из одного места. Дверь читает только эта страница, у остальных IPV_BODY нет.
-  if(typeof IPV_BODY!=='undefined'&&IPV_BODY)return IPV_BODY;
+  // preview:false — черновик ЖДЁТ фон: его кадры без вырезанного фона испортили бы ролик (OQ).
+  if(ipvRenderPage())return Object.assign({},IPV_BODY,{preview:false});
   const c=(curAE>=0&&CLIPS[curAE])?CLIPS[curAE]:(curIns>=0&&CLIPS[curIns]?CLIPS[curIns]:null);
   const j=c&&c.job;const xml=IPV.xml;
   let ir;try{ir=introResolve();}catch(e){ir={lines:[],remove:[],splits:[]};}
@@ -97,7 +98,9 @@ function ipvPlanBody(){
     cams:clipNcams(c),
     roto: (CURSTYLE && CURSTYLE.roto != null) ? !!CURSTYLE.roto : (typeof STSCHEMA !== 'undefined' && STSCHEMA && STSCHEMA.base ? !!STSCHEMA.base.roto : false),
     roto_bottom: (CURSTYLE && CURSTYLE.roto_bottom != null) ? CURSTYLE.roto_bottom : (typeof STSCHEMA !== 'undefined' && STSCHEMA && STSCHEMA.base ? STSCHEMA.base.roto_bottom : 0),
-    style:CURSTYLE};}
+    style:CURSTYLE,
+    // живое превью: фон у фото не ждём, вставка с исходником и nobg_pending (OQ, см. ipvNobgPoll)
+    preview:true};}
 function pvApplyStageAspect(plan, stageOrId){
   const el = (typeof stageOrId === 'string' ? $(stageOrId) : stageOrId) || $('ipvstage') || $('pvstage');
   const w = (plan && plan.w) ? Number(plan.w) : 1080;
@@ -115,7 +118,21 @@ function pvApplyStageAspect(plan, stageOrId){
   return { w, h, ar, arStr };
 }
 let IPVPLAN_T=0;
-function ipvPlanSoon(){clearTimeout(IPVPLAN_T);IPVPLAN_T=setTimeout(ipvPlanFetch,300);}   // правки идут пачкой — рефетчим по затишью
+// ms — задержка перед перезапросом: правки идут пачкой (300 мс), а перезапрос после снятия фона — 1.5 с
+function ipvPlanSoon(ms){clearTimeout(IPVPLAN_T);IPVPLAN_T=setTimeout(ipvPlanFetch,ms||300);}
+// Фон у вставок снимается в фоне (план сцены его не ждёт, OQ): пока в плане есть `nobg_pending`,
+// перезапрашиваем план раз в ~1.5 с — не дольше 60 с подряд. Дальше перестаём и пишем одну строку
+// в лог интерфейса: сервис моделей может стоять, а превью не должно опрашивать его вечно.
+let IPVNOBG={xml:'',since:0,warned:false};
+function ipvNobgPoll(plan,xml){
+  // страница черновика план с pending не получает (preview:false) — опрашивать нечего
+  if(typeof ipvRenderPage==='function'&&ipvRenderPage())return;
+  if(IPVNOBG.xml!==xml)IPVNOBG={xml:xml,since:0,warned:false};
+  const pend=((plan&&plan.inserts)||[]).some(x=>x&&x.nobg_pending);
+  if(!pend){IPVNOBG.since=0;IPVNOBG.warned=false;return;}
+  if(!IPVNOBG.since)IPVNOBG.since=Date.now();
+  if(Date.now()-IPVNOBG.since<60000){ipvPlanSoon(1500);return;}
+  if(!IPVNOBG.warned){IPVNOBG.warned=true;uiLog(t('фон у вставок не снялся за минуту: план без него'));}}
 async function ipvPlanFetch(){
   const xml=IPV.xml;if(!xml)return;
   let d;try{d=await (await fetch('/api/scene',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -123,6 +140,9 @@ async function ipvPlanFetch(){
   catch(e){return;}                       // план не критичен: плеер играет как раньше
   if(IPV.xml!==xml)return;                // модалку успели переоткрыть на другом клипе
   if(d.ok&&d.plan){IPV.plan=d.plan;IPV.insShift=null;   // свежий план сам несёт сдвиги — временный сброс не нужен
+    // фон ещё снимается в фоне — перезапросить план, когда кэш будет готов. typeof — как у соседних
+    // дверей: стенды node вырезают ipvPlanFetch по одной функции, без ipvNobgPoll она бы падала
+    if(typeof ipvNobgPoll==='function')ipvNobgPoll(d.plan,xml);
     // Длина КОНТЕНТА: хвост дисклеймера живёт после ролика и продлевает только ползунок.
     if(!IPV.contentDur)IPV.contentDur=IPV.dur;
     const _tail=d.plan.disclaimer&&d.plan.disclaimer.end_copy;
@@ -1389,14 +1409,17 @@ function ipvRotoPaint(cv,el,p){
 // за start_blur_dur от начала ролика. Здесь тот же фильтр CSS-ом на кадре: linear интерполяция
 // от start_blur до 0 (в AE ключи линейные, ease не ставится). Выключено — план несёт ноль.
 // Задание DQ: clip-path режет результат фильтра по рамке кадра, иначе размытый край лезет на модалку.
-function ipvStartBlur(tm){const pl=IPV.plan,b=pl&&pl.start_blur||0,d=pl&&pl.start_blur_dur||0.52;
+function ipvStartBlur(tm){const pl=IPV.plan,b=pl&&pl.start_blur_css||0,d=pl&&pl.start_blur_dur||0.52;
   const st=$('ipvstage');if(!st)return;
   if(!b||tm>=d||tm<0){
     if(st.style.filter)st.style.filter='';
     if(st.style.clipPath)st.style.clipPath='';
     return;
   }
-  const v=b*(1-tm/d);
+  // b — сигма CSS из плана (layout.css_blur_px, не сила «Blurriness»); k_stage — пиксели
+  // превью на пиксель кадра, та же мера, что у прочих размытий сцены.
+  const pw=(pl&&pl.w)||1080, kS=(st.clientWidth||pw)/pw;
+  const v=b*(1-tm/d)*kS;
   st.style.filter='blur('+v.toFixed(1)+'px)';
   st.style.clipPath='inset(0 round var(--r))';}
 // ---- верхняя строка-прогресс по плану ----
@@ -1610,7 +1633,7 @@ function ipvShade(){
   el.style.transform='translate('+(cc[0]*k)+'px,'+(cc[1]*k)+'px) scale('+(sc*s)+')';
   // размытие — в пикселях превью тем же масштабом кадр→превью, что R у тени интро; transform
   // идёт ПОСЛЕ фильтра, как в AE (эффект на источнике, потом Scale слоя)
-  el.style.filter='blur('+((sh.blur||0)*k).toFixed(1)+'px)';
+  el.style.filter='blur('+((sh.blur_css||0)*k).toFixed(1)+'px)';
   el.style.opacity=String((sh.op!=null?sh.op:100)/100);
 }
 // ---- координаты интро и затемнения: одна функция-выбор ----
@@ -1878,28 +1901,50 @@ function ipvFontDecls(fv){
           vars:fv.var?Object.entries(fv.var).map(([a,v])=>"'"+a+"' "+v).join(','):''};
 }
 // ---- тень AE (Drop Shadow) в CSS: одна дверь на всё превью ----
-// Замер по рендеру AE 2026 (06.10.2026): белый квадрат в прекомпе, чёрная тень,
-// Opacity 255, Distance 0 — Softness 50/150/287 дали гауссову сигму 9.5/28.0/53.5 px
-// (подгонка erf-профиля края, rmse < 0.004), то есть σ = 0.187·Softness. CSS
-// drop-shadow(dx dy r c) размывает гауссом с σ = r/2, отсюда r = 2·0.187·Softness:
-// множитель 0.374 ниже. Пока превью брало половину мягкости, тень выходила шире
-// собранной в AE в 1.34 раза.
+// Замер AE 2026 (06.10, 3 точки Softness, erf-профиль края): σ_AE ≈ 0.182·Softness.
+// У CSS filter drop-shadow в Chrome гауссова σ ≈ 0.95·r (у text-shadow и box-shadow
+// σ = r/2), поэтому r = σ_AE/0.95 = 0.192·Softness. Прежние 0.374 брали σ = r/2 и
+// делали тень вдвое мягче AE.
 // sh — тень ИЗ ПЛАНА (plan.shadows.<кто>: {op255, dir, dist, soft, color}), k — пиксели
 // превью на пиксель кадра: и смещение, и мягкость заданы в пикселях кадра, как Drop
-// Shadow в AE. Смещение AE: dx = Dist·cos(Dir), dy = Dist·sin(Dir) (Y в кадре вниз).
+// Shadow в AE. Направление AE: 0° = вверх, угол идёт по часовой стрелке, 135° = вправо-вниз.
+// Поэтому смещение: dx = Dist·k·sin(Dir), dy = −Dist·k·cos(Dir) (Y в кадре вниз). Прежняя
+// формула считала «0° = вправо» и поворачивала тень на 90° относительно AE.
 // Непрозрачность приходит уже в шкале AE 0..255 — в альфу CSS переходит один-к-одному.
 // Своих чисел тени у превью нет: второе место разошлось бы с .jsx молча.
 function aeShadowCss(sh,k){
-  const R_K=0.374;                             // r = 0.374·Softness, см. замер выше
+  const R_K=0.192;                             // r = 0.192·Softness, см. замер выше
   if(!sh)return '';
   k=(k==null)?1:+k;
   const op=Math.max(0,Math.min(255,+(sh.op255!=null?sh.op255:255)))/255;
   const rad=(+((sh.dir!=null?sh.dir:0)))*Math.PI/180;
-  const dx=((sh.dist||0)*k*Math.cos(rad)).toFixed(1);
-  const dy=((sh.dist||0)*k*Math.sin(rad)).toFixed(1);
+  const dx=((sh.dist||0)*k*Math.sin(rad)).toFixed(1);
+  const dy=(-(sh.dist||0)*k*Math.cos(rad)).toFixed(1);
   const r=(R_K*(sh.soft||0)*k).toFixed(1);
   const c=(sh.color||[0,0,0]).map(v=>Math.round(Math.max(0,Math.min(1,v||0))*255));
   return 'drop-shadow('+dx+'px '+dy+'px '+r+'px rgba('+c[0]+','+c[1]+','+c[2]+','+op.toFixed(3)+'))';
+}
+// Свечение Glo2 -> список text-shadow: ОДНА дверь на превью (слова интро, прекомп группы,
+// слова субтитров). glow = {thr, rad, int} из плана; comp=true — свечение слоя прекомпа
+// (одно гало 21 px при радиусе 42 и силе 1), иначе — свечение слова (два гало 12 и 24 px
+// при 77 / 0.62 / порог 149). thr = null — порога нет (субтитры): множитель порога 1.
+// k — пиксели превью на пиксель кадра; размеры множатся на него.
+// Модель пока прежняя [КАЛИБРОВКА: подтвердить рендером AE]: это приближение Glo2 двумя гало, не
+// замер AE. Числа радиуса и силы — из плана, константы модели здесь.
+function aeGlowCss(glow,color,k,comp){
+  if(!glow)return [];
+  k=(k==null)?1:+k;
+  if(comp){
+    const gkc=((glow.rad!=null?+glow.rad:42)/42)*(glow.int!=null?+glow.int:1);
+    if(!(gkc>0))return [];
+    return ['0 0 '+(Math.round(21*gkc*k*10)/10)+'px '+color];
+  }
+  const rad=(glow.rad!=null)?+glow.rad:77, amt=(glow.int!=null)?+glow.int:0.62;
+  const thr=(glow.thr!=null)?+glow.thr:149;
+  const gk=(rad/77)*(amt/0.62)*((255-thr)/106);
+  if(!(gk>0))return [];
+  const b1=Math.round(12*gk*k*10)/10, b2=Math.round(24*gk*k*10)/10;
+  return ['0 0 '+b1+'px '+color,'0 0 '+b2+'px '+color];
 }
 function ipvSubs(tm){const el=$('ipvsub');if(!el)return;
   // ---- заливка текста градиентом и свечение: числа из плана --------------------
@@ -1927,13 +1972,13 @@ function ipvSubs(tm){const el=$('ipvsub');if(!el)return;
   // превью: вторая копия формулы у слов субтитров и у слов интро разошлась бы молча.
   // Тени возвращаются списком в форме text-shadow: у сплошной заливки свечение играет на
   // буквах, у градиента — функциями drop-shadow на слое ПОД словом (см. fxFor ниже).
+  // Перевод — той же дверью aeGlowCss, что и свечение слов интро: порога у субтитров нет
+  // (thr = null — множитель 1). Числа остаются прежними: размер не множится на k превью
+  // (свечение субтитров оставлено как было; его фиксирует сторож test_sub_styles_b).
   function glowTsh(g,isY){
     if(!g||(g.yellow&&!isY))return [];       // «только жёлтые»: белым свечения нет
-    const rad=(g.rad!=null)?+g.rad:40, amt=(g.amt!=null)?+g.amt:1;
-    const gk=(rad/77)*(amt/0.62);
-    if(!(gk>0))return [];
     const col=rgb2hex(g.fill||[1,1,1]);
-    return [Math.round(12*gk*10)/10,Math.round(24*gk*10)/10].map(b=>'0 0 '+b+'px '+col);
+    return aeGlowCss({rad:(g.rad!=null)?+g.rad:40, int:(g.amt!=null)?+g.amt:1,thr:null},col,1,false);
   }
   // Тень субтитров — та же, что в .jsx (Drop Shadow на слое прекомпа): рисуется
   // ОДНОЙ дверью aeShadowCss фильтром на контейнере слов (ниже, у host). Своих чисел
@@ -2348,8 +2393,9 @@ function insPreviewBox(iw,ih,mw,mh,sc,W,H){
   if(visH>0&&W/visH<=SQ){visW=visH=Math.min(W,visH);}
   const s=Math.min(BW/visW,BH/visH)*(sc==null?100:sc)/100;
   visW=Math.max(20,Math.min(W,visW*(mw==null?100:mw)/100));
-  // выше H маска не растёт даже у фото длиннее композа: в JSX её углы клампятся по кадру
-  visH=Math.max(20,Math.min(photoH,H,visH*(mh==null?100:mh)/100));
+  // маска растёт до края фото, а не до кадра: прекомп фото в JSX высотой с фото (PH),
+  // кадр её больше не режет (вертикальное фото выше 16:9 иначе обрезалось по H)
+  visH=Math.max(20,Math.min(photoH,visH*(mh==null?100:mh)/100));
   return {w:visW*s,h:visH*s,pw:W*s,ph:photoH*s};}
 // размер видеовставки на экране: заполнение кадра × sc (зеркало fitInto в xml2ae).
 // Кадр — из плана (W/H), плана нет — формат спикера клипа (ipvPlanWH), как было.
@@ -2681,9 +2727,11 @@ function ipvInsPlace(wr,x,tm){
     // Размытие входа/выхода cam2-вставки: в .jsx на слой вешается Box Blur с ключами
     // ins.anim.blur (INS_BLUR 41 px -> 0 за INS_ENTER, обратно за INS_EXIT), и БЕЗ него
     // кадр входа расходился с AE: у нас вставка «проявлялась прозрачностью» резкой, в AE
-    // приходила из размытия. Ключи — из плана, своей формулы у превью нет.
+    // приходила из размытия. Ключи — из плана, своей формулы у превью нет. Ключи уже в
+    // сигме CSS (blur_css, layout.box_blur_css_px): AE Box Blur — не гаусс, переводить его
+    // сигму из «Blurriness» делением на 4.2 нельзя.
     let bl=0;
-    if(anim&&anim.blur)bl=keysAt(anim.blur,null,tm);
+    if(anim&&anim.blur_css)bl=keysAt(anim.blur_css,null,tm);
     // Осевший Scale слоя (см. шаблон: Ss=scale*sc/100) — нужен и наезду cam2 (m — доля
     // от него), и радиусу скругления маски: он задан в px ПРЕКОМПА и растёт вместе со
     // слоем. Считается ОДИН раз на кадр: вторая копия формулы разошлась бы с первой.
@@ -3204,6 +3252,15 @@ function ipvRenderChars(sp,text,fn,disp){
     fn(chs[i],i,chs.length);
   }
 }
+// Фильтр слова интро: в AE на слое слова Drop Shadow добавлен РАНЬШЕ Gaussian Blur анимации,
+// и блюр размывает текст вместе с тенью — поэтому тень первой, блюр второй. Тень лежит в
+// sp.dataset.shadowCss (её считает ipvIntro по кадру), блюр приходит строкой blurCss.
+// Единственная дверь записи sp.style.filter внутри ipvIntro: иначе очередное присваивание
+// затрёт тень молча.
+function ipvSpanFilter(sp,blurCss){
+  const parts=[sp.dataset.shadowCss||'',blurCss||''].filter(Boolean);
+  sp.style.filter=parts.join(' ');
+}
 function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
   if(IPVMODE!=='ae'||!IPV.intro.length){io.style.display='none';IPV.introCur=-1;introMarkPlaying(-1);return;}
   let gi=-1;
@@ -3245,6 +3302,13 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
       // глитчем свечения хайлайта (introHlGlow) не получает. Считается один раз на
       // перестроение группы, а не на строку.
       const grpGlitch=lines.some(x=>x.anim==='glitch');
+      // Свечение прекомпа группы — готовое число плана (plan.intro[].comp_glow: null — Glo2 на
+      // прекомпе нет, у жёлтой и глитч-групп по своим правилам). Галка glow_comp из плана —
+      // дверь и здесь, как у прочих галок свечения.
+      const wfx=(pl&&pl.intro_word_fx)||{};
+      const cgPlan=(wfx.glow_comp!==false&&IPV.intro[gi].comp_glow)||null;
+      // k кадра для свечения и тени слов: тот же, что у тени прекомпа (io.clientWidth / plan.w).
+      const pwB=(pl&&pl.w)||1080, kB=(io.clientWidth||pwB)/pwB;
       lines.forEach((l,li)=>{const dv=document.createElement('div');
       // Цвет строки: yellow -> intro_hl_fill / hl_fill, accent -> hl_fill3, custom -> l.fill, white -> intro_fill
       let col='#ffffff';
@@ -3277,34 +3341,32 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
                   :((l.color==='yellow'&&!grpGlitch)?(wfx.glow_hl!==false):false));
       // Общее свечение блока — аналог Glo2 на слое ПРЕКОМПА группы (четвёртая дверь):
       // светится весь блок целиком, а не отдельное слово.
-      const compGlowOn=(wfx.glow_comp!==false);
+      // Тень слова — Drop Shadow AE: условие то же (галка «на всех словах» либо своя галка
+      // глитча/заднего плана), но рисуется ФИЛЬТРОМ спана (ipvSpanFilter), а не text-shadow.
       const wshOn=(wfx.shadow_all===true)
                  ||(l.anim==='glitch'&&wfx.shadow_glitch!==false)
                  ||(!!l.back&&wfx.shadow_back!==false);
       const tsh=[];
       if(glowOn){
-        // Приближение Glo2 двумя гало, как и было (12 и 24 px при дефолтных числах).
-        // Множитель k: Glo2 Radius и Intensity растят свечение, Threshold (порог, выше
-        // которого буква светится) — уменьшает; CSS-аналога порогу нет, поэтому он здесь
-        // так. При дефолтах 77/0.62/149 k=1 — превью выглядит как раньше.
+        // Свечение слова: пороги и радиус — из плана (intro_word_fx), перевод — одной дверью
+        // aeGlowCss (два гало 12 и 24 px при 77/0.62/149; размеры множит k кадра).
         const gThr=(wfx.glow_thr!=null?+wfx.glow_thr:149);
         const gRad=(wfx.glow_rad!=null?+wfx.glow_rad:77);
         const gInt=(wfx.glow_int!=null?+wfx.glow_int:0.62);
-        const gk=Math.max(0,(gRad/77)*(gInt/0.62)*((255-gThr)/106));
-        if(gk>0){
-          const b1=Math.round(12*gk*10)/10, b2=Math.round(24*gk*10)/10;
-          tsh.push('0 0 '+b1+'px '+col,'0 0 '+b2+'px '+col);
-        }
+        tsh.push(...aeGlowCss({thr:gThr,rad:gRad,int:gInt},col,kB,false));
       }
-      // Общее свечение блока (Glo2 на прекомпе, радиус 42): мягкая широкая тень ЦВЕТОМ
-      // строки — CSS-аналог свечения всего блока, а не буквы.
-      if(compGlowOn)tsh.push('0 0 21px '+col);
-      if(wshOn)tsh.push('0 2px 10px rgba(0,0,0,'+(glowOn?'.85':'.75')+')');
+      // Свечение прекомпа группы (Glo2 на слое прекомпа, радиус 42 при дефолтах): одно гало
+      // ЦВЕТОМ строки по плану группы — CSS-аналог свечения всего блока, а не буквы.
+      tsh.push(...aeGlowCss(cgPlan,col,kB,true));
       dv.style.textShadow=tsh.join(', ');
       // Масштаб и межстрочный интервал для мелкого текста (back). В ветке ys
       // ручные marginTop не нужны: вертикаль строки целиком задаёт y из плана.
       // Большая строка кегль берёт из плана (lk) — back-скейл её не касается,
       // lk его заменяет, как и в .jsx.
+      // Масштаб слоя слова в AE (introBigScale / introBackScale) — множитель f: эффекты AE
+      // (тень, блюр раскрытия) считаются в пикселях слоя, и перевод в пиксели превью идёт
+      // через него. Тот же множитель, что уменьшает кегль строки ниже.
+      const shF=(lk!=null)?lk:(l.back?((pl&&pl.back_scale!=null)?pl.back_scale:(s.back_scale!=null?s.back_scale:0.69)):1);
       if(lk!=null){
         dv.style.fontSize='calc(var(--introsfs,8.4cqw) * '+lk+')';
       }else if(l.back){
@@ -3336,6 +3398,10 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
         sp.dataset.t=(l.times&&l.times[wi]!=null)?l.times[wi]:0;
         sp.dataset.anim=l.anim||'';
         sp.dataset.fx=l.fx||'';
+        // Тень слова: источник (обычная строка / задний план) и масштаб слоя f — здесь, сама
+        // тень считается по кадру (k меняется с размером окна), см. ipvIntro.
+        sp.dataset.sh=wshOn?(l.back?'back':'fg'):'';
+        sp.dataset.shF=String(shF);
         // Сжатие появления: множитель длительности у ЭТОГО слова — из плана.
         // Больше нуля и меньше единицы — слово играет появление короче (числа те же, что
         // уехали в INTRO_SQ для AE); нет множителя — анимация прежняя.
@@ -3450,7 +3516,14 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
     else if(dtOut<0){io.style.opacity='0';}
     else{io.style.opacity='1';}
     // Покадровая анимация каждого слова:
+    const wfxF=(pl&&pl.intro_word_fx)||{};
+    const pwF=(pl&&pl.w)||1080, kF=(io.clientWidth||pwF)/pwF;
     io.querySelectorAll('.iline > span').forEach((sp,spi)=>{
+      // Тень слова — aeShadowCss тем же k, что у тени прекомпа, и масштабом слоя слова f.
+      // Сохраняется в dataset: ipvSpanFilter кладёт её в фильтр первой (тень AE — до блюра).
+      const shSrc=sp.dataset.sh||'';
+      const shObj=shSrc?(shSrc==='back'?wfxF.back_shadow:wfxF.shadow):null;
+      sp.dataset.shadowCss=shObj?aeShadowCss(shObj,kF*((+sp.dataset.shF)||1)):'';
       const tw=+sp.dataset.t;
       const dt=tm-tw;
       const anim=sp.dataset.anim||'';
@@ -3468,11 +3541,13 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
         else if(anim==='reveal'){
           const rP=ipvIntroAnimParams().reveal;
           const rSc=(rP.scale!=null)?rP.scale:0.7;
-          const rBl=(rP.blur!=null)?rP.blur:0;
+          // Блюр раскрытия — сигма CSS (rP.blur = plan blur_css, см. ipvIntroAnimParams) в пикселях
+          // превью: k кадра и масштаб f слоя.
+          const rBl=(rP.blur!=null)?rP.blur*kF*((+sp.dataset.shF)||1):0;
           sp.style.transform='scale('+rSc+')';
-          sp.style.filter=(rBl>0)?('blur('+rBl+'px)'):'';
+          ipvSpanFilter(sp,(rBl>0)?('blur('+rBl.toFixed(2)+'px)'):'');
         }
-        else{sp.style.transform='';sp.style.filter='';}
+        else{sp.style.transform='';ipvSpanFilter(sp,'');}
         if(isCount){
           const dec=+sp.dataset.cntDec||0;
           let s0=(0).toFixed(dec);
@@ -3512,7 +3587,7 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
           const jx=(Math.sin(dt*150+spi)*2.0).toFixed(1);
           const jy=(Math.cos(dt*200+spi)*1.0).toFixed(1);
           sp.style.transform='translate('+jx+'px,'+jy+'px)';
-          sp.style.filter='';
+          ipvSpanFilter(sp,'');
           const fTick=Math.floor(dt*30);
           ipvRenderChars(sp,curText,(chEl,ci)=>{
             const hash=Math.abs(Math.sin(fTick*12.9898+ci*78.233+10)*43758.5453)%1;
@@ -3521,7 +3596,7 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
           },'inline');
         }else{
           sp._chText=null;
-          sp.style.opacity='1';sp.style.transform='';sp.style.filter='';sp.textContent=curText;
+          sp.style.opacity='1';sp.style.transform='';ipvSpanFilter(sp,'');sp.textContent=curText;
         }
       }else if(anim==='reveal'){
         const rP=anP.reveal||{};
@@ -3533,9 +3608,9 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
           // Blur от блюра плана к нулю и ход селектора Percent Offset −100→100 за F_DUR*SQ.
           const qL=ipvEase(uL);
           sp.style.opacity=qL.toFixed(3);
-          const rBl=(rP.blur!=null)?rP.blur:0;
+          const rBl=(rP.blur!=null)?rP.blur*kF*((+sp.dataset.shF)||1):0;
           const bl=((1-uL)*rBl).toFixed(1);
-          sp.style.filter=(1-uL>0.01&&rBl>0)?('blur('+bl+'px)'):'';
+          ipvSpanFilter(sp,(1-uL>0.01&&rBl>0)?('blur('+bl+'px)'):'');
           const rSc=(rP.scale!=null)?rP.scale:0.7;
           sp.style.transform='scale('+(rSc+(1-rSc)*uL).toFixed(3)+')';
           // Буквы открываются СЛЕВА НАПРАВО по времени плана — как Percent Offset
@@ -3557,7 +3632,7 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
           });
         }else{
           sp._chText=null;
-          sp.style.opacity='1';sp.style.transform='';sp.style.filter='';sp.textContent=curText;
+          sp.style.opacity='1';sp.style.transform='';ipvSpanFilter(sp,'');sp.textContent=curText;
         }
       }else if(anim==='up'){
         sp._chText=null;
@@ -3566,7 +3641,7 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
         sp.textContent=curText;
         sp.style.transform='translateY('+((1-q)*100).toFixed(1)+'%)';
         sp.style.opacity=q.toFixed(3);
-        sp.style.filter='';
+        ipvSpanFilter(sp,'');
       }else if(anim==='left'){
         sp._chText=null;
         const u=Math.min(1,Math.max(0,dt/(0.3*sq)));
@@ -3574,7 +3649,7 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
         sp.textContent=curText;
         sp.style.transform='translateX('+((q-1)*100).toFixed(1)+'%)';
         sp.style.opacity=q.toFixed(3);
-        sp.style.filter='';
+        ipvSpanFilter(sp,'');
       }else if(anim==='right'){
         sp._chText=null;
         const u=Math.min(1,Math.max(0,dt/(0.3*sq)));
@@ -3582,7 +3657,7 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
         sp.textContent=curText;
         sp.style.transform='translateX('+((1-q)*100).toFixed(1)+'%)';
         sp.style.opacity=q.toFixed(3);
-        sp.style.filter='';
+        ipvSpanFilter(sp,'');
       }else{
         sp._chText=null;
         sp.textContent=curText;
@@ -3593,7 +3668,7 @@ function ipvIntro(tm){const io=$('ipvintro');if(!io)return;
         const q=ipvEase(u);
         sp.style.opacity=q.toFixed(3);
         sp.style.transform='';
-        sp.style.filter='';
+        ipvSpanFilter(sp,'');
       }
     });
   }

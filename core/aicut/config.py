@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 import os, json, re, time, threading
+import importlib.util
 import urllib.request, urllib.parse, urllib.error
 from typing import Any, Callable
 
@@ -26,7 +27,7 @@ _SAVE_LOCK = threading.Lock()
 # рядом с aicut.py, и пакет не должен этого менять.
 from core import paths
 from core import device as _device
-from core.umsg import ReelsiError
+from core.umsg import ReelsiError, umsg
 from core.applog import get_logger
 
 log = get_logger(__name__)
@@ -84,10 +85,14 @@ REASONING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 # уникальное продолжение; с medium все скобки встали правильно). Жёлтым словам,
 # вставкам и интро думать НЕ надо — там reasoning жёг весь max_tokens впустую
 # (126с/out=12001 против 3.3с/out=192). Отсюда дефолты:
-STEP_REASONING_DEFAULT = {"cut": "medium", "yellow": "off", "inserts": "off",
+#
+# cut_audio — путь решения «звук». Замер 25.10 на 10 клипах: Gemini 3.8 Flash со звуком на low —
+# 106/116 ошибок против ~225 у Luna, $0.006 за клип; выключить размышления у неё нельзя
+# (OpenRouter: 400 "Reasoning is mandatory"), на умолчании модели — 142 ошибки и втрое дороже.
+STEP_REASONING_DEFAULT = {"cut": "medium", "cut_audio": "low", "yellow": "off", "inserts": "off",
                           "intro": "off", "podcast": "medium"}
-STEP_TITLES = {"cut": "Нарезка", "yellow": "Жёлтые слова", "inserts": "Вставки",
-               "intro": "Интро", "podcast": "Подкаст"}
+STEP_TITLES = {"cut": "Нарезка", "cut_audio": "Нарезка (звук)", "yellow": "Жёлтые слова",
+               "inserts": "Вставки", "intro": "Интро", "podcast": "Подкаст"}
 # Сколько токенов добавить на сами размышления (ответ считается отдельно).
 # max/xhigh/minimal — уровни из каталога models.dev (caps().efforts), у них есть
 # бюджет как у соседних знакомых уровней.
@@ -138,7 +143,7 @@ def step_reasoning(step: str) -> str:
         if lvl:
             try:
                 from . import catalog
-                caps = catalog.caps(pp.get("provider"), pp.get("model"))
+                caps = catalog.caps(_prov(cfg, pp), pp.get("model"))
                 if caps.get("efforts"):
                     if lvl in caps["efforts"] or lvl == "off":
                         return lvl
@@ -153,7 +158,7 @@ def step_reasoning(step: str) -> str:
     if lvl:
         try:
             from . import catalog
-            if catalog.valid_level(pp.get("provider"), pp.get("model"), lvl):
+            if catalog.valid_level(_prov(cfg, pp), pp.get("model"), lvl):
                 return lvl
         except ReelsiError: raise
         except Exception:
@@ -170,10 +175,11 @@ def effective_step_reasoning(step: str) -> str:
     снова врут (диагноз: три разных ответа на один вопрос). Каталог молчит про
     модель — понижать нечего, отдаём как выбрано."""
     prof = step_profile(step)
-    pp = (load_ai_config().get("profiles") or {}).get(prof) or {}
+    cfg = load_ai_config()
+    pp = (cfg.get("profiles") or {}).get(prof) or {}
     try:
         from . import catalog
-        return catalog.nearest_supported_level(pp.get("provider"), pp.get("model"),
+        return catalog.nearest_supported_level(_prov(cfg, pp), pp.get("model"),
                                                step_reasoning(step))
     except ReelsiError: raise
     except Exception:
@@ -199,7 +205,8 @@ def step_is_local(step: str) -> bool:
     но нужна отдельно для решения о параллельности нарезки (cut_parallel_width).
     """
     name = step_profile(step)
-    prof = (load_ai_config().get("profiles") or {}).get(name) or {} if name else {}
+    cfg = load_ai_config()
+    prof = _conn_fields(cfg, (cfg.get("profiles") or {}).get(name) or {}, name=name, strict=False) if name else {}
     provider = prof.get("provider") or "lmstudio"
     if provider == "lmstudio":
         return True
@@ -224,6 +231,8 @@ def step_concurrency(step: str) -> int:
         return ov
     name = step_profile(step)
     prof = (cfg.get("profiles") or {}).get(name) or {} if name else {}
+    # provider/base_url — из подключения (новый формат); concurrency — из профиля
+    prof = _conn_fields(cfg, prof, name=name, strict=False) if prof else {}
     c = prof.get("concurrency")
     if isinstance(c, int) and not isinstance(c, bool) and 1 <= c <= 16:
         return c
@@ -259,21 +268,22 @@ def step_concurrency(step: str) -> int:
     return 4
 
 
-def cut_parallel_width(mode: str, review: bool, n_clips: int) -> int:
+def cut_parallel_width(n_clips: int) -> int:
     """Сколько роликов ИИ-нарезки гнать одновременно.
 
-    - mode != "gigaam" или review → 1 (старый путь и ревью параллелить нельзя).
     - step_is_local("cut") → 1 (локальная модель решения на той же GPU, что и распознавание).
     - Иначе min(step_concurrency("cut"), n_clips), не меньше 1 — и НЕ больше того, что
       тянет видеокарта: каждый процесс ролика держит CUDA-контекст ~570 МиБ (замер:
       четыре процесса = 2307 из 4096 МиБ), поэтому заданные 10 роликов на 4 ГБ — это
       гарантированный OOM в подпроцессе, а в интерфейсе «код 1» без причины.
+    При пути решения «звук» локальность и параллельность считаются по шагу cut_audio:
+    решает та модель, которая реально пойдёт в запрос. Путь — эффективный: «звук» по
+    умолчанию с неслышащей моделью на деле идёт текстом, и считать надо по шагу cut.
     """
-    if mode != "gigaam" or review:
+    step = "cut_audio" if cut_path_effective() == "audio" else "cut"
+    if step_is_local(step):
         return 1
-    if step_is_local("cut"):
-        return 1
-    width = max(1, min(step_concurrency("cut"), n_clips))
+    width = max(1, min(step_concurrency(step), n_clips))
     budget = _device.parallel_width_budget()          # None — карты нет, потолка нет
     if budget is None or width <= budget:
         return width
@@ -392,6 +402,16 @@ def load_ai_config() -> dict[str, Any]:
                 except Exception as ex:
                     log.warning("не переписал ai_config.json после чистки "
                                 "старых промптов: %s", ex)
+            # Миграция «ключ в каждом профиле» -> подключения. Копия старого файла — ДО
+            # первой записи: если миграция пойдёт не так, ключи остаются в бэкапе.
+            if migrate_connections(cfg):
+                if _backup_connections_once():
+                    try:
+                        save_ai_config(cfg)
+                    except ReelsiError: raise
+                    except Exception as ex:
+                        log.warning("не переписал ai_config.json после переноса ключей "
+                                    "в подключения: %s", ex)
             return cfg
     except ReelsiError: raise
     except Exception as ex:
@@ -464,32 +484,57 @@ def mask_ai_key(k: str) -> str:
     return ("•••" + k[-4:]) if k else ""
 
 
+def _masked_entry(p: dict[str, Any]) -> dict[str, Any]:
+    """Запись профиля или подключения наружу: ключ и СВОИ ЗАГОЛОВКИ закрыты маской."""
+    k = p.get("api_key") or ""
+    env_name = key_env_name(k)
+    item = {**p, "api_key": mask_ai_key(k)}
+    if "headers" in item:
+        item["headers"] = mask_headers(item.get("headers"))
+    if env_name is not None:
+        val = os.environ.get(env_name, "")
+        item["key_env_ok"] = bool(val.strip() if isinstance(val, str) else val)
+    return item
+
+
 def masked_profiles(cfg: dict[str, Any]) -> dict[str, Any]:
     """Профили для интерфейса: те же поля, но ключ и СВОИ ЗАГОЛОВКИ закрыты маской.
 
     У env-ключа добавляется key_env_ok — «переменная есть в окружении сервера»:
-    без него интерфейс не отличит рабочий профиль от профиля с забытой переменной."""
+    без него интерфейс не отличит рабочий профиль от профиля с забытой переменной.
+    Профиль с подключением ключа и адреса не несёт вовсе: только connection, model и
+    provider (провайдер — не секрет, по нему интерфейс решает, что можно)."""
     res = {}
     for n, p in (cfg.get("profiles") or {}).items():
-        k = p.get("api_key") or ""
-        env_name = key_env_name(k)
-        item = {**p, "api_key": mask_ai_key(k)}
-        if "headers" in item:
-            item["headers"] = mask_headers(item.get("headers"))
-        if env_name is not None:
-            val = os.environ.get(env_name, "")
-            item["key_env_ok"] = bool(val.strip() if isinstance(val, str) else val)
-        res[n] = item
+        if p.get("connection"):
+            item = {k: v for k, v in p.items() if k not in CONN_FIELDS}
+            item["provider"] = _prov(cfg, p) or "lmstudio"
+            res[n] = item
+            continue
+        res[n] = _masked_entry(p)
     return res
 
 
-def unmask_ai_key(key: str | None, saved_name: str | None) -> str:
-    """Ключ из формы: маска «•••…» = «не менял» -> вернуть сохранённый ключ профиля."""
+def masked_connections(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Подключения для интерфейса: ключ и заголовки — маской, как у профилей."""
+    conns = cfg.get("connections")
+    if not isinstance(conns, dict):
+        return {}
+    return {n: _masked_entry(c) for n, c in conns.items() if isinstance(c, dict)}
+
+
+def unmask_key_value(key: str | None, saved_secret: str | None) -> str:
+    """Ключ из формы: маска «•••…» = «не менял» -> сохранённый ключ (если он есть)."""
     key = (key or "").strip()
     if key.startswith("•••"):
-        saved = load_ai_config()["profiles"].get(saved_name or "", {})
-        return saved.get("api_key") or ""
+        return saved_secret or ""
     return key
+
+
+def unmask_ai_key(key: str | None, saved_name: str | None) -> str:
+    """Ключ из формы: маска «•••…» = «не менял» -> вернуть сохранённый ключ профиля
+    (для профиля с подключением — ключ его подключения)."""
+    return unmask_key_value(key, profile_secret(load_ai_config(), saved_name))
 
 
 def mask_header_value(v: str) -> str:
@@ -549,8 +594,11 @@ def resolve_header_mask(hdrs: Any, prof_name: str | None) -> dict[str, str]:
     закрыто маской. Отправить маску провайдеру значит сломать проверку связи на
     ровном месте (`•••xxxx` вместо токена) — поэтому маска подменяется сохранённым
     значением профиля."""
-    saved = load_ai_config()["profiles"].get(prof_name or "", {})
-    return unmask_headers(hdrs, saved.get("headers") if isinstance(saved, dict) else None)
+    cfg = load_ai_config()
+    saved = cfg["profiles"].get(prof_name or "", {})
+    saved_h = _conn_fields(cfg, saved, name=prof_name, strict=False).get("headers") \
+        if isinstance(saved, dict) else None
+    return unmask_headers(hdrs, saved_h)
 
 
 def saved_profile_for_masked(p: dict[str, Any], name: str | None) -> dict[str, Any] | None:
@@ -564,7 +612,10 @@ def saved_profile_for_masked(p: dict[str, Any], name: str | None) -> dict[str, A
     """
     if not (p.get("api_key") or "").strip().startswith("•••"):
         return None
-    return load_ai_config()["profiles"].get(name or "") or None
+    cfg = load_ai_config()
+    saved = cfg["profiles"].get(name or "") or None
+    # Профиль с подключением отдаём уже с ключом, адресом и заголовками ПОДКЛЮЧЕНИЯ
+    return _conn_fields(cfg, saved, name=name) if saved else None
 
 
 def normalize_base_url(u: Any) -> Any:
@@ -619,16 +670,131 @@ def apply_profile_headers(headers: Any, prof: Any) -> Any:
     return out
 
 
-def _profile_dict(name: str | None, prof: dict[str, Any]) -> dict[str, Any]:
-    res = {"provider": prof.get("provider") or "lmstudio",
-           "base_url": prof.get("base_url") or PROVIDER_PRESETS.get(
-               prof.get("provider") or "lmstudio", {}).get("base_url") or DEFAULT_URL,
-           "api_key": resolve_key(prof.get("api_key") or ""),
+# ---- Подключения: ключ провайдера вводится ОДИН раз -------------------------
+# ai_config.connections["<имя>"] = {provider, base_url, api_key, headers?} — то, что раньше
+# копировалось в каждый профиль. Профиль = ссылка `connection` + модель (+ ум, параллельность).
+# Профиль старого формата (без `connection`, с provider/base_url/api_key в себе) работает
+# по-прежнему: это обратная совместимость, основной путь — подключение.
+CONN_FIELDS = ("provider", "base_url", "api_key", "headers")
+
+
+def _conn_fields(cfg: dict[str, Any] | None, prof: Any, name: str | None = None,
+                 strict: bool = True) -> dict[str, Any]:
+    """Профиль с полями ПОДКЛЮЧЕНИЯ: provider/base_url/api_key/headers берутся из
+    подключения, model/reasoning/concurrency/connection — из профиля.
+
+    Профиль старого формата (без `connection`) возвращается как есть. Ссылка на
+    отсутствующее подключение: strict — ошибка `no_connection` (вызов реально пойдёт в
+    провайдера, молча брать чужой адрес нельзя); strict=False — поля подключения просто
+    пропадают (для отображения, масок и подсчёта параллельности, где падать нельзя)."""
+    if not isinstance(prof, dict):
+        return {}
+    cname = prof.get("connection")
+    if not cname:
+        return prof
+    conns = (cfg or {}).get("connections") or {}
+    conn = conns.get(cname) if isinstance(conns, dict) else None
+    if not isinstance(conn, dict):
+        if strict:
+            raise ReelsiError(umsg("no_connection",
+                f"Подключение «{cname}» не найдено — выбери его в ⚙ «Подключения»",
+                conn=cname))
+        conn = {}
+    merged = {k: v for k, v in prof.items() if k not in CONN_FIELDS}
+    merged.update({k: conn[k] for k in CONN_FIELDS if k in conn})
+    return merged
+
+
+def _prov(cfg: dict[str, Any] | None, prof: Any) -> str | None:
+    """Провайдер профиля (с учётом подключения) для каталога моделей. Без падения."""
+    return _conn_fields(cfg, prof, strict=False).get("provider")
+
+
+def profile_secret(cfg: dict[str, Any] | None, name: str | None) -> str:
+    """Сохранённый ключ профиля — свой или его подключения. Как в файле: env:VAR не разворачивается."""
+    prof = ((cfg or {}).get("profiles") or {}).get(name or "")
+    if not isinstance(prof, dict):
+        return ""
+    return str(_conn_fields(cfg, prof, name=name, strict=False).get("api_key") or "")
+
+
+def migrate_connections(cfg: dict[str, Any]) -> bool:
+    """Старые профили -> подключения. Меняет `cfg` на месте, True — если что-то перенесено.
+
+    Профили без `connection` группируются по (провайдер, нормализованный адрес, ключ, заголовки):
+    одна группа — одно подключение. Имя — название провайдера из PROVIDER_PRESETS без пометки
+    в скобках («LM Studio», «OpenRouter»), при совпадении — « 2», « 3». LM Studio без ключа —
+    тоже подключение. У профиля поля provider/base_url/api_key/headers уходят, ставится connection.
+    Повторный вызов на перенесённом конфиге — False и без изменений. Ключи в логи не пишем."""
+    profiles = cfg.get("profiles")
+    if not isinstance(profiles, dict):
+        return False
+    legacy = [n for n, p in profiles.items() if isinstance(p, dict) and not p.get("connection")]
+    if not legacy:
+        return False
+    conns: dict[str, Any] = cfg["connections"] if isinstance(cfg.get("connections"), dict) else {}
+    groups: dict[tuple[Any, ...], str] = {}
+    for n in legacy:                                       # порядок файла — порядок подключений
+        p = profiles[n]
+        prov = str(p.get("provider") or "lmstudio")
+        base = normalize_base_url(p.get("base_url") or PROVIDER_PRESETS.get(prov, {}).get("base_url")
+                                  or DEFAULT_URL)
+        key = str(p.get("api_key") or "")
+        hdrs = p.get("headers") if isinstance(p.get("headers"), dict) else {}
+        hkey = json.dumps(sorted((str(k), str(v)) for k, v in hdrs.items()), ensure_ascii=False)
+        gk = (prov, base, key, hkey)
+        if gk not in groups:
+            label = str((PROVIDER_PRESETS.get(prov) or {}).get("label") or prov)
+            stem = label.split(" (")[0].strip() or prov
+            name, i = stem, 2
+            while name in conns:
+                name, i = f"{stem} {i}", i + 1
+            conn: dict[str, Any] = {"provider": prov, "base_url": base, "api_key": key}
+            if hdrs:
+                conn["headers"] = dict(hdrs)
+            conns[name] = conn
+            groups[gk] = name
+        p["connection"] = groups[gk]
+        for k in CONN_FIELDS:
+            p.pop(k, None)
+    cfg["connections"] = conns
+    return True
+
+
+def _backup_connections_once() -> bool:
+    """Копия ai_config.json в `.bak-connections` — один раз, до первой записи миграции.
+
+    False — копию не сняли: писать перенос нельзя, файл с ключами должен остаться как был."""
+    src = AI_CONFIG_PATH
+    bak = src + ".bak-connections"
+    if not os.path.exists(src) or os.path.exists(bak):
+        return True
+    try:
+        import shutil
+        shutil.copyfile(src, bak)
+        return True
+    except Exception as ex:
+        log.warning("не снял копию ai_config.json перед переносом ключей в подключения: %s — "
+                    "перенос пропущен, файл не тронут", ex)
+        return False
+
+
+def _profile_dict(name: str | None, prof: dict[str, Any], cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    # cfg нужен только для профиля с подключением; без него читаем конфиг сами
+    if prof.get("connection") and cfg is None:
+        cfg = load_ai_config()
+    src = _conn_fields(cfg, prof, name=name)
+    res = {"provider": src.get("provider") or "lmstudio",
+           "base_url": src.get("base_url") or PROVIDER_PRESETS.get(
+               src.get("provider") or "lmstudio", {}).get("base_url") or DEFAULT_URL,
+           "api_key": resolve_key(src.get("api_key") or ""),
            "model": prof.get("model") or DEFAULT_MODEL,
            # уровень reasoning (extended thinking) для OpenRouter: off/low/medium/high
            "reasoning": (prof.get("reasoning") or "off"),
            "name": name}
-    raw_h = prof.get("headers")
+    if prof.get("connection"):
+        res["connection"] = prof["connection"]
+    raw_h = src.get("headers")
     if isinstance(raw_h, dict):
         h = {k: resolve_key(v) for k, v in raw_h.items()
              if isinstance(k, str) and isinstance(v, str)}
@@ -650,7 +816,7 @@ def resolve_profile(model: str | None = None, url: str | None = None, name: str 
     prof = cfg["profiles"].get(name)
     if prof is None:
         name, prof = next(iter(cfg["profiles"].items()))
-    p = _profile_dict(name, prof)
+    p = _profile_dict(name, prof, cfg)
     if model:
         p["model"] = model
     if url:
@@ -674,7 +840,7 @@ def resolve_omni_profile() -> dict[str, Any] | None:
     prof = cfg["profiles"].get(name)
     if prof is None:
         return None
-    return _profile_dict(name, prof)
+    return _profile_dict(name, prof, cfg)
 
 
 def omni_local_engine() -> str:
@@ -684,19 +850,61 @@ def omni_local_engine() -> str:
     return OMNI_LOCAL_ENGINES.get(name, "qwen")
 
 
+def gigaam_installed() -> bool:
+    """Установлен ли пакет `gigaam`.
+
+    Он необязательный (requirements-optional.txt, ставится из git): без него движок GigaAM
+    падает на `import gigaam`. Отдельной функцией, а не `find_spec` в месте вызова: тесты
+    подменяют именно её и изображают отсутствие пакета на любой машине (локально пакет
+    стоит, в CI его нет)."""
+    try:
+        return importlib.util.find_spec("gigaam") is not None
+    except ValueError:
+        # модуль уже лежит в sys.modules без __spec__ (заглушка в тестах): значит, он есть
+        return True
+
+
+def _cut_fallback_engine(engine: str, emit: Callable[..., Any] | None = None) -> str:
+    """Движок, которым резать, если `engine` требует пакет gigaam, а пакета нет.
+
+    Пакета требуют движки с ключом "gigaam" в каталоге. Запасной — `ctc:ru` (wav2vec2 через
+    transformers, пакет обязательный, cut=True), иначе первый CTC-движок с cut без ключа
+    gigaam: нарезка по CTC даёт слова с родными таймингами, так что падать на импорте незачем.
+    Пакет не нужен или стоит — `engine` без изменений. Запасного нет — тоже `engine`, и
+    падение на импорте остаётся как раньше. Откат пишется в `emit` (или `print`)."""
+    from core import asr_backends
+    meta = asr_backends.engine_meta(engine)
+    if not meta or "gigaam" not in meta or gigaam_installed():
+        return engine
+    cut = [e for e in asr_backends.engines() if e.get("cut")]
+    fb = next((e for e in cut if e["id"] == "ctc:ru"), None) \
+        or next((e for e in cut if "gigaam" not in e), None)
+    if fb is None:
+        return engine
+    msg = (f"⚠ GigaAM не установлен — нарезка идёт на «{fb['label']}» "
+           "(CTC; при первом запуске скачает модель ~1.2 ГБ). "
+           "Поставить GigaAM: pip install -r requirements-optional.txt")
+    if emit:
+        emit(msg)
+    else:
+        print(msg, flush=True)
+    return fb["id"]
+
+
 def cut_asr_engine(emit: Callable[..., Any] | None = None) -> str:
     """Какой ASR-движок делает пословные тайминги для нарезки.
 
     Берётся из ai_config.json (active_cut_asr), дефолт 'gigaam'.
     Если сохранённый движок отсутствует в каталоге или не годен под рез (cut != True),
-    откатывается на 'gigaam' и сообщает об этом в лог/консоль."""
+    откатывается на 'gigaam' и сообщает об этом в лог/консоль. Если итоговому движку нужен
+    пакет gigaam, а его нет, — откат на CTC-движок (см. _cut_fallback_engine)."""
     cfg = load_ai_config()
     engine = cfg.get("active_cut_asr") or "gigaam"
     try:
         from core import asr_backends
         meta = asr_backends.engine_meta(engine)
         if meta and meta.get("cut"):
-            return engine
+            return _cut_fallback_engine(engine, emit)
         msg = f"⚠ Движок нарезки «{engine}» не найден или не годен для нарезки (cut=True) — откат на gigaam"
         if emit:
             emit(msg)
@@ -706,7 +914,7 @@ def cut_asr_engine(emit: Callable[..., Any] | None = None) -> str:
     except Exception as ex:
         log.warning("движок нарезки «%s» не проверен: %s — беру gigaam",
                     engine, ex)
-    return "gigaam"
+    return _cut_fallback_engine("gigaam", emit)
 
 
 def podcast_asr_engine(emit: Callable[..., Any] | None = None) -> str:
@@ -780,6 +988,105 @@ def model_device_cfg() -> str:
     except Exception:
         # конфиг не прочитан — авто-выбор устройства: безопасный дефолт, сам подберёт GPU или CPU
         return _device.DEVICE_AUTO
+
+
+# Сколько прогонов решения нарезки голосуют (1 = выключено, 2–3 = большинство).
+CUT_VOTES_CHOICES = (1, 2, 3)
+
+
+def cut_votes() -> int:
+    """Число прогонов `decide_markup` для голосования: ключ `cut_votes` из ai_config.
+
+    Пишет действие `set_cut_votes`. Битое или чужое значение (строка «abc», 7, bool,
+    нет файла) — 1: один прогон, как было до голосования. Исключение наружу не идёт,
+    иначе нарезка падала бы из-за опечатки в личном конфиге.
+    """
+    try:
+        raw = load_ai_config().get("cut_votes", 1)
+    except Exception:  # битый конфиг не должен ронять нарезку: один прогон, как до голосования
+        return 1
+    if isinstance(raw, bool):
+        return 1
+    try:
+        val = int(raw if isinstance(raw, int) else str(raw).strip())
+    except (ValueError, TypeError):
+        return 1
+    return val if val in CUT_VOTES_CHOICES else 1
+
+
+def cut_audio_tags() -> bool:
+    """Слушать звук при решении нарезки: метки эмоции/громкости/тона/темпа к фразам.
+
+    Ключ `cut_audio_tags` в ai_config, по умолчанию ВКЛ (замер 25.10: −21 % ошибок).
+    Пишет действие `set_cut_audio_tags`. Не-bool значение — True: опечатка в личном
+    конфиге не должна молча выключать то, что владелец включил по умолчанию.
+    """
+    try:
+        raw = load_ai_config().get("cut_audio_tags", True)
+    except Exception:  # битый конфиг не должен ронять нарезку: метки по умолчанию включены
+        return True
+    return raw if isinstance(raw, bool) else True
+
+
+# Путь решения нарезки: "text" — модель читает расшифровку, "audio" — модель со звуковым
+# входом слушает весь ролик и читает расшифровку. Умолчание — «звук»: замер 25.10.2026 на
+# 10 клипах — 106 и 116 ошибок против ~225 у текстового пути, то есть вдвое точнее.
+# Опечатка в ключе тоже даёт «звук», и это не опасно: НЕЯВНЫЙ путь «звук» включается только
+# у модели, про которую каталог точно знает, что она слышит (см. cut_path_effective) —
+# неслышащей или неизвестной модели звук по умолчанию не уходит.
+CUT_PATHS = ("text", "audio")
+
+
+def cut_path() -> str:
+    """НАСТРОЕННЫЙ путь решения нарезки: "audio" (умолчание) или "text".
+
+    Ключ `cut_path` в ai_config. Ключа нет, мусор, битый конфиг — "audio" по умолчанию;
+    каким путём нарезка пойдёт на самом деле, решает `cut_path_effective`.
+    Пишет действие `set_cut_path`.
+    """
+    try:
+        raw = load_ai_config().get("cut_path", "audio")
+    except Exception:  # битый конфиг не должен ронять нарезку: остаётся путь по умолчанию
+        return "audio"
+    return raw if raw in CUT_PATHS else "audio"
+
+
+def cut_path_explicit() -> bool:
+    """Путь решения выбран явно: ключ `cut_path` есть и равен "text" или "audio".
+
+    Явный «звук» — воля владельца (неслышащая модель тогда ошибка), неявный — только
+    умолчание, и его можно тихо откатить на текст.
+    """
+    try:
+        raw = load_ai_config().get("cut_path")
+    except Exception:  # битый конфиг: явного выбора нет
+        return False
+    return isinstance(raw, str) and raw in CUT_PATHS
+
+
+def cut_path_effective() -> str:
+    """Путь, которым нарезка пойдёт НА САМОМ ДЕЛЕ: "text" или "audio".
+
+    Настроен «текст» — текст; явный «звук» — звук (модель без звука там — ошибка
+    задачи, её показывает конвейер). «Звук» по умолчанию — только если каталог точно
+    знает, что модель шага cut_audio слышит (`audio_in is True`): свежая установка с
+    локальной моделью (LM Studio, Ollama) иначе падала бы или слала звук модели, которая
+    его не понимает. Любая ошибка при выяснении — текст: по умолчанию звук наружу
+    вслепую не шлём.
+    """
+    path = cut_path()
+    if path == "text":
+        return "text"
+    if cut_path_explicit():
+        return "audio"
+    try:
+        from . import catalog
+        prof = resolve_profile(None, None, name=step_profile("cut_audio"))
+        if catalog.caps(prof.get("provider"), prof.get("model"))["audio_in"] is True:
+            return "audio"
+    except Exception:  # нет профиля, нет сети, битый конфиг — по умолчанию звук не шлём
+        return "text"
+    return "text"
 
 
 # Свечение жёлтого глитча интро: встроенные эффекты или Deep Glow 2

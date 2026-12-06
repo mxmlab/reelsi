@@ -9,8 +9,9 @@
 #   pip install -r requirements-optional.txt
 
 # Russian CTC model: word-level cuts in GigaAM mode and subtitles with its
-# timings. Without it Whisper and Omni are available.
-gigaam @ git+https://github.com/salute-developers/GigaAM.git@7447938d791c4f3e643386ee22c33777004293a5
+# timings. Without it Whisper and Omni are available. This revision carries the
+# v4 heads (ru+en).
+gigaam @ git+https://github.com/salute-developers/GigaAM.git@e9bbf2e773eedd217c6f0d3b89b9728c41332b7d
 
 # Breath and "khe" detector (breath.py). ~2 MB, runs on CPU.
 # Without it the detector silently disables, cutting works as before.

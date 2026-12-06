@@ -32,15 +32,20 @@ CLI (тест качества на одном видео/диапазоне):
     # -> [{"start":0.0,"end":2.6,"mask": ".../roto_000.mp4","f":2.0}, ...]
 """
 from __future__ import annotations
-import os, subprocess, time
+import os, subprocess, threading, time, uuid
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Callable, Iterator, Sequence, cast
 
-from core import paths
+from core import fileio, model_service, paths, resources
 from core.app_meta import env, console_emit, wrap_emit
 from core.device import pick_device, autocast_dtype
 from core.umsg import ReelsiError, cli_error, umsg
+from core.xml2ae.parse import Cancelled
 
 _MODEL: tuple[Any, str, Any] | None = None          # (model, dev, dtype) кэш
+# Замок САМОЙ загрузки: два вызова разом (сервис гоняет куски параллельно) иначе читали бы
+# веса дважды — `_MODEL` ещё пуст у обоих. Отдельно от кэша, как `_models_load_lock` в сервисе.
+_LOAD_LOCK = threading.Lock()
 _VARIANT = "mobilenetv3"   # быстрее; "resnet50" — качественнее/медленнее
 # Фиксация коммита (голова master от 2023-03-13) для воспроизводимости и безопасности
 RVM_REPO = "PeterL1n/RobustVideoMatting:53d74c6826735f01f4406b5ca9075eee27bec094"
@@ -98,26 +103,29 @@ def _load(force_device: str | None = None) -> tuple[Any, str, Any]:
     Если запрошено другое устройство, чем в кэше — перезагрузить (и освободить старое)."""
     global _MODEL
     dev = _pick_device(force_device)
-    if _MODEL is not None:
-        if _MODEL[1] == dev:
-            return _MODEL
-        release()                                     # сменили cpu<->cuda — перегрузить
-    try:
-        import torch
-    except Exception as e:
-        raise RuntimeError("Нужен PyTorch: pip install torch torchvision (CUDA). " + str(e))
-    # RVM грузим с закреплённого коммита (голова master от 2023-03-13): ветка — это
-    # «какой код попадёт к нам сегодня», у чужого репозитория так нельзя.
-    # skip_validation=True — нарочно. В torch/hub.py (2.5.1) ref без этого флага уходит в
-    # _validate_not_a_forked_repo, а та принимает его, только если он совпал с именем
-    # ветки/тега или с sha ИХ вершины (br["commit"]["sha"].startswith(ref)), иначе
-    # ValueError: проверка сломала бы загрузку, как только в master появится новый коммит.
-    # Плюс это два неавторизованных запроса к api.github.com (лимит 60/час на IP).
-    model = torch.hub.load(RVM_REPO, _VARIANT, skip_validation=True)
-    dtype = autocast_dtype(dev)
-    model = model.to(dev, dtype).eval()
-    _MODEL = (model, dev, dtype)
-    return _MODEL
+    # Замок на всю загрузку, а не на проверку: за время ожидания замка модель уже могла
+    # появиться у соседнего вызова — поэтому `_MODEL` проверяем ещё раз внутри замка.
+    with _LOAD_LOCK:
+        if _MODEL is not None:
+            if _MODEL[1] == dev:
+                return _MODEL
+            release()                                 # сменили cpu<->cuda — перегрузить
+        try:
+            import torch
+        except Exception as e:
+            raise RuntimeError("Нужен PyTorch: pip install torch torchvision (CUDA). " + str(e))
+        # RVM грузим с закреплённого коммита (голова master от 2023-03-13): ветка — это
+        # «какой код попадёт к нам сегодня», у чужого репозитория так нельзя.
+        # skip_validation=True — нарочно. В torch/hub.py (2.5.1) ref без этого флага уходит в
+        # _validate_not_a_forked_repo, а та принимает его, только если он совпал с именем
+        # ветки/тега или с sha ИХ вершины (br["commit"]["sha"].startswith(ref)), иначе
+        # ValueError: проверка сломала бы загрузку, как только в master появится новый коммит.
+        # Плюс это два неавторизованных запроса к api.github.com (лимит 60/час на IP).
+        model = torch.hub.load(RVM_REPO, _VARIANT, skip_validation=True)
+        dtype = autocast_dtype(dev)
+        model = model.to(dev, dtype).eval()
+        _MODEL = (model, dev, dtype)
+        return _MODEL
 
 
 MIN_SEG_SEC = 0.15   # короче — не рото-ить (микро-вставки/каты дают вырез без кадров -> падение RVM)
@@ -276,12 +284,17 @@ def _mask_scale_div(src_h: int) -> int:
 
 def alpha_for_video(video: str, out_mask: str, downsample_ratio: float | None = None, bottom_pct: float = 0.0,
                     device: str | None = None, seq_chunk: int | None = None, emit: Any = console_emit,
-                    start: float = 0.0, n_frames: int | None = None) -> tuple[str, float] | None:
+                    start: float = 0.0, n_frames: int | None = None,
+                    cancel: Callable[[], bool] | None = None) -> tuple[str, float] | None:
     """RVM по `video` -> grayscale альфа-маска в `out_mask` (.mp4). Потоково:
     ffmpeg-декод (NVDEC если есть) -> RVM на GPU -> ffmpeg-энкод (NVENC если есть).
     start/n_frames: окно исходника (сек / кадров) — без промежуточного файла.
     bottom_pct (0..1): нижняя доля кадра всегда белая (стол/статичный передний план).
     device: 'cuda'|'cpu'|None(авто/env); seq_chunk: кадров за раз (память↔скорость).
+    cancel: «Стоп?» — проверяется перед каждой пачкой кадров; сработал — `Cancelled`.
+    Маска пишется во временный `*.part.mp4` и переименовывается в `out_mask` только после
+    успешного выхода энкодера: оборванный вызов не оставляет полуфайл, который `_has_frames`
+    принял бы за готовый кэш.
     Возвращает (out_mask, f) где f = во сколько раз маска мельче исходника, или None."""
     emit = wrap_emit(emit)
     model, dev, dtype = _load(device)
@@ -318,7 +331,9 @@ def alpha_for_video(video: str, out_mask: str, downsample_ratio: float | None = 
         enc += ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
     else:
         enc += ["-c:v", "libx264", "-crf", "16", "-preset", "veryfast"]
-    enc += [out_mask]
+    # Временный файл рядом: имя кончается на .mp4, чтобы ffmpeg угадал контейнер по расширению.
+    tmp = (out_mask[:-4] if out_mask.endswith(".mp4") else out_mask) + ".part.mp4"
+    enc += [tmp]
 
     dev_label = f"{dev} fp16" if dtype == torch.float16 else dev
     emit("RVM ({variant}, {dev_label}, {ow}x{oh}, seq={chunk}) -> {name}",
@@ -331,10 +346,13 @@ def alpha_for_video(video: str, out_mask: str, downsample_ratio: float | None = 
                              stderr=subprocess.DEVNULL)
     import numpy as np
     done, t0, t_rep, last = 0, time.time(), time.time(), cast(Any, None)
+    published = False
     try:
         with torch.inference_mode():
             rec = [None] * 4
             for batch in iter_frames(p_dec.stdout, frame_bytes, chunk):
+                if cancel is not None and cancel():
+                    raise Cancelled()                 # «Стоп»: finally снимет оба ffmpeg и полуфайл
                 frames = [np.frombuffer(raw, np.uint8).reshape(oh, ow, 3) for raw in batch]
                 src = torch.from_numpy(np.stack(frames)).to(dev)          # [T,H,W,3] u8
                 src = src.permute(0, 3, 1, 2).unsqueeze(0).to(dtype).div_(255)  # [1,T,3,H,W]
@@ -366,6 +384,15 @@ def alpha_for_video(video: str, out_mask: str, downsample_ratio: float | None = 
                 p_enc.stdin.write(last.tobytes())
         p_enc.stdin.close()
         p_enc.wait()
+        # Успех — только чистый выход энкодера и хотя бы один кадр. Иначе маска с
+        # дырой в хвосте легла бы в кэш как готовая.
+        if p_enc.returncode != 0:
+            raise RuntimeError("энкодер маски вышел с кодом %s: %s"
+                               % (p_enc.returncode, os.path.basename(out_mask)))
+        if not done:
+            raise RuntimeError("RVM не выдал кадры альфы (декод пуст?)")
+        os.replace(tmp, out_mask)
+        published = True
     finally:
         for p in (p_dec, p_enc):                      # без wait() на Windows висят хендлы
             try:
@@ -381,8 +408,10 @@ def alpha_for_video(video: str, out_mask: str, downsample_ratio: float | None = 
             except ReelsiError: raise
             except OSError:
                 pass  # поток уже закрыт
-    if not done:
-        raise RuntimeError("RVM не выдал кадры альфы (декод пуст?)")
+        if not published:
+            # Любой исход, кроме успеха (Стоп, сбой, OOM), не оставляет временного файла:
+            # он не маска и не кэш.
+            fileio.remove_quiet(tmp)
     emit("  · rvm готово: {done} кадров за {sec:.1f}с ({fps:.0f} fps)",
          done=done, sec=time.time() - t0, fps=done / max(time.time() - t0, 0.01))
     return (out_mask, float(div)) if _has_frames(out_mask) else None
@@ -408,6 +437,159 @@ def _mask_key(video: str, s: float, e: float, bottom_pct: float, div: int) -> st
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:16]
 
 
+# Кусок рото: (индекс в ranges, начало, конец, путь маски, кадров). Индекс нужен, чтобы
+# результаты встали в порядке `ranges`, каким бы порядком куски ни вернулись из сервиса.
+_Seg = tuple[int, float, float, str, int]
+
+
+class _Aborted(Exception):
+    """Кусок не ушёл в сервис: снятие уже решено («Стоп» или сервис недоступен)."""
+
+
+def fan_out_service(items: Sequence[Any], send: Callable[[Any], Any], *, job: str,
+                    cancel: Callable[[], bool], on_done: Callable[[Any, Any], None],
+                    on_error: Callable[[Any, BaseException], None]) -> list[Any]:
+    """Отправить все `items` сервису разом и собрать ответы. Возвращает не посчитанные.
+
+    ЗАЧЕМ РАЗОМ. Сервис сам решает, сколько кусков считать одновременно (планировщик по
+    замеренной цене), и видит их только если клиент отдаёт всю очередь сразу. По одному куску
+    за раз он параллелить не может — ради этого RVM и переехал в сервис.
+
+    СТОРОЖ. Пока есть незавершённые задачи, раз в 0.5 с смотрим «Стоп»: нажат — снимаем задание
+    (`cancel_job`) разом, ждущие и бегущие вызовы уходят с Cancelled. Метка `job` общая на весь
+    рендер, поэтому снимать её можно ТОЛЬКО по «Стопу»: недоступность сервиса в одном веере
+    (`ServiceUnavailable`) снимала бы билеты чужих клипов (30.10). Недоступность сервиса —
+    без снятия: задачи, ещё стоящие в очереди пула, в сервис не отправляются (`abort`), уже
+    отправленные досчитываются, `pool.shutdown(wait=True)` их дожидается; не посчитанное уходит
+    в возврат — их не считают здесь: вызывающий отдаёт ошибку задачи с причиной.
+
+    `on_done(item, ответ)` — кусок посчитан. `on_error(item, ex)` — иной отказ; если он бросил
+    исключение, задание снимается и исключение уходит наружу.
+
+    ПОВТОР ПОСЛЕ НЕХВАТКИ ВИДЕОПАМЯТИ. Планировщик учит число параллельных вызовов пробой: шаг
+    вверх может упереться в OOM. Сервис в этот момент уже снизил свой предел (`record_oom`),
+    поэтому кусок, упавший с OOM, уходит ПОВТОРНО один раз — при меньшем параллелизме он
+    пройдёт. Раньше он сразу уходил в `on_error`, и строгая сборка падала (`RotoIncomplete`).
+    Вторая нехватка — уже в `on_error`, как любой отказ. Повтор тут, а не у вызывающих, потому
+    что оба потребителя (рото и трек головы) идут через этот веер.
+    """
+    if not items:
+        return []
+    abort = threading.Event()
+    left: list[Any] = []
+    # Индексы кусков, которые уже ушли повторно после OOM: второй раз не повторяем.
+    retried: set[int] = set()
+
+    def run(item: Any) -> Any:
+        if abort.is_set() or cancel():
+            raise _Aborted()
+        return send(item)
+
+    pool = ThreadPoolExecutor(max_workers=min(16, len(items)))
+    ok = False
+    try:
+        # Индекс нужен для учёта повторов: сами куски могут совпадать по значению.
+        futs = {pool.submit(run, it): (idx, it) for idx, it in enumerate(items)}
+        while futs:
+            if abort.is_set() or cancel():
+                abort.set()
+                if cancel():
+                    # Снимаем КАЖДЫЙ тик, а не один раз: запрос, отправленный до «Стопа», может
+                    # дойти до сервиса позже снятия (замер: 0.5 с и больше на рукопожатие под
+                    # нагрузкой), и тогда он бежал бы свои 30 с. Повтор ловит его в очереди или
+                    # на ходу, и утечка ограничена тиком.
+                    model_service.cancel_job(job)
+            finished, _ = wait(list(futs), timeout=0.5)
+            for fut in finished:
+                idx, item = futs.pop(fut)
+                exc = fut.exception()
+                if exc is None:
+                    on_done(item, fut.result())
+                elif isinstance(exc, (_Aborted, resources.Cancelled, Cancelled)):
+                    if not cancel():              # снял не «Стоп», значит сервис недоступен
+                        left.append(item)
+                elif isinstance(exc, model_service.ServiceUnavailable):
+                    abort.set()
+                    left.append(item)
+                elif idx not in retried and not cancel() and _is_oom(exc):
+                    # Нехватка видеопамяти: предел сервис уже снизил, второй заход пройдёт.
+                    retried.add(idx)
+                    futs[pool.submit(run, item)] = (idx, item)
+                else:
+                    on_error(item, exc)
+        ok = True
+    finally:
+        if not ok:
+            abort.set()
+            if cancel():
+                model_service.cancel_job(job)     # «Стоп»: снять то, что уже ушло в сервис
+        pool.shutdown(wait=True)
+    return left
+
+
+def _alpha_service(video: str, pending: Sequence[_Seg], res: list[dict[str, Any] | None], *,
+                   bottom_pct: float, device: str | None, chunk: int, emit: Callable[..., Any],
+                   cancel: Callable[[], bool], failures: list[dict[str, Any]] | None) -> list[_Seg]:
+    """Все незакэшированные куски — сервису разом. Возвращает куски, которых сервис не посчитал.
+
+    Недоступность сервиса (не «Стоп») — `ReelsiError` с причиной: запасного пути нет (решение
+    владельца, 30.10), маску в этом процессе не считаем.
+    Метка задания берётся ЗДЕСЬ, в вызывающем потоке: из рабочих потоков пула контекст не виден.
+    """
+    job = model_service.current_job() or "rvm-" + uuid.uuid4().hex[:12]
+    total = len(pending)
+    finished = 0
+    last_report = 0.0
+
+    reasons: list[str] = []      # причина отказа сервиса — в текст ошибки задачи
+
+    def send(seg: _Seg) -> tuple[str, float] | None:
+        _i, s, _e, mask, n = seg
+        try:
+            return model_service.rvm_mask(video, mask, start=s, n_frames=n, bottom_pct=bottom_pct,
+                                          device=device, job=job, seq_chunk=chunk)
+        except model_service.ServiceUnavailable as ex:
+            reasons.append(str(ex))
+            raise
+
+    def tick() -> None:
+        # Строка прогресса — не чаще раза в 2 с; последний кусок печатаем всегда.
+        nonlocal finished, last_report
+        finished += 1
+        now = time.monotonic()
+        if finished == total or now - last_report >= 2.0:
+            last_report = now
+            emit("  · рото {done}/{total}", done=finished, total=total)
+
+    def on_done(seg: _Seg, got: tuple[str, float] | None) -> None:
+        i, s, e, _mask, _n = seg
+        if got:
+            res[i] = {"start": s, "end": e, "mask": got[0], "f": got[1]}
+        elif failures is not None:
+            failures.append({"start": s, "end": e, "error": "маска пустая"})
+        tick()
+
+    def on_error(seg: _Seg, ex: BaseException) -> None:
+        if isinstance(ex, ReelsiError):
+            raise ex
+        _i, s, e, _mask, _n = seg
+        emit("  ! RVM ошибка на {s:.2f}-{e:.2f}: {err}", s=s, e=e, err=str(ex))
+        if failures is not None:
+            # Текст для пользователя — тот же, что был у локального счёта (нехватка VRAM после ретрая).
+            failures.append({"start": s, "end": e,
+                             "error": "не хватает видеопамяти" if _is_oom(ex) else str(ex)})
+        tick()
+
+    left = fan_out_service(pending, send, job=job, cancel=cancel, on_done=on_done, on_error=on_error)
+    if left and not cancel():
+        # Без причины и без «Стопа» — вызов снят веером из-за другого участка, а не «не ответил».
+        why = reasons[0] if reasons else "вызов снят, сервис моделей отказал другому участку"
+        raise ReelsiError(umsg("roto_no_service",
+                               "сервис моделей не запустился: {why} — маска рото не посчитана",
+                               why=why))
+    return sorted(left, key=lambda seg: seg[0])
+
+
 def alpha_for_ranges(video: str, ranges: Sequence[Any], out_dir: str, bottom_pct: float = 0.0,
                      device: str | None = None, seq_chunk: int | None = None, emit: Any = console_emit, cache_dir: str | None = None,
                      cancel: Callable[[], bool] | None = None, failures: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -425,7 +607,11 @@ def alpha_for_ranges(video: str, ranges: Sequence[Any], out_dir: str, bottom_pct
     cancel — колбэк «нажали Стоп?»: проверяется ПЕРЕД каждым куском. Рото — самый
     долгий этап сборки (сотни кусков на шестиминутном ролике), и без этой проверки
     «Стоп» не давал ничего: джоб смотрел на флаг только между ФАЙЛАМИ. Уже
-    посчитанные маски остаются в кэше и переиспользуются на следующей сборке."""
+    посчитанные маски остаются в кэше и переиспользуются на следующей сборке.
+
+    Незакэшированные куски идут в сервис моделей РАЗОМ (`model_service.rvm_mask`): планировщик
+    сервиса сам решает, сколько их считать одновременно, — это и даёт выигрыш перед последовательным
+    циклом. Сервис недоступен — задача падает (`ReelsiError`): запасного пути нет (30.10)."""
     emit = wrap_emit(emit)
     cancel = cancel or (lambda: False)
     if not os.path.isfile(video):
@@ -441,12 +627,10 @@ def alpha_for_ranges(video: str, ranges: Sequence[Any], out_dir: str, bottom_pct
     # тихо не срабатывало, хотя фактический чанк на CUDA равен SEQ_CHUNK.
     # _pick_device — тот же резолвер, что внутри _load, только без загрузки модели.
     chunk = int(seq_chunk or (SEQ_CHUNK if _pick_device(device) == "cuda" else 2))
-    res, n_cache = cast(list[dict[str, Any]], []), 0
+    res: list[dict[str, Any] | None] = [None] * len(ranges)
+    pending: list[_Seg] = []
+    n_cache = 0
     for i, (s, e) in enumerate(ranges):
-        if cancel():
-            emit("  ⏹ рото прервано на {cur}/{total} — посчитанные маски в кэше",
-                 cur=i + 1, total=len(ranges))
-            break
         if e - s < MIN_SEG_SEC:                   # микро-диапазон — рото не нужен и ломает вырез
             if e > s:
                 emit("  · пропуск рото {s:.2f}-{e:.2f} (короче {min_sec:g}с)",
@@ -454,65 +638,22 @@ def alpha_for_ranges(video: str, ranges: Sequence[Any], out_dir: str, bottom_pct
             continue
         mask = os.path.join(cache_dir, f"roto_{_mask_key(video, s, e, bottom_pct, div)}.mp4")
         if _has_frames(mask):                     # уже считали этот камера+фрагмент — реюз
-            res.append({"start": float(s), "end": float(e), "mask": mask, "f": float(div)})
+            res[i] = {"start": float(s), "end": float(e), "mask": mask, "f": float(div)}
             n_cache += 1
             continue
-        n = max(1, int(round((e - s) * fps)))     # ровно столько кадров, сколько у вставки
-        try:
-            out = alpha_for_video(video, mask, bottom_pct=bottom_pct, device=device,
-                                  seq_chunk=chunk, emit=emit, start=s, n_frames=n)
-            if out:
-                res.append({"start": float(s), "end": float(e), "mask": out[0], "f": out[1]})
-            else:
-                if failures is not None:
-                    failures.append({"start": float(s), "end": float(e), "error": "маска пустая"})
-        except ReelsiError: raise
-        except Exception as ex:
-            # CUDA OOM — особый случай: рото теперь сплошное на весь хрон, у 6-минутного
-            # ролика это сотни диапазонов. Раньше цикл ловил ЛЮБУЮ ошибку и шёл дальше,
-            # держа модель в VRAM: при зажатой памяти (рядом LM Studio) OOM повторялся
-            # на каждом сегменте, каждый раз поднимая и убивая два ffmpeg. На Windows
-            # это не «упало с OOM», а повисшая машина. Освобождаем память и один раз
-            # пробуем меньшим чанком; не помогло — выходим с внятным сообщением.
-            if _is_oom(ex):
-                emit("  ! видеопамять кончилась на {s:.2f}-{e:.2f} — освобождаю и пробую мельче",
-                     s=s, e=e)
-                release(emit=emit)
-                if chunk > 2:
-                    try:
-                        out = alpha_for_video(video, mask, bottom_pct=bottom_pct, device=device,
-                                              seq_chunk=2, emit=emit, start=s, n_frames=n)
-                        if out:
-                            res.append({"start": float(s), "end": float(e),
-                                        "mask": out[0], "f": out[1]})
-                            chunk = 2                # дальше идём мельче, не упираясь снова
-                            continue
-                        else:
-                            if failures is not None:
-                                failures.append({"start": float(s), "end": float(e),
-                                                 "error": "маска пустая"})
-                            chunk = 2
-                            continue
-                    except ReelsiError: raise
-                    except Exception as ex2:
-                        # Повтор мельче тоже упал: строка в журнал, иначе причина пропадёт за общим «рото прервано».
-                        emit("  ! повтор мельче тоже упал: {err}", err=str(ex2)[:200])
-                        ex = ex2
-                release(emit=emit)
-                emit("  ! рото прервано: не хватает видеопамяти. Закрой LM Studio/другие "
-                     "модели и собери заново (готовые маски переиспользуются из кэша).")
-                if failures is not None:
-                    for s_rem, e_rem in ranges[i:]:
-                        if e_rem - s_rem >= MIN_SEG_SEC:
-                            failures.append({"start": float(s_rem), "end": float(e_rem),
-                                             "error": "не хватает видеопамяти"})
-                break
-            emit("  ! RVM ошибка на {s:.2f}-{e:.2f}: {err}", s=s, e=e, err=str(ex))
-            if failures is not None:
-                failures.append({"start": float(s), "end": float(e), "error": str(ex)})
+        # Ровно столько кадров, сколько у вставки.
+        pending.append((i, float(s), float(e), mask, max(1, int(round((e - s) * fps)))))
+    # Незакэшированные куски — сервису разом (он сам решает, сколько считать сразу). Сервис
+    # недоступен — `_alpha_service` бросает ReelsiError: запасного пути нет (решение владельца, 30.10).
+    if pending and not cancel():
+        _alpha_service(video, pending, res, bottom_pct=bottom_pct, device=device,
+                       chunk=chunk, emit=emit, cancel=cancel, failures=failures)
+    if any(res[seg[0]] is None for seg in pending) and cancel():
+        emit("  ⏹ рото прервано на {cur}/{total} — посчитанные маски в кэше",
+             cur=sum(1 for r in res if r is not None), total=len(ranges))
     if n_cache:
         emit("  · рото из кэша: {count} сегм. (не пересчитывал)", count=n_cache)
-    return res
+    return [r for r in res if r is not None]
 
 
 if __name__ == "__main__":

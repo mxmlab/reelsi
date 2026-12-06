@@ -188,7 +188,7 @@ def nvidia_free_mib() -> int | None:
 
 
 # Сколько секунд помнить замер свободной VRAM. nvidia-smi — отдельный процесс (~100 мс на
-# вызов), а спрашивают его часто: эмоции жёлтых — на каждое окно, `wait_for_vram` опрашивает
+# вызов), а спрашивают его часто: эмоции жёлтых — на каждое окно, планировщик сервиса опрашивает
 # карту раз в 0.5 с. Свежести в одну секунду хватает: слоты и сессии решают по объёму, а не по
 # миллисекундам, а два-три опроса подряд без нового процесса — это уже выигрыш.
 FREE_VRAM_TTL_S = 1.0
@@ -266,6 +266,136 @@ def vram_total_mib() -> int | None:
     except Exception:
         pass  # torch недоступен/без GPU — размер карты останется неизвестным
     return None
+
+
+# --------------------------------------------------------------------------- #
+# Видеопамять СВОЕГО процесса: цена вызова без чужих процессов карты
+# --------------------------------------------------------------------------- #
+# Почему не свободная память карты. Карта общая: 30.10 цена вызова снятия фона записалась
+# 7776 МБ — в те же секунды шла нарезка, и её память попала в замер. Для цены вызова нужна
+# только память самого процесса сервиса; свободная память карты остаётся для решения «влезает».
+_OWN_VRAM_LOCK = threading.Lock()
+# Открытые запросы PDH по процессам: pid → читатель. Открываем один раз и переиспользуем:
+# открытие счётчика дорогое, а замер идёт на каждом вызове.
+_OWN_VRAM_READERS: dict[int, Callable[[], int | None]] = {}
+_PDH_MORE_DATA = 0x800007D2
+# PDH_NO_DATA — не сбой, а «у процесса сейчас 0 МиБ»: процесс ещё не занимал видеопамять (до первой
+# загрузки весов счётчик пуст). Если отдать None, первая загрузка весов мерилась бы по всей карте —
+# ровно тем путём, которым 30.10 чужая память попала в цену загрузки.
+_PDH_NO_DATA = 0x800007D5
+_NVML_READY = False
+
+
+def own_vram_mib(pid: int | None = None) -> int | None:
+    """Выделенная видеопамять процесса `pid` (по умолчанию — свой) в МиБ; None — меры нет.
+
+    Windows — счётчик PDH `\\GPU Process Memory(pid_<PID>_*)\\Dedicated Usage` (тот же, что у
+    диспетчера задач, без pywin32). Не Windows — NVML, если установлен `pynvml`. Любой сбой —
+    None, а не исключение: вызывающий тогда мерит прежним способом.
+    """
+    pid = os.getpid() if pid is None else int(pid)
+    try:
+        if platform.system() == "Windows":
+            return _pdh_own_vram_mib(pid)
+        return _nvml_own_vram_mib(pid)
+    except ReelsiError:
+        raise
+    except Exception:
+        return None  # сбой меры — «не знаем», а не падение замера вызова
+
+
+def _pdh_own_vram_mib(pid: int) -> int | None:
+    """Память процесса по PDH; запрос открывается один раз на процесс (замок — на потоки)."""
+    with _OWN_VRAM_LOCK:
+        reader = _OWN_VRAM_READERS.get(pid)
+        if reader is None:
+            reader = _open_pdh_reader(pid)
+            if reader is None:
+                return None  # счётчик не добавился: не кэшируем, попробуем на следующем вызове
+            _OWN_VRAM_READERS[pid] = reader
+        return reader()
+
+
+def _open_pdh_reader(pid: int) -> Callable[[], int | None] | None:
+    """Открыть запрос PDH на видеопамять процесса; None — счётчик не добавился.
+
+    Структуры объявлены внутри функции: `ctypes.WinDLL` есть только на Windows, а модуль грузится
+    и на других платформах. Типы — голые ctypes (`c_ulong` для DWORD и т. п.), без `ctypes.wintypes`:
+    тот модуль на не-Windows не гарантирован, и тесты с подменой PDH должны идти и там.
+    """
+    import ctypes
+
+    class _Fmt(ctypes.Structure):
+        _fields_ = [("CStatus", ctypes.c_ulong), ("pad", ctypes.c_ulong),
+                    ("largeValue", ctypes.c_longlong)]
+
+    class _Item(ctypes.Structure):
+        _fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", _Fmt)]
+
+    # WinDLL — через getattr: под linux в типах его нет, и mypy --platform linux падал бы на
+    # attr-defined. Проверку sys.platform здесь не ставим: test_device_own_vram подменяет WinDLL
+    # и идёт на Linux, отсечка по платформе убрала бы этот путь из тестов.
+    pdh = getattr(ctypes, "WinDLL")("pdh")  # noqa: B009
+    fmt_large = 0x00000400  # PDH_FMT_LARGE: значение 64-битное, в байтах
+    query = ctypes.c_void_p()
+    if pdh.PdhOpenQueryW(None, None, ctypes.byref(query)) != 0:
+        return None
+    counter = ctypes.c_void_p()
+    path = "\\GPU Process Memory(pid_%d_*)\\Dedicated Usage" % pid
+    if pdh.PdhAddEnglishCounterW(query, path, None, ctypes.byref(counter)) != 0:
+        pdh.PdhCloseQuery(query)
+        return None
+
+    def read() -> int | None:
+        collect = pdh.PdhCollectQueryData(query) & 0xFFFFFFFF
+        if collect == _PDH_NO_DATA:
+            return 0  # процесс ещё не занимал видеопамять — см. _PDH_NO_DATA
+        if collect != 0:
+            return None  # любой другой код сбора — меры нет
+        size = ctypes.c_ulong(0)
+        count = ctypes.c_ulong(0)
+        # Первый вызов без буфера отдаёт размер; код «данных нет» здесь тоже означает 0 МиБ.
+        r = pdh.PdhGetFormattedCounterArrayW(counter, fmt_large, ctypes.byref(size),
+                                             ctypes.byref(count), None) & 0xFFFFFFFF
+        if r == _PDH_NO_DATA:
+            return 0
+        if r != _PDH_MORE_DATA:
+            return None
+        buf = (ctypes.c_byte * size.value)()
+        r = pdh.PdhGetFormattedCounterArrayW(counter, fmt_large, ctypes.byref(size),
+                                             ctypes.byref(count), buf) & 0xFFFFFFFF
+        if r == _PDH_NO_DATA:
+            return 0
+        if r != 0:
+            return None
+        items = ctypes.cast(buf, ctypes.POINTER(_Item))
+        # Экземпляров несколько (по одному на адаптер/LUID процесса) — суммируем.
+        return sum(items[i].FmtValue.largeValue for i in range(count.value)) // (1024 * 1024)
+
+    return read
+
+
+def _nvml_own_vram_mib(pid: int) -> int | None:
+    """Память процесса по NVML: сумма по картам; pynvml нет или сбой — None."""
+    global _NVML_READY
+    try:
+        import pynvml
+    except ImportError:
+        return None
+    with _OWN_VRAM_LOCK:
+        if not _NVML_READY:
+            pynvml.nvmlInit()
+            _NVML_READY = True
+        total = 0
+        for i in range(pynvml.nvmlDeviceGetCount()):
+            handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+            procs = (pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
+                     + pynvml.nvmlDeviceGetGraphicsRunningProcesses(handle))
+            mine = [p.usedGpuMemory for p in procs if p.pid == pid]
+            if any(m is None for m in mine):
+                return None  # драйвер не отдал память процесса — меры нет, а не ноль
+            total += max(mine, default=0)  # процесс может стоять и в вычислительных, и в графических
+    return total // (1024 * 1024)
 
 
 def parallel_width_budget(free_mib: int | None = None) -> int | None:

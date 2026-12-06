@@ -42,7 +42,7 @@ def js():
 def podcast_block(html):
     """Карточка «Подкаст → рилсы» целиком: от её открывающего div до карточки «Проект» (П18: обычная карточка, не details)."""
     start = html.index('<div class="card" id="podcast_card">')
-    return html[start:html.index('<h2><span class="k">◆</span>Проект</h2>', start)]
+    return html[start:html.index('<h2><span class="k">◆</span>Проект ', start)]
 
 
 @pytest.fixture(scope="module")
@@ -55,7 +55,7 @@ def podcast_tab(html):
 def test_podcast_card_sits_between_gdrive_and_project(html):
     """Блок подкаста — сразу после гугл-диска и до карточки «Проект» на шаге 1."""
     gdrive = '<div class="card" id="gdrive_card">'
-    project = '<h2><span class="k">◆</span>Проект</h2>'
+    project = '<h2><span class="k">◆</span>Проект '
     assert html.count(gdrive) == 1 and html.count(project) == 1
     g = html.index(gdrive)
     p = html.index('<div class="card" id="podcast_card">')
@@ -73,7 +73,7 @@ def test_gdrive_and_podcast_cards_are_plain_cards_not_details(html):
     for card in ('<div class="card" id="gdrive_card">', '<div class="card" id="podcast_card">'):
         body = html[html.index(card) + len(card):]
         assert body.lstrip().startswith("<h2>"), "первым в карточке — один заголовок h2"
-    step1 = html[html.index('id="gdrive_card"'):html.index('<h2><span class="k">◆</span>Проект</h2>')]
+    step1 = html[html.index('id="gdrive_card"'):html.index('<h2><span class="k">◆</span>Проект ')]
     assert "<summary" not in step1, "в карточках Google Drive и подкаста нет summary"
     assert "</details>" not in step1, "свёрнутых блоков на шаге 1 больше нет"
 
@@ -178,7 +178,7 @@ def test_podcast_tab_is_listed_after_cut_and_before_markup(html):
 
 def test_podcast_tab_panel_has_step_settings(podcast_tab):
     """Панель: модель и ум шага podcast, движок расшифровки и язык."""
-    assert 'data-prof="podcast"' in podcast_tab
+    assert 'data-conn="podcast"' in podcast_tab and 'data-model="podcast"' in podcast_tab
     assert 'data-reas="podcast"' in podcast_tab
     assert 'id="reas_hint_podcast"' in podcast_tab
     assert 'id="podcast_asr"' in podcast_tab and 'onchange="setPodcastAsr(this.value)"' in podcast_tab

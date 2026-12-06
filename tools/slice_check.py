@@ -127,14 +127,14 @@ ENV_LINUX_SSH = "REELSI_LINUX_SSH"
 ENV_SLICE_WORKDIR = "REELSI_SLICE_WORKDIR"
 DEFAULT_LINUX_IMAGE = "reelsi-ci:py310"
 REQUIREMENTS_FILES = ("requirements.txt", "requirements-optional.txt", "requirements-dev.txt")
-COMPILE_PATHS = ("api", "core", "tools", "tests", "webui.py", "reelsi.py", "doctor.py")
-CLI_HELP = (("reelsi.py",), ("-m", "core.omni_cut"), ("-m", "core.gigaam_cut"))
+COMPILE_PATHS = ("api", "core", "tools", "tests", "webui.py", "doctor.py")
+CLI_HELP = (("webui.py",), ("-m", "core.omni_cut"), ("-m", "core.gigaam_cut"))
 # Аргументы шага pip-audit (в т. ч. список `--ignore-vuln`) берутся из строки джобы
 # `scan`, а не держатся копией здесь: список исключений меняется вместе с
 # уязвимостями, и копия разъехалась бы с CI — либо красный CI после зелёного среза,
 # либо тихо пропущенная уязвимость. Сторож — tests/test_ci_scan.py.
 CI_WORKFLOW = os.path.join(".github", "workflows", "ci.yml")
-PIP_AUDIT_REQUIREMENTS = "requirements.txt"
+PIP_AUDIT_REQUIREMENTS = "constraints.txt"
 PIP_AUDIT_NO_NETWORK_REASON = ("нет сети: база уязвимостей недоступна, "
                                "зависимости не проверены")
 
@@ -155,7 +155,7 @@ STEP_HINTS = {
     "jsx": "node --check по ExtendScript и static/app/*.js",
     "smoke": "compileall и --help точек входа",
     "requirements": "pip install --dry-run по requirements*.txt и чтение их в системной кодировке",
-    "pip-audit": "pip-audit -r requirements.txt с исключениями из строки джобы scan в ci.yml",
+    "pip-audit": "pip-audit -r constraints.txt с исключениями из строки джобы scan в ci.yml",
     "gitleaks": "gitleaks dir --redact -c .gitleaks.toml",
     "linux": "pytest в docker с --init по ssh на Linux-хосте",
 }
@@ -597,7 +597,7 @@ def step_requirements(tree: str) -> StepResult:
     pip падал на не-ASCII комментарии в `requirements*.txt` ещё до разбора. Именно
     поэтому файлы читаются ещё и в ней, а не только в utf-8-sig.
     """
-    args = [sys.executable, "-m", "pip", "install", "--dry-run", "--no-deps"]
+    args = [sys.executable, "-m", "pip", "install", "--dry-run", "--no-deps", "-c", "constraints.txt"]
     for name in REQUIREMENTS_FILES:
         args += ["-r", name]
     res = run_command(args, tree)
@@ -618,7 +618,7 @@ def step_requirements(tree: str) -> StepResult:
 
 
 def _parse_ci_pip_audit_args_text(text: str) -> str | None:
-    """Извлекает аргументы после 'pip-audit -r requirements.txt' в шаге джобы scan."""
+    """Извлекает аргументы после 'pip-audit -r constraints.txt' в шаге джобы scan."""
     in_jobs = False
     in_scan_job = False
 
@@ -640,7 +640,7 @@ def _parse_ci_pip_audit_args_text(text: str) -> str | None:
         if not in_scan_job:
             continue
 
-        # Строка шага: `pip-audit -r requirements.txt` и, если есть, аргументы за ней.
+        # Строка шага: `pip-audit -r constraints.txt` и, если есть, аргументы за ней.
         m_run = re.search(r"^\s*pip-audit\s+-r\s+" + re.escape(PIP_AUDIT_REQUIREMENTS)
                           + r"(?:\s+(.*))?$", raw_line)
         if m_run:
@@ -686,7 +686,7 @@ def pip_audit_command(ci_args: str = "") -> list[str]:
 
 
 def step_pip_audit(tree: str) -> StepResult:
-    """`pip-audit -r requirements.txt` с исключениями из ci.yml — джоба `scan`.
+    """`pip-audit -r constraints.txt` с исключениями из ci.yml — джоба `scan`.
 
     Исключения здесь не дублируются: строка читается из `ci.yml` среза, а разбор
     «за что исключение» живёт комментариями рядом с ней. Без пакета или без сети шаг

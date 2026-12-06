@@ -32,6 +32,7 @@ sys.path.insert(0, ROOT)
 
 import api.render as render  # noqa: E402
 from core import aerender, render_job  # noqa: E402
+import ae_fake  # noqa: E402  (подставной AfterFX по тексту мастера)
 
 
 def _fileurl(p):
@@ -97,7 +98,7 @@ def test_combined_render_stages_and_monotonicity(batch_fixture, tmp_path, monkey
     )
     # Открытая копия After Effects останавливает прогон ДО запуска AfterFX (задание
     # AE-Hygiene) — в тесте AE «закрыт», иначе результат зависел бы от машины.
-    monkeypatch.setattr(render_job, "ae_running", lambda: False)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: False)
 
     # Список записанных состояний (pct, stage_label, stage_done, stage_total, cur)
     history = []
@@ -131,18 +132,10 @@ def test_combined_render_stages_and_monotonicity(batch_fixture, tmp_path, monkey
             exe = str(cmd[0]).lower()
 
             if "afterfx" in exe:
-                aep_path = os.path.join(outdir, "reelsi_batch.aep")
-                aelog_path = os.path.join(outdir, "reelsi_batch.aelog.txt")
-                with open(aep_path, "wb") as f:
-                    f.write(b"fake_aep")
-                combined_jsx = os.path.abspath(os.path.join(outdir, "Reelsi_all.jsx")).replace("\\", "/")
-                with open(aelog_path, "w", encoding="utf-8") as f:
-                    f.write("REELSI-MASTER: начат\n")
-                    f.write(f"evalFile ok: {combined_jsx}\n")
-                    f.write("таймлайн ok: C0233\n")
-                    f.write("таймлайн ok: C0234\n")
-                    f.write("REELSI-MASTER: готово\n")
-                self.stdout = iter(["AfterFX master execution finished"])
+                # Журнал и проект пишет подставной AfterFX по тексту своего скрипта: часть
+                # набора — в _parts/, слияние — отдельно (см. tests/ae_fake.py).
+                ae_fake.respond(cmd, ["C0233", "C0234"])
+                self.stdout = iter(["AfterFX finished"])
             elif "aerender" in exe:
                 batch_aer_cmds.append(cmd)
                 aerender_lines = [
@@ -258,7 +251,7 @@ def test_single_render_stages_and_monotonicity(batch_fixture, tmp_path, monkeypa
     )
     # Открытая копия After Effects останавливает прогон ДО запуска AfterFX (задание
     # AE-Hygiene) — в тесте AE «закрыт», иначе результат зависел бы от машины.
-    monkeypatch.setattr(render_job, "ae_running", lambda: False)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: False)
 
     history = []
 
@@ -402,11 +395,19 @@ def test_combined_phase1_eta_baseline_or_blank(batch_fixture, tmp_path, monkeypa
     """Правило ETA на фазе 1 живого пути «Один на всё»: без статистики
     прошлых прогонов — ETA=None (прочерк); со статистикой — базовая оценка фазы и
     eta_preliminary=True. Сборку таймлайнов подменяем: проверяется состояние интерфейса
-    в начале фазы, а у самой сборки свои тесты."""
+    в начале фазы, а у самой сборки свои тесты.
+
+    Что поменялось (SV4): таймлайны собираются пулом по одному ролику, поэтому подменяется
+    `timeline_source` (сборка одного таймлайна), а не `build_combined`. Поиск AE конвейер
+    делает до сборки — его тоже подменяем, иначе тест зависел бы от машины.
+    """
     from core import xml2ae
+    from core.xml2ae import build as xbuild
 
     stats = tmp_path / "stats_eta.json"
     monkeypatch.setenv("REELSI_RENDER_STATS", str(stats))
+    monkeypatch.setattr(render_job, "find_ae",
+                        lambda: ("fake_AfterFX.exe", "fake_aerender.exe", "Adobe After Effects 2026"))
     outdir = str(tmp_path / "jsx_out_eta")
     render_dir = str(tmp_path / "exp_eta")
     batch = [
@@ -415,16 +416,17 @@ def test_combined_phase1_eta_baseline_or_blank(batch_fixture, tmp_path, monkeypa
     ]
     starts = []
 
-    def fake_build_combined(jobs, out_jsx, **kw):
+    def fake_timeline_source(j, idx, total, **kw):
         with render.RLOCK:
             starts.append((render.RJOB.get("stage_label"), render.RJOB.get("eta"),
                            render.RJOB.get("eta_phase"), render.RJOB.get("eta_total"),
                            render.RJOB.get("eta_preliminary")))
         raise xml2ae.Cancelled()      # до AE этот тест не доходит: он про фазу 1
 
-    monkeypatch.setattr(xml2ae, "build_combined", fake_build_combined)
+    monkeypatch.setattr(xbuild, "timeline_source", fake_timeline_source)
 
     def run():
+        starts.clear()
         render.RJOB.update(
             running=True, done=False, log=[], pct=None, cur="", ae="",
             out_dir=render_dir, result=[], failed=[], cancel=False,
@@ -436,12 +438,13 @@ def test_combined_phase1_eta_baseline_or_blank(batch_fixture, tmp_path, monkeypa
             ]
         )
         render_job.run_render_combined(render.RJOB, batch, outdir, render_dir)
+        return list(starts)
 
-    # 1) Статистики нет — ETA не выдумывается, в интерфейсе прочерк
-    run()
-    assert starts == [("сборка таймлайнов", None, None, None, False)], starts
+    # 1) Статистики нет — ETA не выдумывается, в интерфейсе прочерк (оба ролика видят одно и то же)
+    got = run()
+    assert got and all(s == ("сборка таймлайнов", None, None, None, False) for s in got), got
 
     # 2) Статистика есть (5 с / 36 с / 83 с на ролик) — оценка на 2 ролика, preliminary
     aerender.save_render_stats(10, 50.0, 360.0, 830.0)
-    run()
-    assert starts[1] == ("сборка таймлайнов", 10.0, 10.0, 248.0, True), starts[1]
+    got = run()
+    assert got and all(s == ("сборка таймлайнов", 10.0, 10.0, 248.0, True) for s in got), got

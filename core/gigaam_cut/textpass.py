@@ -19,10 +19,11 @@ from __future__ import annotations
 import string
 from typing import Any, Callable
 
-from core import transcribe
+from core import model_service
 from core import terms
 from core.asr_merge import merge_words
-from core.gpulock import gpu_lock
+from core.umsg import ReelsiError, umsg
+from core.xml2ae.parse import Cancelled
 
 # Пунктуация Whisper, которую снимаем с краёв слов для нарезки. Дефисы внутри слова
 # не трогаем: «по-русски» должно остаться одним словом.
@@ -34,21 +35,33 @@ def _cut_form(w: str) -> str:
     return w.strip(_EDGE_PUNCT).lower()
 
 
+def _whisper_words(wav_path: str, size: str, emit: Callable[..., Any]) -> list[dict[str, Any]]:
+    """Слова Whisper для второго прохода — только от сервиса моделей (запасного пути нет, 30.10).
+
+    Веса Whisper живут в сервисе между роликами, и ролик не ждёт чужой замок: слоты сервиса сами
+    решают, сколько счётов идёт разом. Сервиса нет — `ReelsiError`: модель здесь не грузим.
+    """
+    try:
+        return model_service.asr_words(wav_path, "whisper", size, {})
+    except model_service.ServiceUnavailable as ex:
+        raise ReelsiError(umsg("textpass_no_service",
+                               "сервис моделей не запустился: {why} — текст нарезки (Whisper) не посчитан",
+                               why=str(ex))) from ex
+
+
 def text_pass(wav_path: str, words: list[dict[str, Any]], engine: str,
               emit: Callable[..., Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
     """Прогнать ролик через Whisper и поправить им написание слов CTC.
 
     Возвращает `(слова_для_нарезки, слова_для_субтитров)`. При любой ошибке второго
     движка — `(words, None)`: нарезка из-за него падать не должна, текст остаётся от CTC.
+    «Стоп» (`Cancelled`) — не ошибка движка: его глотать нельзя, нарезка обязана остановиться.
+    Отказ сервиса моделей (`ReelsiError`) тоже наружу: запасного пути нет (30.10), и тихий откат
+    к CTC-тексту скрыл бы, что Whisper не работал.
     """
     try:
         size = engine.split(":", 1)[1]
-        with gpu_lock("текст нарезки", emit=emit):
-            try:
-                txt = transcribe.transcribe(wav_path, model_size=size, emit=emit)
-            finally:
-                # Выгружаем ВСЕГДА, и при падении тоже: занятая VRAM на Windows вешает машину.
-                transcribe.release_model()
+        txt = _whisper_words(wav_path, size, emit)
         merged, st = merge_words(words, txt, time_tol=0.3, sim_min=0.3)
         sub: list[dict[str, Any]] = [{"w": m["w"], "start": m["start"], "end": m["end"]}
                                      for m in merged]
@@ -60,6 +73,10 @@ def text_pass(wav_path: str, words: list[dict[str, Any]], engine: str,
         for m in merged:
             w = _cut_form(m["w"]) or m.get("ctc_w") or m["w"]
             cut.append(dict(m, w=w))
+    except Cancelled:
+        raise
+    except ReelsiError:
+        raise
     except Exception as ex:
         emit("⚠ текст нарезки: {engine} не отработал ({err}) — текст остаётся от CTC",
              engine=engine, err=str(ex))

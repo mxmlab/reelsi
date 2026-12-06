@@ -28,8 +28,8 @@ from core.applog import get_logger
 from core.render_job import RenderJob
 from core.umsg import ReelsiError, umsg
 from .inserts import _convert_inserts
-from ._core import (JOB, LOCK, _cross_lock_acquire, _cross_lock_release, bp, jstr,
-                    journal_bind, journal_interrupted, local_host, log_entry, umsg_err)
+from ._core import (bp, jstr, journal_bind, journal_interrupted, local_host, log_entry,
+                    umsg_err)
 
 log = get_logger("reelsi.render")
 
@@ -89,8 +89,8 @@ def render_kill() -> None:
 @bp.route("/api/render_run", methods=["POST"])
 def api_render_run() -> Response:
     """Запустить безголовый рендер. body: {jobs, outdir?, render_dir, engine?}.
-    Свой RJOB, но ОБЩИЙ лок задач с нарезкой и сборкой .jsx:
-    две тяжёлые задачи на одной видеокарте одновременно не идут.
+    Свой RJOB. Лок задач с нарезкой и сборкой .jsx не берёт (SV7b): видеокарту делят
+    аренды сервиса ресурсов, двойной клик отсекает только RJOB["running"].
 
     `engine` — «ae» (по умолчанию, прежний путь: AfterFX + aerender) или «builtin»
     (рендер без After Effects, кадры снимает наш же предпросмотр). Встроенному нужен
@@ -107,19 +107,13 @@ def api_render_run() -> Response:
         # журнале) — в core/render_job.py: роут только вынимает строки из тела запроса.
         task = render_job.prepare_render_task(jstr(d, "engine"), jstr(d, "render_dir"),
                                               jstr(d, "outdir"), local_host())
+        # Защита ОТ ДВОЙНОГО КЛИКА — только своя: повторный рендер при идущем рендере. Нарезка
+        # и сборка больше не блокируют рендер (SV7b): каждое задание ждёт свою очередь за
+        # видеокартой в сервисе ресурсов, а не получает отказ «уже выполняется».
         with RLOCK:
             if RJOB["running"]:
                 raise ReelsiError(umsg("render_busy",
                                       "Рендер уже идёт — дождись конца или нажми «Остановить»"))
-        # Общий лок задач (тот же, что берёт job_start у нарезки и сборки): без него
-        # рендер стартовал поверх идущего джоба — две тяжёлые задачи на одной
-        # видеокарте, да ещё обе пишут <outdir>/<stem>.jsx. JOB["running"] проверяем
-        # отдельно: между «занял JOB» и «взял лок» у job_start есть окно.
-        with LOCK:
-            job_busy = JOB["running"]
-        if job_busy or not _cross_lock_acquire():
-            raise ReelsiError(umsg("busy_wait",
-                                  "Уже выполняется другая задача — дождись или смотри Логи"))
         try:
             with RLOCK:
                 RJOB.update(running=True, done=False, log=[], pct=None, cur="", ae="",
@@ -138,7 +132,6 @@ def api_render_run() -> Response:
         except Exception:
             with RLOCK:
                 RJOB["running"] = False
-            _cross_lock_release()          # поток не родился — лок не оставляем занятым
             raise
         return jsonify(ok=True)
     except (ReelsiError, SystemExit) as e:

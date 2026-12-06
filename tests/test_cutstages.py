@@ -7,10 +7,9 @@
 Список ступеней нарезки должен быть единственным источником правды.
 Тест проверяет:
 - normalize({}) возвращает дефолты и ветку gigaam;
-- pauses="loud" переключает ветку на vad и гасит ступени sense, refine, breath;
+- старое pauses="loud" читается молча как "speech", ветка gigaam, ступени не гасятся;
 - включённые breath, dedupe или sense принудительно зажигают asr;
 - при pauses="off" и всех снятых ступенях asr=False;
-- ступени, недоступные в выбранной ветке, отсутствуют в нормализованном словаре;
 - нормализация идемпотентна: normalize(normalize(x)[0]) == normalize(x).
 """
 import pytest
@@ -18,7 +17,11 @@ from core import cutstages
 
 
 def test_normalize_empty_returns_defaults_and_gigaam():
-    """normalize({}) возвращает дефолты и ветку gigaam."""
+    """normalize({}) возвращает дефолты и ветку gigaam.
+
+    «Голос и паузы» включена по умолчанию и гасит подгон, вздохи и края: они остаются в словаре,
+    но выключены. Их собственные умолчания (True) видны, когда «Голос» выключен — см. ниже.
+    """
     stages, branch = cutstages.normalize({})
     assert branch == "gigaam"
     assert stages == {
@@ -26,24 +29,42 @@ def test_normalize_empty_returns_defaults_and_gigaam():
         "asr": True,
         "sense": True,
         "dedupe": False,
-        "refine": True,
-        "breath": True,
+        "voice": True,
+        "refine": False,
+        "breath": False,
+        "edges": False,
         "draft": False,
     }
 
 
-def test_normalize_loud_switches_to_vad_and_drops_gigaam_stages():
-    """pauses='loud' даёт ветку vad и исключает sense, refine, breath."""
-    stages, branch = cutstages.normalize({"pauses": "loud"})
-    assert branch == "vad"
-    assert "sense" not in stages
-    assert "refine" not in stages
-    assert "breath" not in stages
-    assert "pauses" in stages
-    assert "asr" in stages
+def test_voice_off_brings_back_replaced_stages_defaults():
+    """Выключил «Голос» — заменённые ступени снова по своим умолчаниям (True)."""
+    stages, _ = cutstages.normalize({"voice": False})
+    assert stages["voice"] is False
+    for key in ("refine", "breath", "edges"):
+        assert stages[key] is True, key
+
+
+def test_voice_replaces_is_data_not_code():
+    """Список заменяемых ступеней — поле `replaces` в данных, а не второй список в коде."""
+    voice = next(s for s in cutstages.STAGES if s["key"] == "voice")
+    assert voice["replaces"] == ["refine", "breath", "edges"]
+    assert voice["default"] is True and voice["needs"] == ["asr"]
+    assert "voice" in cutstages.DEFAULTS
+
+
+def test_legacy_loud_reads_as_speech_and_keeps_gigaam_stages():
+    """Старое сохранённое pauses='loud' читается молча как 'speech': ветка gigaam,
+    ступени sense, refine, breath НЕ гасятся. Значение лежит в ui_state.json и
+    localStorage у людей — ошибкой или пропавшей нарезкой оно быть не должно."""
+    stages, branch = cutstages.normalize({"pauses": "loud", "voice": False})
+    assert branch == "gigaam"
+    assert stages["pauses"] == "speech"
+    assert stages["asr"] is True
+    for key in ("sense", "refine", "breath"):
+        assert stages[key] is True, key
     assert "dedupe" in stages
     assert "draft" in stages
-    assert stages["pauses"] == "loud"
 
 
 def test_asr_computed_from_needs_and_pauses():
@@ -53,6 +74,7 @@ def test_asr_computed_from_needs_and_pauses():
     - при pauses='off' и снятых зависимых ступенях asr=False."""
     # pauses='speech' -> asr=True
     stages, _ = cutstages.normalize({
+        "voice": False,
         "pauses": "speech",
         "sense": False,
         "dedupe": False,
@@ -63,6 +85,7 @@ def test_asr_computed_from_needs_and_pauses():
 
     # pauses='off', но sense=True -> asr=True
     stages, _ = cutstages.normalize({
+        "voice": False,
         "pauses": "off",
         "sense": True,
         "dedupe": False,
@@ -73,6 +96,7 @@ def test_asr_computed_from_needs_and_pauses():
 
     # pauses='off', но breath=True -> asr=True
     stages, _ = cutstages.normalize({
+        "voice": False,
         "pauses": "off",
         "sense": False,
         "dedupe": False,
@@ -83,6 +107,7 @@ def test_asr_computed_from_needs_and_pauses():
 
     # pauses='off', но dedupe=True -> asr=True
     stages, _ = cutstages.normalize({
+        "voice": False,
         "pauses": "off",
         "sense": False,
         "dedupe": True,
@@ -93,6 +118,7 @@ def test_asr_computed_from_needs_and_pauses():
 
     # pauses='off', refine=True (не требует asr), остальные False -> asr=False
     stages, _ = cutstages.normalize({
+        "voice": False,
         "pauses": "off",
         "sense": False,
         "dedupe": False,
@@ -103,6 +129,7 @@ def test_asr_computed_from_needs_and_pauses():
 
     # pauses='off' и всё снято -> asr=False
     stages, _ = cutstages.normalize({
+        "voice": False,
         "pauses": "off",
         "sense": False,
         "dedupe": False,
@@ -111,21 +138,6 @@ def test_asr_computed_from_needs_and_pauses():
         "draft": False,
     })
     assert stages["asr"] is False
-
-
-def test_unavailable_stages_removed_from_result():
-    """Ступени, недоступные в ветке (например, sense в vad), отсутствуют в результате."""
-    stages, branch = cutstages.normalize({
-        "pauses": "loud",
-        "sense": True,
-        "refine": True,
-        "breath": True,
-        "dedupe": False,
-    })
-    assert branch == "vad"
-    assert "sense" not in stages
-    assert "refine" not in stages
-    assert "breath" not in stages
 
 
 @pytest.mark.parametrize("raw_input", [

@@ -67,7 +67,7 @@
   </div>
 
   <div class="card">
-    <h2><span class="k">◆</span>Проект</h2>
+    <h2><span class="k">◆</span>Проект <span class="i" data-t="Пары камер для нарезки добавляются в очередь кнопками «В очередь», «Авто-пары по имени» или «Подбор по звуку».">!</span></h2>
     <div class="row">
       <div class="grow"><label for="base">Папка проекта (где камеры)</label><input id="base" style="width:100%" oninput="saveState()"></div>
       <div><label>Камер <span class="i" data-t="Сколько файлов клеим и сводим вместе. Обычно 1–2. При 2+ камеры синхронятся по звуку автоматически.">!</span></label>
@@ -78,7 +78,7 @@
           <label><input type="radio" name="cams" value="4" onchange="setMode()"> 4</label>
         </div>
       </div>
-      <button onclick="loadCams()">Пересканировать папки</button>
+      <button id="rescanbtn" onclick="loadCams()">Пересканировать папки</button>
     </div>
     <div id="caminfo" class="muted mono" style="margin-top:10px;font-size:12px"></div>
     <div id="camrows" class="camgrid" style="margin-top:12px"></div>
@@ -92,7 +92,6 @@
       <button class="sm" onclick="clearQueue()">Очистить очередь</button>
     </div>
     <table id="qt"><thead><tr><th>#</th><th>Камеры</th><th></th></tr></thead><tbody></tbody></table>
-    <div id="qtempty" class="empty">Очередь пуста. Пары добавляются кнопками «В очередь», «Авто-пары по имени» или «Подбор по звуку».</div>
   </div>
 
   <div class="card">
@@ -112,15 +111,9 @@
            и переключатели прогона — что именно думает и слушает, настраивается один раз. -->
       <div style="align-self:flex-end"><span class="lnk" tabindex="0" role="button" onclick="openAISettings('cut')" aria-label="Модели нарезки" data-t="Модели нарезки: ИИ-профиль, «ум» нарезки и движок Omni (кто слушает звук). Настраивается один раз, действует на всех страницах."><span data-ic="gear"></span></span></div>
     </div>
-    <div id="cutsum" class="muted mono" style="margin-top:8px;font-size:11.5px"></div>
     <div class="navbar">
-      <button class="primary" id="runai" onclick="runAI()"><span data-ic="ai"></span> ИИ-нарезка</button>
+      <button class="primary" id="runai" onclick="runAI()" data-t=""><span data-ic="ai"></span> ИИ-нарезка</button>
       <button id="runclassic" onclick="runCustom()"><span data-ic="cut"></span> Кастом</button>
-      <!-- «самопроверка» и «Движок самопроверки» убраны 2026-08-11: режим нарезки
-           GigaAM (дефолт) возвращается из omni_cut до блока селфчека, так что оба
-           контрола ничего не делали. Путь жив только у «Старого» режима; вернуть
-           решено осознанно — см. ROADMAP. -->
-      <label class="chk" style="margin:0" data-t="ЭКСПЕРИМЕНТ: Qwen-Omni смотрит черновик кусками и пишет замечания ревьюера (обрывы мысли, невырезанные дубли, затянутые места) в <клип>.review.json и лог. Монтаж НЕ меняет — только советы. Дорого: +минуты и 7.5 ГБ VRAM свопом на клип. Черновик собирается автоматически вместе с ревью."><input type="checkbox" id="chk_review">Omni-ревью</label>
     </div>
   </div>
 
@@ -902,6 +895,9 @@
           <button class="sm" id="illopen" type="button" onclick="closeModal('mbAISettings');openInsLib()" aria-label="Открыть базу вставок" data-t="Что в окне базы вставок: папки для скана, импорт новых файлов в папку базы и список файлов — описания правятся прямо в списке."><span data-ic="book"></span>Открыть базу вставок…</button></div>
         <div class="setrow"><label>Временные файлы <span class="i" data-t="Удаляет временные файлы в папке результата; прокси спросит отдельно, рото не трогается.">!</span></label>
           <button class="sm" id="navclean" type="button" onclick="cleanTmp()" aria-label="Очистить временные файлы"><span data-ic="broom"></span>Очистить</button></div>
+        <div class="sect">Корзина <span class="i" data-t="Удалённые клипы и подкасты лежат в корзине — их можно вернуть. На этих файлах (в них твои правки нарезки) программу можно дообучать. Не нужно — очисти: файлы удалятся насовсем.">!</span></div>
+        <div class="setrow" style="gap:8px;align-items:center;flex-wrap:wrap"><span id="trashSum" class="hint" style="flex:1 1 auto;font-size:12px">—</span>
+          <button class="sm" id="trashEmptyBtn" onclick="trashEmpty()" disabled>Очистить корзину</button></div>
         <div class="sethdr">Экспорт</div>
         <div class="setrow"><label for="dlfmt">Формат скачивания <span class="i" data-t="В чём скачивать таймлайн кнопкой «Скачать» у клипа на шаге 2: XML — откроется и в Premiere, и в DaVinci Resolve; .drp — родной проект Resolve со вставками и субтитрами (переживает перенос).">!</span></label>
           <select id="dlfmt" class="dlfmt" aria-label="Формат скачивания" onchange="dlFmtSet(this.value)"><option value="xml">XML</option><option value="drp">.drp</option></select></div>
@@ -919,13 +915,32 @@
     <div class="aistab" id="aistab_cut" role="tabpanel" aria-labelledby="aistabbtn_cut" aria-hidden="true" style="display:none">
       <div class="mbody" style="display:flex;flex-direction:column;gap:11px">
         <div class="sect" style="margin-top:0">Шаг «Нарезка» <span class="i" data-t="Здесь выбирается, КТО работает на шаге нарезки. Сами действия — кнопки запуска и галки черновика/ревью — остались на странице.">!</span></div>
-        <div class="setrow"><label>Модель нарезки <span class="i" data-t="Какая ИИ-модель (профиль) думает НА ШАГЕ НАРЕЗКИ — решает, что вырезать. Выбирается ОТДЕЛЬНО от разметки: нарезке обычно нужна модель посильнее (с reasoning), разметке хватит быстрой/дешёвой. Профили заводятся в ⚙ «Подключения». В облако уходит ТОЛЬКО текст (слова с таймингами).">!</span></label>
-          <select data-prof="cut" aria-label="Модель нарезки" onchange="setStepProfile(this)"></select></div>
-        <div class="setrow"><label>Ум нарезки <span class="i" data-t="Сколько модель ДУМАЕТ перед ответом на этом шаге. Off — отвечает сразу (быстро и дёшево). Уровни (Low/Medium/High/Max…) — сначала рассуждает, потом отвечает: дольше и дороже, но точнее. Список уровней — из каталога models.dev: показываются только те, что модель реально умеет. Нарезке думать НАДО: без размышлений модель путает, какой из повторов чистовой, и вырезает нужный заход вместо брошенного (замер на C1353). Работает только у моделей с поддержкой reasoning (OpenRouter/Claude); у остальных параметр не шлётся.">!</span></label>
-          <select data-reas="cut" aria-label="Ум нарезки" onchange="setStepReasoning(this)"></select>
+        <div class="setrow" id="cut_path_row"><label>Путь решения <span class="i" data-t="Текст — модель читает расшифровку (и метки звука, если включены). Звук — модель с аудиовходом слушает весь ролик и читает расшифровку: замер — ошибок вдвое меньше, дороже в несколько раз. «Звук» — по умолчанию; если модель шага не принимает звук, нарезка сама идёт по тексту; на пути «звук» звук ролика уходит провайдеру модели.">!</span></label>
+          <select id="cut_path" aria-label="Путь решения нарезки" onchange="setCutPath(this.value)"><option value="text">Текст</option><option value="audio">Звук</option></select></div>
+        <div class="setrow" id="cut_row_text_prof"><label>Модель нарезки (текст) <span class="i" data-t="Какая ИИ-модель (профиль) думает НА ШАГЕ НАРЕЗКИ — решает, что вырезать. Выбирается ОТДЕЛЬНО от разметки: нарезке обычно нужна модель посильнее (с reasoning), разметке хватит быстрой/дешёвой. Подключение — где ключ; модель — любая из списка провайдера. Профиль для неё заведётся сам. В облако уходит ТОЛЬКО текст (слова с таймингами).">!</span></label>
+          <span class="stepmodel" style="flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:6px">
+            <select data-conn="cut" aria-label="Подключение нарезки (текст)" onchange="stepConnChange(this)" style="flex:0 0 42%;min-width:0"></select>
+            <input data-model="cut" list="dl_model_cut" aria-label="Модель нарезки (текст)" autocomplete="off" onfocus="stepModelFocus(this)" onchange="stepModelChange(this)" style="flex:1;min-width:0">
+            <datalist id="dl_model_cut"></datalist>
+            <span class="hint" id="model_hint_cut" style="flex:0 0 100%;display:none"></span></span></div>
+        <div class="setrow" id="cut_row_audio_prof"><label>Модель нарезки (звук) <span class="i" data-t="Модель, которая СЛУШАЕТ ролик на пути «звук». Нужна модель со звуковым входом (например Gemini через OpenRouter). Подключение — где ключ; модель — из списка провайдера, профиль заведётся сам.">!</span></label>
+          <span class="stepmodel" style="flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:6px">
+            <select data-conn="cut_audio" aria-label="Подключение нарезки (звук)" onchange="stepConnChange(this)" style="flex:0 0 42%;min-width:0"></select>
+            <input data-model="cut_audio" list="dl_model_cut_audio" aria-label="Модель нарезки (звук)" autocomplete="off" onfocus="stepModelFocus(this)" onchange="stepModelChange(this)" style="flex:1;min-width:0">
+            <datalist id="dl_model_cut_audio"></datalist>
+            <span class="hint" id="model_hint_cut_audio" style="flex:0 0 100%;display:none"></span></span></div>
+        <div class="setrow" id="cut_row_text_reas"><label>Ум нарезки (текст) <span class="i" data-t="Сколько модель ДУМАЕТ перед ответом на этом шаге. Off — отвечает сразу (быстро и дёшево). Уровни (Low/Medium/High/Max…) — сначала рассуждает, потом отвечает: дольше и дороже, но точнее. Список уровней — из каталога models.dev: показываются только те, что модель реально умеет. Нарезке думать НАДО: без размышлений модель путает, какой из повторов чистовой, и вырезает нужный заход вместо брошенного (замер на C1353). Работает только у моделей с поддержкой reasoning (OpenRouter/Claude); у остальных параметр не шлётся.">!</span></label>
+          <select data-reas="cut" aria-label="Ум нарезки (текст)" onchange="setStepReasoning(this)"></select>
           <span class="hint" id="reas_hint_cut" style="display:none"></span></div>
+        <div class="setrow" id="cut_row_audio_reas"><label>Ум нарезки (звук) <span class="i" data-t="Сколько модель ДУМАЕТ перед ответом на пути «звук». По умолчанию Low: замер 25.10 на Gemini 3.8 Flash. Выключить размышления у некоторых моделей нельзя (провайдер требует reasoning). Работает только у моделей с поддержкой reasoning.">!</span></label>
+          <select data-reas="cut_audio" aria-label="Ум нарезки (звук)" onchange="setStepReasoning(this)"></select>
+          <span class="hint" id="reas_hint_cut_audio" style="display:none"></span></div>
+        <div class="setrow"><label for="cut_votes">Прогонов решения <span class="i" data-t="Модель решения шумит от прогона к прогону: на одном и том же ролике то оставит кусок, то вырежет. 2–3 прогона голосуют большинством — ошибок меньше (замер −12 %), зато стоимость вызовов модели ×N. Время то же: прогоны идут параллельно. 1 — один прогон, как раньше.">!</span></label>
+          <select id="cut_votes" aria-label="Прогонов решения" onchange="setCutVotes(this.value)"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></div>
+        <div class="setrow" id="cut_row_tags"><label>Слушать звук <span class="i" data-t="Модель решения видит только текст, а дубль владелец выбирает на слух. Включено — каждая фраза приходит с метками звука: эмоционально, громко/тихо, живая интонация/монотонно, быстро/медленно (замер: ошибок на 21 % меньше). Эмоцию считает модель GigaAM-Emo; без неё метки громкости, тона и темпа всё равно считаются.">!</span></label>
+          <label class="chk" style="gap:7px;align-items:center;margin:0"><input type="checkbox" id="cut_audio_tags" aria-label="Слушать звук при решении" onchange="setCutAudioTags(this.checked)"> Эмоция, громкость, темп</label></div>
         <div class="setrow"><label for="conc_cut">Роликов одновременно <span class="i" data-t="Сколько роликов ИИ-нарезка режет сразу. Пусто — как в профиле модели (облако 4). Распознавание и вздохи идут в сервисе моделей — параллельно, по слотам; сколько их на этой машине, видно под полем. С локальной моделью (LM Studio) — всегда по одному: она делит видеокарту с сервисом.">!</span></label>
-          <input type="number" id="conc_cut" min="1" max="16" step="1" placeholder="…" onchange="setStepConcurrency(this)"><span class="hint" id="modelslots" style="flex:0 0 auto;white-space:nowrap"></span></div>
+          <input type="number" id="conc_cut" min="1" max="16" step="1" placeholder="…" onchange="setStepConcurrency(this)"><span class="hint" id="modelslots" style="flex:0 0 auto;white-space:nowrap"></span><span class="i" id="modelslotsi" data-t="" style="display:none">!</span></div>
         <div class="setrow"><label for="model_device">Где считать модели <span class="i" data-t="На чём сервис моделей считает распознавание, вздохи и эмоции — он держит их веса в памяти и считает параллельно, по слотам. «Авто» — видеокарта, если она есть, иначе процессор; «Видеокарта» — только карта (быстрее всего, но занимает её память); «Процессор» — не занимает видеопамять вовсе: так работают на машине без карты и так освобождают карту под локальную LLM (LM Studio, Ollama). Смена перезапускает сервис при следующем запросе.">!</span></label>
           <select id="model_device" aria-label="Где считать модели" onchange="setModelDevice(this.value)"><option value="auto">Авто</option><option value="cuda">Видеокарта</option><option value="cpu">Процессор</option></select></div>
         <div class="setrow"><label for="omniprofile">Движок Omni (слух) <span class="i" data-t="Кто СЛУШАЕТ звук и расшифровывает дословно для Omni-транскрипции (шаг 2 / облако): «Qwen2.5-Omni» = локально; «GigaAM-v3 (RU)» = локальная CTC-модель; облачный профиль = аудио-чанки уходят провайдеру (Gemini/OpenRouter/свой vLLM). На нарезку не влияет — движок нарезки выбирается ниже.">!</span></label>
@@ -934,23 +949,13 @@
           <select id="cut_asr" onchange="setCutAsr(this.value)"></select></div>
         <div class="setrow"><label for="cut_text_asr">Движок нарезки (текст) <span class="i" data-t="Второй проход Whisper после движка таймингов: он только правит написание слов, а сами слова и их тайминги остаются от движка таймингов — нарезка не сдвигается. Субтитры при этом пишутся в XML сразу при нарезке, и разметка на шаге 2 их уже не распознаёт заново. «Выкл» — как раньше: текст от движка таймингов, субтитры на шаге 2.">!</span></label>
           <select id="cut_text_asr" onchange="setCutTextAsr(this.value)"></select></div>
-        <div class="sect">Ступени нарезки <span class="i" data-t="Ступени кастомной нарезки. Паузы выбирают ветку: по речи (GigaAM) или по громкости (VAD). Ступени речевой ветки недоступны при нарезке по громкости.">!</span></div>
+        <div class="sect">Ступени нарезки <span class="i" data-t="Ступени кастомной нарезки. Паузы режутся по словам (речь, GigaAM) или не режутся вовсе.">!</span></div>
         <div id="cut_stages_list" style="display:flex;flex-direction:column;gap:8px"></div>
-        <div id="vad_thresholds_box" style="display:none;flex-direction:column;gap:11px">
-          <div class="sethdr">Пороги VAD (по громкости)</div>
-          <div class="setrow"><label for="vad_thresh">Порог тишины (дБ) <span class="i" data-t="Уровень над шумом фона (floor + N дБ) для детекции речи. По умолчанию 18 дБ.">!</span></label>
-            <input type="number" id="vad_thresh" class="sm" style="max-width:100px" step="1" onchange="setVadThreshold('vad_thresh', this.value)"></div>
-          <div class="setrow"><label for="vad_min_silence">Мин. пауза (с) <span class="i" data-t="Паузы короче этого значения не вырезаются. По умолчанию 0.30 с.">!</span></label>
-            <input type="number" id="vad_min_silence" class="sm" style="max-width:100px" step="0.01" onchange="setVadThreshold('min_silence', this.value)"></div>
-          <div class="setrow"><label for="vad_pad">Паддинг (с) <span class="i" data-t="Отступ с краёв кусков речи для сохранения окончаний. По умолчанию 0.08 с.">!</span></label>
-            <input type="number" id="vad_pad" class="sm" style="max-width:100px" step="0.01" onchange="setVadThreshold('pad', this.value)"></div>
-        </div>
+        <div class="setrow"><label for="cut_votes_custom">Прогонов решения <span class="i" data-t="Сколько прогонов решения у кастомной нарезки. «Как в настройках» — число из строки «Прогонов решения» выше; 2–3 прогона голосуют большинством.">!</span></label>
+          <select id="cut_votes_custom" aria-label="Прогонов решения у кастомной нарезки" onchange="saveState()"><option value="">как в настройках</option><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></div>
         <div class="sect">Страница нарезки <span class="i" data-t="Какие блоки показывать на странице нарезки. Снял галку — блока на странице нет вовсе; работа в нём (скачивание, подкасты на диске) не теряется — вернёшь галку, всё на месте.">!</span></div>
         <div class="setrow"><label class="chk pgblk" style="gap:7px;align-items:center;margin:0"><input type="checkbox" id="show_gdrive" checked onchange="setPageBlock('gdrive', this.checked)"> Гугл-диск</label></div>
         <div class="setrow"><label class="chk pgblk" style="gap:7px;align-items:center;margin:0"><input type="checkbox" id="show_podcast" checked onchange="setPageBlock('podcast', this.checked)"> Подкаст → рилсы</label></div>
-        <div class="sect">Корзина <span class="i" data-t="Удалённые клипы и подкасты лежат в корзине — их можно вернуть. На этих файлах (в них твои правки нарезки) программу можно дообучать. Не нужно — очисти: файлы удалятся насовсем.">!</span></div>
-        <div class="setrow" style="gap:8px;align-items:center;flex-wrap:wrap"><span id="trashSum" class="hint" style="flex:1 1 auto;font-size:12px">—</span>
-          <button class="sm" id="trashEmptyBtn" onclick="trashEmpty()" disabled>Очистить корзину</button></div>
       </div>
     </div>
 
@@ -958,8 +963,12 @@
     <div class="aistab" id="aistab_podcast" role="tabpanel" aria-labelledby="aistabbtn_podcast" aria-hidden="true" style="display:none">
       <div class="mbody" style="display:flex;flex-direction:column;gap:11px">
         <div class="sect" style="margin-top:0">Шаг «Подкаст» <span class="i" data-t="Здесь выбирается, КТО работает на шаге «Подкаст → рилсы»: кто выбирает куски, кто расшифровывает и на каком языке. Сам разбор запускается на шаге 1, в блоке «Подкаст».">!</span></div>
-        <div class="setrow"><label>Модель выбора кусков <span class="i" data-t="Какая ИИ-модель (профиль) выбирает куски подкаста для рилсов. Профили заводятся в ⚙ «Подключения». В облако уходит только текст расшифровки.">!</span></label>
-          <select data-prof="podcast" aria-label="Модель выбора кусков" onchange="setStepProfile(this)"></select></div>
+        <div class="setrow"><label>Модель выбора кусков <span class="i" data-t="Какая ИИ-модель выбирает куски подкаста для рилсов. Подключение — где ключ; модель — из списка провайдера, профиль заведётся сам. В облако уходит только текст расшифровки.">!</span></label>
+          <span class="stepmodel" style="flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:6px">
+            <select data-conn="podcast" aria-label="Подключение выбора кусков" onchange="stepConnChange(this)" style="flex:0 0 42%;min-width:0"></select>
+            <input data-model="podcast" list="dl_model_podcast" aria-label="Модель выбора кусков" autocomplete="off" onfocus="stepModelFocus(this)" onchange="stepModelChange(this)" style="flex:1;min-width:0">
+            <datalist id="dl_model_podcast"></datalist>
+            <span class="hint" id="model_hint_podcast" style="flex:0 0 100%;display:none"></span></span></div>
         <div class="setrow"><label>Ум выбора кусков <span class="i" data-t="Какая модель и насколько думает, выбирая куски подкаста для рилсов. Off — отвечает сразу (быстро и дёшево); уровни — сначала рассуждает, потом отвечает (дольше, но точнее).">!</span></label>
           <select data-reas="podcast" aria-label="Ум выбора кусков" onchange="setStepReasoning(this)"></select>
           <span class="hint" id="reas_hint_podcast" style="display:none"></span></div>
@@ -987,10 +996,10 @@
       <div class="mbody" style="display:flex;flex-direction:column;gap:11px">
         <div class="sect" style="margin-top:0">Разметка <span class="i" data-t="Здесь выбирается, какие модели работают на жёлтых словах, вставках и интро.">!</span></div>
         <div class="ais-matrix" role="table" aria-label="Модели разметки">
-          <div class="ais-matrix-row ais-matrix-head" role="row"><span role="columnheader">Задача</span><span role="columnheader">Модель</span><span role="columnheader">Ум</span></div>
-          <div class="ais-matrix-row" role="row"><span role="rowheader">Жёлтые</span><select data-prof="yellow" aria-label="Модель: Жёлтые" onchange="setStepProfile(this)"></select><select data-reas="yellow" aria-label="Ум: Жёлтые" onchange="setStepReasoning(this)"></select><span class="hint" id="reas_hint_yellow" style="display:none"></span></div>
-          <div class="ais-matrix-row" role="row"><span role="rowheader">Вставки</span><select data-prof="inserts" aria-label="Модель: Вставки" onchange="setStepProfile(this)"></select><select data-reas="inserts" aria-label="Ум: Вставки" onchange="setStepReasoning(this)"></select><span class="hint" id="reas_hint_inserts" style="display:none"></span></div>
-          <div class="ais-matrix-row" role="row"><span role="rowheader">Интро</span><select data-prof="intro" aria-label="Модель: Интро" onchange="setStepProfile(this)"></select><select data-reas="intro" aria-label="Ум: Интро" onchange="setStepReasoning(this)"></select><span class="hint" id="reas_hint_intro" style="display:none"></span></div>
+          <div class="ais-matrix-row ais-matrix-head" role="row"><span role="columnheader">Задача</span><span role="columnheader">Модель <span class="i" data-t="Подключение — где ключ; модель — любая из списка провайдера. Профиль для неё заведётся сам.">!</span></span><span role="columnheader">Ум</span></div>
+          <div class="ais-matrix-row" role="row"><span role="rowheader">Жёлтые</span><span class="stepmodel" style="display:flex;flex-wrap:wrap;gap:6px;min-width:0"><select data-conn="yellow" aria-label="Подключение: Жёлтые" onchange="stepConnChange(this)" style="flex:0 0 42%;min-width:0"></select><input data-model="yellow" list="dl_model_yellow" aria-label="Модель: Жёлтые" autocomplete="off" onfocus="stepModelFocus(this)" onchange="stepModelChange(this)" style="flex:1;min-width:0"><datalist id="dl_model_yellow"></datalist><span class="hint" id="model_hint_yellow" style="flex:0 0 100%;display:none"></span></span><select data-reas="yellow" aria-label="Ум: Жёлтые" onchange="setStepReasoning(this)"></select><span class="hint" id="reas_hint_yellow" style="display:none"></span></div>
+          <div class="ais-matrix-row" role="row"><span role="rowheader">Вставки</span><span class="stepmodel" style="display:flex;flex-wrap:wrap;gap:6px;min-width:0"><select data-conn="inserts" aria-label="Подключение: Вставки" onchange="stepConnChange(this)" style="flex:0 0 42%;min-width:0"></select><input data-model="inserts" list="dl_model_inserts" aria-label="Модель: Вставки" autocomplete="off" onfocus="stepModelFocus(this)" onchange="stepModelChange(this)" style="flex:1;min-width:0"><datalist id="dl_model_inserts"></datalist><span class="hint" id="model_hint_inserts" style="flex:0 0 100%;display:none"></span></span><select data-reas="inserts" aria-label="Ум: Вставки" onchange="setStepReasoning(this)"></select><span class="hint" id="reas_hint_inserts" style="display:none"></span></div>
+          <div class="ais-matrix-row" role="row"><span role="rowheader">Интро</span><span class="stepmodel" style="display:flex;flex-wrap:wrap;gap:6px;min-width:0"><select data-conn="intro" aria-label="Подключение: Интро" onchange="stepConnChange(this)" style="flex:0 0 42%;min-width:0"></select><input data-model="intro" list="dl_model_intro" aria-label="Модель: Интро" autocomplete="off" onfocus="stepModelFocus(this)" onchange="stepModelChange(this)" style="flex:1;min-width:0"><datalist id="dl_model_intro"></datalist><span class="hint" id="model_hint_intro" style="flex:0 0 100%;display:none"></span></span><select data-reas="intro" aria-label="Ум: Интро" onchange="setStepReasoning(this)"></select><span class="hint" id="reas_hint_intro" style="display:none"></span></div>
         </div>
         <div class="setrow"><label for="conc_markup">Роликов одновременно <span class="i" data-t="Сколько роликов «Разметить всё» гонит сразу (жёлтые, вставки и ИИ-интро). Пусто — как в профиле модели (облако 4).">!</span></label>
           <input type="number" id="conc_markup" min="1" max="16" step="1" placeholder="…" onchange="setStepConcurrency(this)"></div>
@@ -1085,19 +1094,22 @@
          Кнопки одной формы, прямоугольные: «Сохранить» отличается только заливкой. -->
     <div class="aistab" id="aistab_models" role="tabpanel" aria-labelledby="aistabbtn_models" aria-hidden="false">
     <div class="mbody conn">
+      <!-- Слева два списка: подключения (ключ вводится один раз) и профили (подключение + модель). -->
       <div class="conn-list">
+        <div class="muted" style="font-size:11px;text-transform:uppercase;margin:2px 2px 4px">Подключения</div>
+        <div id="connList"></div>
+        <div class="muted" style="font-size:11px;text-transform:uppercase;margin:12px 2px 4px">Профили</div>
         <div id="aisList"></div>
       </div>
       <div class="grow" style="display:flex;flex-direction:column;gap:10px;min-height:0">
-        <div class="conn-body" id="connBody">
+        <!-- Сверху — подключение: провайдер, адрес и ключ. Со своим подвалом; не прокручивается. -->
+        <div class="conn-body" id="connSec" style="flex:none;overflow:visible">
           <div class="conn-name">
-            <input id="ais_name" aria-label="Название профиля" placeholder="Например: Claude Sonnet" autocomplete="off">
-            <button class="sm" id="aisActive" onclick="aiSetMakeActive()" aria-label="Сделать активным" data-t="Сделать этот профиль активным: он подставляется по умолчанию там, где шаг не выбрал модель отдельно."><span data-ic="target"></span></button>
-            <button class="sm" id="aisClone" onclick="aiSetClone()" aria-label="Дублировать профиль" data-t="Дублировать профиль: копия с тем же провайдером, адресом, ключом и моделью — так заводят вторую модель того же провайдера."><span data-ic="copy"></span></button>
-            <button class="sm" id="aisDel" onclick="aiSetDelete()" aria-label="Удалить профиль" data-t="Удалить профиль. Шаги, которые смотрели на него, переключатся на активный — проверь вкладки «Нарезка» и «Разметка»."><span data-ic="trash"></span></button>
+            <input id="conn_name" aria-label="Название подключения" placeholder="Например: OpenRouter" autocomplete="off">
+            <button class="sm" id="conn_del" onclick="connDelete()" aria-label="Удалить подключение" data-t="Удалить подключение. Если профили на него ссылаются, удаление не пройдёт: сначала переведи их на другое подключение." style="display:none"><span data-ic="trash"></span></button>
           </div>
           <div class="conn-row">
-            <label for="ais_provider">Провайдер</label>
+            <label for="ais_provider">Провайдер <span class="i" data-t="Подключение — провайдер и ключ, вводятся один раз. Профиль — подключение и модель: новых профилей под каждую модель ключ больше не требует.">!</span></label>
             <select id="ais_provider" onchange="aiSetProv()">
               <option value="lmstudio">LM Studio (локально)</option>
               <option value="commandcode">CommandCode</option>
@@ -1120,36 +1132,58 @@
             <label for="ais_key">Ключ <span class="i" data-t="Хранится ТОЛЬКО на сервере в reelsi/ai_config.json (файл в .gitignore, в гит не попадает). В браузер отдаётся маской •••…, не трогаешь поле — ключ не меняется. Вместо ключа можно написать env:ИМЯ_ПЕРЕМЕННОЙ — тогда ключ берётся из окружения и в ai_config.json не попадает.">!</span></label>
             <span class="conn-ctl">
               <input id="ais_key" type="password" autocomplete="new-password" placeholder="для LM Studio не нужен" oninput="aiSyncKeyType(this.value)">
-              <button class="sm" id="connTest" onclick="aiSetTest()" data-t="Мини-запрос через данные формы: провайдер отвечает — значит адрес, ключ и модель рабочие.">Проверить</button>
-              <span id="connTestRes" class="muted"></span>
+              <button class="sm" id="conn_check" onclick="connCheck()" data-t="Список моделей по сохранённому подключению: провайдер отвечает — значит адрес и ключ рабочие. Несохранённые правки не проверяются.">Проверить</button>
+              <span id="conn_res" class="muted"></span>
             </span>
           </div>
           <div id="ais_key_warn" class="err" style="display:none"></div>
+          <details class="conn-adv">
+            <summary>Дополнительно — заголовки</summary>
+            <div class="conn-row" style="align-items:flex-start">
+              <label for="ais_headers">Доп. заголовки <span class="i" data-t="По одному заголовку в строке, формат Имя: значение. Нужны провайдерам вроде Azure OpenAI (api-key) и корпоративным шлюзам. Значение можно задать как env:ИМЯ_ПЕРЕМЕННОЙ — тогда оно берётся из окружения и в ai_config.json не попадает.">!</span></label>
+              <textarea id="ais_headers" rows="2" style="resize:vertical;font-family:monospace;font-size:12px"></textarea>
+            </div>
+          </details>
+          <div class="conn-foot">
+            <span id="conn_dirty" class="muted"></span>
+            <span id="conn_status" class="muted"></span>
+            <span class="grow"></span>
+            <button class="sm" id="conn_cancel" onclick="connCancel()" data-t="Вернуть поля подключения к сохранённому: несохранённые правки отменяются.">Отмена</button>
+            <button class="primary sm" id="conn_save" onclick="connSave()" data-t="Записать подключение в ai_config.json. Пустое имя — отказ. Ключ-маска •••… означает «ключ не менял».">Сохранить</button>
+          </div>
+        </div>
+        <!-- Снизу — профиль: имя, подключение из списка и модель. Прокручивается сам. -->
+        <div class="conn-body" id="connBody">
+          <div class="conn-name">
+            <input id="ais_name" aria-label="Название профиля" placeholder="Например: Claude Sonnet" autocomplete="off">
+            <button class="sm" id="aisActive" onclick="aiSetMakeActive()" aria-label="Сделать активным" data-t="Сделать этот профиль активным: он подставляется по умолчанию там, где шаг не выбрал модель отдельно."><span data-ic="target"></span></button>
+            <button class="sm" id="aisClone" onclick="aiSetClone()" aria-label="Дублировать профиль" data-t="Дублировать профиль: копия с тем же подключением и моделью — так заводят вторую модель того же провайдера."><span data-ic="copy"></span></button>
+            <button class="sm" id="aisDel" onclick="aiSetDelete()" aria-label="Удалить профиль" data-t="Удалить профиль. Шаги, которые смотрели на него, переключатся на активный — проверь вкладки «Нарезка» и «Разметка»."><span data-ic="trash"></span></button>
+          </div>
+          <div class="conn-row">
+            <label for="ais_conn">Подключение <span class="i" data-t="Подключение — провайдер и ключ, вводятся один раз. Профиль — подключение и модель: новых профилей под каждую модель ключ больше не требует.">!</span></label>
+            <select id="ais_conn" onchange="aiSetConnChange()"></select>
+          </div>
           <div class="conn-row">
             <label for="ais_model">Модель</label>
             <span class="conn-ctl">
               <input id="ais_model" list="ais_models" placeholder="id модели (открой список стрелкой ↓)" autocomplete="off" oninput="aiSetModelInput()">
-              <button class="sm" onclick="aiSetModels()" aria-label="Обновить список моделей" data-t="Запросить у провайдера список доступных моделей (по адресу и ключу из формы)."><span data-ic="refresh"></span></button>
+              <button class="sm" onclick="aiSetModels()" aria-label="Обновить список моделей" data-t="Запросить у провайдера список моделей подключения, выбранного в профиле."><span data-ic="refresh"></span></button>
             </span>
           </div>
           <datalist id="ais_models"></datalist>
           <div id="ais_reas" class="muted"></div>
           <!-- Редкие ручки убраны под «Дополнительно»: на виду они превращали форму
-               в простыню, а нужны разве что корпоративному шлюзу. -->
+               в простыню. -->
           <details class="conn-adv">
-            <summary>Дополнительно — заголовки, одновременные запросы</summary>
-            <div class="conn-row" style="align-items:flex-start">
-              <label for="ais_headers">Доп. заголовки <span class="i" data-t="По одному заголовку в строке, формат Имя: значение. Нужны провайдерам вроде Azure OpenAI (api-key) и корпоративным шлюзам. Значение можно задать как env:ИМЯ_ПЕРЕМЕННОЙ — тогда оно берётся из окружения и в ai_config.json не попадает.">!</span></label>
-              <textarea id="ais_headers" rows="2" style="resize:vertical;font-family:monospace;font-size:12px"></textarea>
-            </div>
+            <summary>Дополнительно — одновременные запросы</summary>
             <div class="conn-row">
               <label for="ais_concurrency">Одновременных запросов <span class="i" data-t="Сколько запросов этот профиль шлёт этой модели сразу — умолчание для нарезки и разметки; на вкладках «Нарезка» и «Разметка» можно задать своё. Пусто — авто: облако 4, LM Studio 1, локальный сервер — по числу его слотов.">!</span></label>
               <input type="number" id="ais_concurrency" min="1" max="16" step="1" placeholder="авто">
             </div>
           </details>
           <!-- «Ум» (reasoning) переехал отсюда на страницы: уровень задаётся ОТДЕЛЬНО
-               на каждый шаг (нарезка/жёлтые/вставки/интро) — шагам нужно разное,
-               см. STEP_REASONING_DEFAULT в aicut.py -->
+               на каждый шаг (нарезка/жёлтые/вставки/интро) — см. STEP_REASONING_DEFAULT -->
           <details class="ais-diagnostics">
             <summary>Диагностика вызовов ИИ</summary>
             <div id="aistats_host"></div>
@@ -1159,8 +1193,10 @@
           <span id="connDirty" class="muted"></span>
           <span id="aisStatus" class="muted"></span>
           <span class="grow"></span>
-          <button class="sm" id="connCancel" onclick="aiSetCancel()" data-t="Вернуть поля к сохранённому профилю: несохранённые правки формы отменяются.">Отмена</button>
-          <button class="primary sm" id="connSave" onclick="aiSetSave()" data-t="Записать профиль в ai_config.json. Пустое имя — отказ: профилю нужно имя, по нему его выбирают шаги.">Сохранить</button>
+          <button class="sm" id="connTest" onclick="aiSetTest()" data-t="Мини-запрос через подключение профиля: провайдер отвечает — значит адрес, ключ и модель рабочие.">Проверить</button>
+          <span id="connTestRes" class="muted"></span>
+          <button class="sm" id="connCancel" onclick="aiSetCancel()" data-t="Вернуть поля профиля к сохранённому: несохранённые правки формы отменяются.">Отмена</button>
+          <button class="primary sm" id="connSave" onclick="aiSetSave()" data-t="Записать профиль в ai_config.json. Пустое имя или подключение — отказ: профилю нужны имя и подключение.">Сохранить</button>
         </div>
       </div>
     </div>

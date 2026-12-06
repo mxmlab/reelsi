@@ -148,27 +148,35 @@ def check_syntax(path: str, raw: str, rep: Report) -> None:
 def strip_js(raw: str) -> str:
     """Код без комментариев и строковых литералов (на их месте — пробелы, чтобы не
     склеивались соседние слова). Мини-автомат, а не регулярка: в комментариях есть
-    апострофы, а в строках — пути с `//`, и одна регулярка на всё путает одно с другим."""
+    апострофы, а в строках — пути с `//`, и одна регулярка на всё путает одно с другим.
+
+    Переводы строк сохраняются и внутри комментария/литерала: построчная проверка
+    `check_undeclared` иначе склеила бы строки по обе стороны комментария и приняла
+    защиту одной строки за защиту соседней."""
     out: list[str]
     out, i, n = [], 0, len(raw)
+
+    def blank(chunk: str) -> str:
+        return "".join("\n" if ch == "\n" else " " for ch in chunk)
+
     while i < n:
         c = raw[i]
         if c == "/" and i + 1 < n and raw[i + 1] == "/":
             j = raw.find("\n", i)
             j = n if j < 0 else j
-            out.append(" " * (j - i))
+            out.append(blank(raw[i:j]))
             i = j
         elif c == "/" and i + 1 < n and raw[i + 1] == "*":
             j = raw.find("*/", i + 2)
             j = n if j < 0 else j + 2
-            out.append(" " * (j - i))
+            out.append(blank(raw[i:j]))
             i = j
         elif c in "\"'":
             j = i + 1
             while j < n and raw[j] != c:
                 j += 2 if raw[j] == "\\" else 1
             j = min(j + 1, n)
-            out.append(" " * (j - i))
+            out.append(blank(raw[i:j]))
             i = j
         else:
             out.append(c)
@@ -214,16 +222,33 @@ def _declared(code: str) -> set[str]:
     return out
 
 
+_TYPEOF = re.compile(r"\btypeof\s+([A-Za-z_$][\w$]*)")
+
+
 def check_undeclared(raw: str, rep: Report) -> None:
     """Настройка используется, но нигде не объявлена.
 
     Геометрия уезжала из ExtendScript в Python по частям, и `var INS_C2_PEAK/INS_C2_Y_FR`
     из шапки убрали, а обращение к INS_C2_Y_FR в ветке кам2 осталось: node --check молчит
     (синтаксис-то целый), а AE падает «INS_C2_Y_FR is undefined» на первой же вставке
-    кам2 — после 40 минут сборки (2026-08-12)."""
+    кам2 — после 40 минут сборки (2026-08-12).
+
+    Исключение — `typeof NAME` на той же строке: в ExtendScript `typeof` необъявленного
+    имени не падает, а даёт "undefined". Шаблон интро так и пишет: BACK_SCALE объявлен
+    только в ветке со строками заднего плана, а в остальных роликах встречается лишь под
+    защитой `typeof BACK_SCALE!=="undefined" ? … : …` на той же строке. Без учёта защиты
+    предполёт поклипово выкидывал такие ролики как «BACK_SCALE is undefined» (живой
+    прогон SV4, 28.10): 3 из 6 роликов ложно не пошли в AE. Защита действует только на
+    свою строку: голое обращение в другой строке по-прежнему ошибка."""
     code = strip_js(raw)
     declared = _declared(code)
-    bad = sorted({m.group(1) for m in _CONST.finditer(code)} - declared)
+    unguarded: set[str] = set()
+    for line in code.split("\n"):
+        guarded = {m.group(1) for m in _TYPEOF.finditer(line)}
+        for m in _CONST.finditer(line):
+            if m.group(1) not in guarded:
+                unguarded.add(m.group(1))
+    bad = sorted(unguarded - declared)
     for name in bad:
         rep.err("%s используется, но нигде не объявлен — AE упадёт «%s is undefined»"
                 % (name, name))

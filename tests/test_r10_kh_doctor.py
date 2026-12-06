@@ -168,25 +168,28 @@ def test_main_resets_bad_and_rows_without_torch(capsys, mock_env, monkeypatch):
     assert summary1 == summary2, f"Выводы различаются: {summary1} vs {summary2}"
 
 
-def test_whisper_releases_model_on_exception(monkeypatch):
-    """transcribe.transcribe падает → release_model всё равно вызывается в finally,
-    а исключение пробрасывается наружу."""
-    from core import aicut, transcribe
+def test_whisper_сбой_сервиса_пробрасывается_без_локальной_модели(monkeypatch):
+    """Сбой счёта Whisper в сервисе пробрасывается наружу. Модель в процессе клиента не грузится
+    и не выгружается: запасного локального пути нет (30.10), прежний `release_model` в finally
+    относился к локальной загрузке и снят вместе с ней."""
+    from core import aicut, model_service, transcribe
 
     monkeypatch.setattr(aicut, "unload_ours", lambda: None)
     monkeypatch.setattr(aicut, "warn_foreign_models", lambda: None)
 
-    def boom_transcribe(*args, **kwargs):
+    def boom_asr(*args, **kwargs):
         raise RuntimeError("simulated transcription failure")
 
-    released = []
-    monkeypatch.setattr(transcribe, "transcribe", boom_transcribe)
+    local, released = [], []
+    monkeypatch.setattr(model_service, "asr_words", boom_asr)   # подмена сервиса распознавания
+    monkeypatch.setattr(transcribe, "transcribe", lambda *a, **k: local.append("transcribe"))
     monkeypatch.setattr(transcribe, "release_model", lambda: released.append(True))
 
     with pytest.raises(RuntimeError, match="simulated transcription failure"):
         asr_backends._whisper("test.wav")
 
-    assert len(released) == 1, "release_model должен быть вызван в finally"
+    assert local == [], "Whisper грузился в процессе клиента мимо сервиса"
+    assert released == []
 
 
 def test_whisper_translations():

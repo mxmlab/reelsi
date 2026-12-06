@@ -149,7 +149,7 @@ def test_plate_layer_is_first_in_precomp_and_no_mask(xml_subs, tmp_path):
     assert "if (!(ins.plate && INS_PLATE)) {" in jsx, \
         "маска-скругление не закрыта условием «не на подложке»"
     assert "roundMask(L, (W-mw)/2" in jsx, "маска у обычных вставок пропала вместе с подложкой"
-    assert "(ins.plate&&INS_PLATE)?[W/2+ins.px, H/2+ins.py]:[W/2, H/2]" in jsx, \
+    assert "(ins.plate&&INS_PLATE)?[W/2+ins.px, H/2+ins.py]:[W/2, PH/2]" in jsx, \
         "позицию фото внутри прекомпа ставит не план"
     assert "(ins.plate&&INS_PLATE)?[(ins.ps||100),(ins.ps||100)]:[_f*100,_f*100]" in jsx, \
         "масштаб фото внутри прекомпа ставит не план"

@@ -248,11 +248,22 @@ def test_mask_header_value_masks_like_the_key():
     assert aicut.mask_header_value("env:МОЙ_ТОКЕН") == "env:МОЙ_ТОКЕН"
 
 
+def _eff_profile(name):
+    """Профиль как он лежит на диске после переноса: заголовки — у подключения."""
+    cfg = aicut.load_ai_config()
+    prof = cfg["profiles"][name]
+    return {**prof, **cfg["connections"][prof["connection"]]} if prof.get("connection") else prof
+
+
+def _masked_headers(d, name):
+    """Заголовки подключения профиля в ответе GET — маской (профиль их уже не несёт)."""
+    return d["connections"][d["profiles"][name]["connection"]]["headers"]
+
+
 def test_headers_masked_in_config_response(iso, client):
     """GET /api/ai_config отдаёт значения заголовков маской, а не открытым текстом."""
     d = client.get("/api/ai_config", headers=H).get_json()
-    prof = d["profiles"]["Стенд"]
-    assert prof["headers"]["X-Token"] == "•••3456"
+    assert _masked_headers(d, "Стенд")["X-Token"] == "•••3456"
     assert "abcdef123456" not in json.dumps(d, ensure_ascii=False)
 
 
@@ -265,10 +276,10 @@ def test_saving_masked_header_keeps_the_secret(iso, client):
                     "headers_text": "X-Token: •••3456"}}).get_json()
     assert d.get("ok") is True, d
 
-    saved = aicut.load_ai_config()["profiles"]["Стенд"]["headers"]
+    saved = _eff_profile("Стенд")["headers"]
     assert saved["X-Token"] == "abcdef123456", saved
-    assert client.get("/api/ai_config", headers=H).get_json(
-    )["profiles"]["Стенд"]["headers"]["X-Token"] == "•••3456"
+    assert _masked_headers(client.get("/api/ai_config", headers=H).get_json(),
+                           "Стенд")["X-Token"] == "•••3456"
 
 
 def test_live_headers_do_not_send_the_mask(iso):
@@ -285,7 +296,7 @@ def test_new_header_value_is_saved_as_is(iso, client):
                     "api_key": "•••1111", "model": "стенд-модель",
                     "headers_text": "X-Token: new-secret-9999"}}).get_json()
     assert d.get("ok") is True, d
-    assert aicut.load_ai_config()["profiles"]["Стенд"]["headers"]["X-Token"] == "new-secret-9999"
+    assert _eff_profile("Стенд")["headers"]["X-Token"] == "new-secret-9999"
 
 
 # --------------------------------------------------------------------------- #
@@ -494,5 +505,5 @@ def test_mutation_without_the_header_mask_the_secret_leaks(iso, client, monkeypa
     devtools и DOM: без неё `GET /api/ai_config` отдаёт значение как есть."""
     monkeypatch.setattr(aicut, "mask_headers", lambda h: h)             # ← мутация
     d = client.get("/api/ai_config", headers=H).get_json()
-    assert d["profiles"]["Стенд"]["headers"]["X-Token"] == "abcdef123456", \
+    assert _masked_headers(d, "Стенд")["X-Token"] == "abcdef123456", \
         "снятая маска заголовков не открыла секрет — тест ничего не стережёт"

@@ -139,7 +139,7 @@ def build_sub_rows(words: Any, per_row: int = 1, max_rows: Any = 1, cut_bounds: 
         raw = _raw_word_for(k)
         if not raw:
             return None
-        s = raw.rstrip(" \t\r\n\"'»”)›”’]")
+        s = raw.rstrip(" \t\r\n\"'»”)›”’]")  # noqa: B005 — набор символов, а не суффикс: снимаются любые из них в любом порядке
         if not s:
             return None
         for p in ('.', '!', '?', '…'):

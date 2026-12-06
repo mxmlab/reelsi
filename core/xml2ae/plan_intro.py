@@ -269,6 +269,15 @@ def _sub_row_at(t: float, subs_plan: list[dict[str, Any]], hl_step: float, sub_s
     return row, (hl_step if stack else sub_step)
 
 
+def _line_glows(color: Any, accent_glow: bool) -> bool:
+    """Светится ли строка интро: единая галка стиля, и только accent-строки.
+
+    Одно правило на весь план: им ставится fx строки (_intro_line_js) и им же считаются
+    признаки свечения групп (comp_glow_fill). Поле fx строки в решении не участвует.
+    """
+    return bool(accent_glow) and color == "accent"
+
+
 def _intro_line_js(x: dict[str, Any], accent_glow: bool, accent_font_ps: str, accent_case: str,
                    back_font_ps: str, back_case: str,
                    cnt_positions: Callable[..., Any], parse_count: Callable[..., Any], accent_word: Callable[[str, str], str]) -> dict[str, Any]:
@@ -318,7 +327,7 @@ def _intro_line_js(x: dict[str, Any], accent_glow: bool, accent_font_ps: str, ac
     # ни одна. Белые и жёлтые строки свечения не получают никогда. Поле fx строки (из
     # старых сохранённых клипов) НЕ читается: у отдельной строки свечение больше не
     # выбирается, а «снято руками» и «не задано» в нём неразличимы.
-    if accent_glow and line["color"] == "accent":
+    if _line_glows(line["color"], accent_glow):
         line["fx"] = "glow"
     if isinstance(x.get("cnt_words"), list):
         # Новый формат: счётчик на КАЖДОЕ слово-число, позиции слов — в cnt_words.
@@ -369,6 +378,43 @@ def _intro_line_js(x: dict[str, Any], accent_glow: bool, accent_font_ps: str, ac
     elif x.get("dec") or (x.get("dec") is not None and x.get("dec") != ""):
         line["dec"] = int(x["dec"])
     return line
+
+
+def comp_glow_fill(groups: list[dict[str, Any]], style: Any, any_glitch: bool) -> None:
+    """Ставит каждой группе ``comp_glow`` — Glo2 на слое ПРЕКОМПА или None.
+
+    Решение то же, что подстановка ``comp_glow`` в plan_intro_tpl.py (там же ветки по
+    признакам строк): внутри группы — флаги grpGlitch/grpGlow/grpYellow (цикл по GRP в
+    шаблоне стоит внутри цикла групп), а ветку выбирают глобальные признаки ролика —
+    есть ли глитч и свечение строк, и есть ли жёлтая строка. Числа:
+      * глитч -> thr 211, rad 93, int 0.42;
+      * иначе -> rad 42, int = intro_glow (ключ стиля), thr — значение AE по умолчанию:
+        в шаблоне не задан, считаем 60 % от 255 = 153 [КАЛИБРОВКА: подтвердить рендером AE].
+    Галка intro_comp_glow снята — None у всех групп (Glo2 на прекомпе не ставится).
+    """
+    accent_glow = style.intro_accent_glow
+    lines_all = [x for p in groups for x in p["lines"]]
+    any_fx_glow = any(_line_glows(x.get("color"), accent_glow) for x in lines_all)
+    any_yellow = any(x.get("color") == "yellow" for x in lines_all)
+    flag = bool(any_glitch or any_fx_glow)
+    for p in groups:
+        lines = p["lines"]
+        glitch = any(x.get("anim") == "glitch" for x in lines)
+        glow = any(_line_glows(x.get("color"), accent_glow) for x in lines)
+        yellow = any(x.get("color") == "yellow" for x in lines)
+        if not style.intro_comp_glow:
+            p["comp_glow"] = None
+            continue
+        if any_yellow:
+            on = (glitch or (not glow and not yellow)) if flag else (not yellow)
+        else:
+            on = (glitch or not glow) if flag else True
+        if not on:
+            p["comp_glow"] = None
+        elif flag and glitch:
+            p["comp_glow"] = {"thr": 211.0, "rad": 93.0, "int": 0.42}
+        else:
+            p["comp_glow"] = {"thr": 153.0, "rad": 42.0, "int": float(style.intro_glow)}
 
 
 def plan_intro(inp: IntroInputs) -> IntroPlan:
@@ -669,13 +715,11 @@ def plan_intro(inp: IntroInputs) -> IntroPlan:
         # Окно режется ПОСЛЕ автофита: автофит считает по своему (более длинному) окну,
         # а полоса блока — по готовому ds. Глитч-группы (ПРАВКА 3/4) — то же правило
         # поверх их окна: короче, но никогда не позже него.
-        # Последняя группа ролика под правило НЕ попадает: владелец держит её до конца
-        # нарочно — у неё своё окно с HOLD (+1.0) и запас F_OUT, а субтитр, идущий после
-        # интро, идёт уже по сценарию. Приёмка архитектора на 8 роликах: из 76 правленых
-        # руками групп он не тронул НИ ОДНОЙ из 7 последних, а правило срезало их на
-        # 1.5–1.9 с (C1459 гр.13, C1461-007 гр.14, C1462-004 гр.23). Вместе с окном
-        # отпадает и сжатие появления (п.2): его включает только укороченное окно, а у
-        # последней группы окно своё и длинное — анимации успевают до затухания с запасом.
+        # Последняя группа попадает под правило, только если у стиля нет полки последней
+        # (intro_last_hold = 0): решение владельца 28.10 — замер 7 из 12 его роликов
+        # (Мясников): при нуле последнее слово-призыв висело над следующими субтитрами
+        # 0.44–0.63 с. С полкой (> 0) исключение остаётся: последняя держится до конца своим
+        # окном с HOLD. Сжатие появления (п.2) идёт за укороченным окном, как у остальных.
         # Кегли строк (_line_sizes) посчитаны выше, вместе с безопасной зоной:
         # число одно на обе двери — второй копии формулы нет.
         _fstart = _te - _fade
@@ -683,7 +727,7 @@ def plan_intro(inp: IntroInputs) -> IntroPlan:
         _ns = _next_sub_after(_tms, _sub_starts)
         # Последняя группа — та же, что держит HOLD в _intro_group_window (gi == n−1).
         _last_grp = _g == len(_intro_groups) - 1
-        if intro_sub_cut and not _last_grp and _ns is not None and _ns < _te - 1e-6:
+        if intro_sub_cut and not (_last_grp and _intro_last_hold > 0) and _ns is not None and _ns < _te - 1e-6:
             _srow, _sstep = _sub_row_at(_ns, subs_plan, _hl_step, _sub_step)
             if intro_hits_subs(
                     _ys, _line_sizes, _posy, _fsize, h=meta["h"], ds=_ds, g=_G * 100.0,
@@ -880,6 +924,10 @@ def plan_intro(inp: IntroInputs) -> IntroPlan:
             ' if(!a) return 1; a=a[qi]; if(!a) return 1; var v=a[wi];'
             ' return (v>0 && v<1)?v:1; }catch(e){ return 1; } }'
         )
+    # Свечение прекомпа каждой группы — решение здесь, по строкам группы (план несёт
+    # готовое comp_glow, превью его не выводит). До этой точки поля нет: groups_js ниже
+    # берёт только строки, так что .jsx от поля не меняется.
+    comp_glow_fill(intro_plan, style, inp.any_glitch)
     # .jsx-группы — из ГОТОВОГО плана (автофит уже в ds), чтобы .jsx и превью не
     # разошлись на одном и том же значении.
     intro_groups_js = _jd([p["lines"] for p in intro_plan])

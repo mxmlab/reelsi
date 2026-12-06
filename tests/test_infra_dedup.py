@@ -75,6 +75,13 @@ REPLACE_EXCEPTIONS = {
         "переименование ПАПКИ установки, а не запись файла: pip ставит onnxruntime-gpu в "
         "<папка>.part, и только целая папка переезжает на место (прежняя копия — в сторону и "
         "обратно при сбое); core.fileio пишет файлы, каталог он не переносит"),
+    "api/gdrive.py": (
+        "докачанный `.partial` дописывает внешний процесс (`rclone cat`), в памяти питона файла "
+        "нет: `os.replace` ставит его на место готового только после сверки размера и md5 с "
+        "диском, иначе `.partial` удаляется"),
+    "core/roto.py": (
+        "маску пишет САМ ffmpeg (внешний процесс) в <dst>.part.mp4, в памяти файла нет: "
+        "os.replace публикует его только после проверки кода возврата ffmpeg"),
 }
 
 
@@ -131,7 +138,7 @@ def test_копии_длительности_зовут_общую_пробу():
     """Места, которым длительность нужна числом, спрашивают ОБЩУЮ функцию. Иначе
     поведение при ошибке разъедется снова (было: 0.0 здесь, исключение там)."""
     for rel in ("core/draftrender.py", "core/insertlib.py",
-                "core/omni_review.py", "core/xmlbuild.py"):
+                "core/xmlbuild.py"):
         src = (ROOT / rel).read_text(encoding="utf-8")
         assert "probe_duration" in src, f"{rel} не зовёт общую пробу"
 
@@ -300,14 +307,12 @@ def test_длительность_настоящего_медиа(tmp_path):
 def test_вызывающие_по_прежнему_видят_0_0(monkeypatch):
     """Контракт вызывающих не меняется: у них длительность — ЧИСЛО (0.0 = не прочли).
     None уехал бы в прогресс сборки и в середину ролика для vision."""
-    from core import draftrender, media, omni_review, xmlbuild
+    from core import draftrender, media, xmlbuild
 
     monkeypatch.setattr(media, "probe_duration", lambda path: None)
     assert draftrender._src_dur("нет.mp4") == 0.0
-    assert omni_review._dur("нет.mp4") == 0.0
     assert xmlbuild.probe_audio_dur("нет.mp3") == 0.0
 
     monkeypatch.setattr(media, "probe_duration", lambda path: 12.0)
     assert draftrender._src_dur("нет.mp4") == 12.0
-    assert omni_review._dur("нет.mp4") == 12.0
     assert xmlbuild.probe_audio_dur("нет.mp3") == 12.0

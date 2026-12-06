@@ -79,10 +79,9 @@ INSERTS_SYSTEM = (
     "стрелки, мишень, рукопожатие.\n"
     "ВИДЕО query: развёрнутое описание стокового кадра, 5–10 слов по-английски, выведено ИЗ "
     "САМОЙ фразы (кто что делает/с чем) — буквально или образно. Безопасно для TikTok. Видео — "
-    "РАЗНЫЕ по сюжету. mosaic=true для небезопасного (кровь, медицина, оружие и т.п.); "
-    "обычные — mosaic=false.\n"
+    "РАЗНЫЕ по сюжету.\n"
     "Для каждой вставки верни: phrase, type, start_sec (начало первого слова фразы), "
-    "duration_sec (2–3), prompt (по-русски, 3–7 слов: что в кадре), query, mosaic."
+    "duration_sec (2–3), prompt (по-русски, 3–7 слов: что в кадре), query."
 )
 
 INTRO_SYSTEM = (
@@ -203,10 +202,9 @@ INSERTS_SCHEMA = {
                        "type": {"type": "string", "enum": ["photo", "video"]},
                        "start_sec": {"type": "number"}, "duration_sec": {"type": "number"},
                        "prompt": {"type": "string"},
-                       "query": {"type": "string"},
-                       "mosaic": {"type": "boolean"}},
+                       "query": {"type": "string"}},
         "required": ["phrase", "type", "start_sec", "duration_sec", "prompt",
-                     "query", "mosaic"],
+                     "query"],
         "additionalProperties": False}}},
     "required": ["analysis", "inserts"], "additionalProperties": False,
 }

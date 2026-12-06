@@ -188,3 +188,74 @@ def test_watchdog_keeps_alive_when_only_file_number_grows(monkeypatch):
 
     assert rc == 0
     assert proc._killed is False
+
+
+def _real_block(stamp, bytes_part="60 KiB / 20.914 MiB, 0%"):
+    """Блок статистики, как его печатает настоящий `rclone -v --stats 2s`.
+
+    Первая строка — дата и уровень БЕЗ текста (в них и был подвох: строка считалась живым
+    событием). Числа от блока к блоку не меняются; меняется только время в заголовке.
+    Строка «Transferred:» содержит табуляцию после пробелов, как в реальном выводе.
+    """
+    return [
+        f"2026/10/24 {stamp} INFO  : \n",
+        f"Transferred:   \t       {bytes_part}, 0 B/s, ETA -\n",
+        "Checks:                 0 / 0, -, Listed 72\n",
+        "Transferred:            0 / 1, 0%\n",
+        "Elapsed time:         0.5s\n",
+        "Transferring:\n",
+        " *                                        30.wav: transferring\n",
+        "\n",
+    ]
+
+
+def test_is_noise_header_line_without_text_is_noise():
+    """Дата и уровень без текста — шум; строка с текстом события шумом не считается."""
+    assert is_noise("2026/10/24 17:05:29 INFO  : ") is True
+    assert is_noise("2026/10/24 17:05:29 INFO  :") is True
+    assert is_noise("2026/10/24 17:05:29 INFO  : 30.wav: Copied (new)") is False
+    assert is_noise("2026/10/24 17:05:29 ERROR : 30.wav: Failed to copy") is False
+
+
+def test_watchdog_kills_stuck_transfer_with_real_stats_block(monkeypatch):
+    """Настоящий блок статистики с пустой строкой-заголовком не даёт сторожу ложной активности.
+
+    Значения заморожены → процесс снят за порог, ПОКА блоки идут. В лог ничего пустого не уходит.
+    """
+    monkeypatch.setattr(gdrive, "RCLONE_STALL_SEC", 1.0)
+    monkeypatch.setattr(gdrive, "_kill_proc", lambda p: p.kill())
+
+    def frozen_real_block(idx):
+        return _real_block(f"17:05:{(29 + 2 * idx) % 60:02d}")
+
+    proc = _MockStreamingProc(frozen_real_block, max_duration=2.5, step=0.04)
+    monkeypatch.setattr(gdrive.subprocess, "Popen", lambda *a, **k: proc)
+
+    emitted: list[str] = []
+    t0 = time.time()
+    rc = _run_rclone(["rclone"], emitted.append)
+    elapsed = time.time() - t0
+
+    assert rc == gdrive._RCLONE_STALLED
+    assert proc._killed is True
+    assert 0.9 <= elapsed < 2.0
+    assert not [s for s in emitted if not s.strip()], emitted
+
+
+def test_watchdog_keeps_alive_with_real_stats_block_when_bytes_grow(monkeypatch):
+    """Тот же настоящий блок, но байты растут → процесс не снят и завершился с кодом 0."""
+    monkeypatch.setattr(gdrive, "RCLONE_STALL_SEC", 1.0)
+    monkeypatch.setattr(gdrive, "_kill_proc", lambda p: p.kill())
+
+    def growing_real_block(idx):
+        pct = min(5 + idx * 10, 100)
+        return _real_block(f"17:05:{(29 + 2 * idx) % 60:02d}",
+                           bytes_part=f"{pct} MiB / 100 MiB, {pct}%")
+
+    proc = _MockStreamingProc(growing_real_block, max_duration=1.4, step=0.05)
+    monkeypatch.setattr(gdrive.subprocess, "Popen", lambda *a, **k: proc)
+
+    rc = _run_rclone(["rclone"], lambda l: None)
+
+    assert rc == 0
+    assert proc._killed is False

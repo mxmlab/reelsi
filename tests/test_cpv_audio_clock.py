@@ -41,7 +41,7 @@ node = pytest.mark.skipif(not shutil.which("node"), reason="стенд треб�
 # Боевые тела звука (блок `ea*`) и его объявления — из 60-preview.js.
 EA_DECLS = ("EA_LEAD", "EA_FADE", "EA")
 EA_FUNCS = ("eaOpen", "eaOpenCam", "eaDecode", "eaVoice", "eaBuf", "eaSig", "eaPlan", "eaPlanMon",
-            "eaNow", "eaStop", "eaStart", "eaClock", "eaSync", "eaGain", "eaOwner", "eaIsMon",
+            "eaNow", "eaStop", "eaStart", "eaClock", "eaSync", "eaEdgeDrag", "eaFutureSame", "eaGain", "eaOwner", "eaIsMon",
             "eaCensor", "eaCensorGain", "eaPos", "dbToGain", "eaLeadAt")
 
 

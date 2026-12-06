@@ -14,7 +14,7 @@ import numpy as np
 import soundfile as sf
 from .tune import CHUNK, SR
 from core.app_meta import console_emit, wrap_emit
-from core.umsg import ReelsiError
+from core.umsg import ReelsiError, umsg
 
 # Счётчик временных окон распознавания. Имя окна складывалось из pid и позиции,
 # чего хватало, пока ролик был один на процесс. В сервисе моделей распознавания
@@ -58,6 +58,61 @@ def _word(w: Any, t0: float = 0.0) -> dict[str, Any]:
     return d
 
 
+# Головы GigaAM v4 — двухголовые: один чекпойнт пакета отдаёт два выхода в словаре
+# результата. `raw` — строчные слова без знаков (как v3), `e2e` — с пунктуацией.
+_V4_OUTPUTS: dict[str, tuple[str, str]] = {
+    "v4_ctc": ("v4_ctc", "raw"),
+    "v4_e2e_ctc": ("v4_ctc", "e2e"),
+    "v4_rnnt": ("v4_rnnt", "raw"),
+    "v4_e2e_rnnt": ("v4_rnnt", "e2e"),
+}
+
+
+def head_spec(head: str) -> tuple[str, str | None]:
+    """(чекпойнт пакета gigaam, выход двухголовой модели) по имени головы каталога.
+
+    Имя головы — ключ кэша и каталога (`gigaam:v4_e2e_rnnt`), чекпойнт — то, что знает
+    пакет. Для v4 они расходятся: `v4_e2e_rnnt` — тот же чекпойнт `v4_rnnt`, только
+    второй выход. Старые головы возвращаем без выхода (`None`)."""
+    return _V4_OUTPUTS.get(head, (head, None))
+
+
+def load_head(head: str) -> Any:
+    """Модель головы `head` с диска. ЕДИНСТВЕННОЕ место, где голова распознавания читается
+    через `gigaam.load_model`: сторожа (`tests/test_gigaam_dir.py`, `tests/test_resource_rule.py`)
+    держат все остальные вызовы вне распознавания.
+
+    Выход двухголовой модели кладём на саму модель атрибутом `_reelsi_out`: так разбор
+    результата (`one_result`) знает, какой выход читать, и без обёрток модель остаётся
+    настоящим `nn.Module`. Старый пакет (до 1.0) чекпойнты v4 не знает и бросает
+    `ValueError` «Model … not found» — для пользователя это выглядит как поломка нарезки,
+    поэтому отказ превращаем в понятную ошибку с командой обновления."""
+    import gigaam
+    from core.gigaam_cache import gigaam_dir
+    checkpoint, out = head_spec(head)
+    try:
+        model = gigaam.load_model(checkpoint, download_root=gigaam_dir())
+    except ValueError as ex:
+        if "not found" not in str(ex):
+            raise
+        raise ReelsiError(umsg("gigaam_head_old",
+            "Голова {head} требует пакет gigaam 1.0 и новее. Обновить: pip install -r requirements-optional.txt",
+            head=head)) from ex
+    model._reelsi_out = out
+    return model
+
+
+def one_result(model: Any, result: Any) -> Any:
+    """Результат одного transcribe: у двухголовой модели — выбранный выход словаря.
+
+    Словарь `{"e2e": …, "raw": …}` приходит только от v4. Без словаря (v3 и старые
+    головы) результат отдаём как был. Без отметки выхода берём `raw` — он совпадает
+    с тем, что давала v3, и текст из нарезки не меняется."""
+    if isinstance(result, dict):
+        return result[getattr(model, "_reelsi_out", None) or "raw"]
+    return result
+
+
 def transcribe_loaded(
     model: Any, wav_path: str, emit: Any = console_emit
 ) -> list[dict[str, Any]]:
@@ -72,7 +127,8 @@ def transcribe_loaded(
 
 
 def transcribe_words_whole(
-    wav_path: str, emit: Any = console_emit, model_name: str = "v3_ctc"
+    wav_path: str, emit: Any = console_emit, model_name: str = "v3_ctc",
+    model: Any = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """GigaAM слушает весь файл и САМ отдаёт слова с таймингами
     (word_timestamps=True) — текст и тайминги из одной модели, forced-align
@@ -82,24 +138,29 @@ def transcribe_words_whole(
       v3_ctc               — акустический CTC: быстрый, для НАРЕЗКИ (нужны тайминги);
       v3_rnnt              — RNN-T: внутренняя языковая модель правит слова, точнее текст;
       v3_e2e_ctc/_e2e_rnnt — то же + пунктуация и нормализация текста (для СУБТИТРОВ);
+      v4_ctc / v4_rnnt / v4_e2e_ctc / v4_e2e_rnnt — GigaAM v4 (ru+en), пакет gigaam 1.0+;
       multilingual[_large]_ctc — 70+ языков.
 
     pyannote-longform отключён (гейтед-веса + виндовые баги pyannote/speechbrain),
     поэтому слушаем окнами ~18с со швами в САМОЙ ТИХОЙ точке (чтобы не разрезать
     слово на границе окна), transcribe(word_timestamps=True) на окно, тайминги
-    сдвигаем на начало окна. Модель выгружается сразу после."""
-    import gigaam
-    from core.gigaam_cache import gigaam_dir
-    emit("GigaAM: загрузка {model} (whole-file, word_timestamps)…", model=model_name, flush=True)
-    # download_root — иначе пакет качает веса в свою `~/.cache/gigaam`: на машине,
-    # где домашняя папка недоступна на запись (контейнер, сервисная учётка), это
-    # PermissionError из недр пакета вместо понятного отказа (core/gigaam_cache.py).
-    model = gigaam.load_model(model_name, download_root=gigaam_dir())
+    сдвигаем на начало окна. Модель выгружается сразу после.
+
+    model — готовая модель головы (кэш сервиса моделей): тогда её не грузим и не выгружаем,
+    чужую модель в этом вызове не трогаем. Без неё — прежний путь: загрузить и выгрузить."""
+    own = model is None
+    if own:
+        emit("GigaAM: загрузка {model} (whole-file, word_timestamps)…", model=model_name, flush=True)
+        # load_head передаёт download_root — иначе пакет качает веса в свою `~/.cache/gigaam`:
+        # на машине, где домашняя папка недоступна на запись, это PermissionError из недр
+        # пакета вместо понятного отказа (core/gigaam_cache.py).
+        model = load_head(model_name)
     try:
         words = transcribe_loaded(model, wav_path, emit=emit)
     finally:
-        del model
-        _free_torch()
+        if own:
+            del model
+            _free_torch()
     words = [w for w in words if w["w"].strip()]
     words.sort(key=lambda w: w["start"])
     full_text = " ".join(w["w"] for w in words)
@@ -222,7 +283,7 @@ def _transcribe_words_manual(
                            "_gc_win_%d_%d_%d.wav" % (os.getpid(), pos, next(_WIN_SEQ)))
         try:
             sf.write(tmp, a[pos:s1], sr, subtype="PCM_16")
-            r = model.transcribe(tmp, word_timestamps=True)
+            r = one_result(model, model.transcribe(tmp, word_timestamps=True))
             t0 = pos / sr
             for w in (r.words or []):
                 if w.text:

@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Maxim Si
 """Задание HM, пункт 2: старт потока после захвата лока — под try/except.
 
-`/api/omnicut_run`, `/api/run`, `/api/draft_render` (api/jobs.py) и
+`/api/omnicut_run`, `/api/draft_render` (api/jobs.py) и
 `/api/build_run` (api/build.py) занимали `JOB` и межпроцессный `job.lock`
 через `job_start()`, а потом запускали поток БЕЗ защиты. `RuntimeError: can't
 start new thread` (исчерпан лимит потоков ОС) выбрасывался наружу, но лок и
@@ -40,16 +40,12 @@ def client():
 
 @pytest.fixture
 def clean_state(tmp_path, monkeypatch):
-    """Свой файл лока задач и чистое состояние JOB на входе и на выходе."""
+    """Чистое состояние JOB на входе и на выходе (межзадачного лока больше нет, SV7b)."""
     from api import _core
-    from core import jobstate
 
-    monkeypatch.setattr(jobstate, "JOB_LOCK_PATH", str(tmp_path / "job.lock"))
-    monkeypatch.setattr(jobstate, "_JOB_LOCK_FH", None)
     with _core.LOCK:
         _core.JOB.update(running=False, cancel=False, failed=[], results=[])
     yield
-    _core._cross_lock_release()
     with _core.LOCK:
         _core.JOB["running"] = False
         _core.JOB["cancel"] = False
@@ -75,11 +71,12 @@ def _clip(tmp_path):
 
 
 def _released():
-    """Лок и JOB свободны: следующий джоб обязан стартовать."""
-    from api import _core
-    from core import jobstate
+    """JOB свободен: следующий джоб обязан стартовать.
 
-    assert jobstate._JOB_LOCK_FH is None, "межпроцессный лок остался занят"
+    Раньше здесь же проверялся межпроцессный лок задач: поток, не родившийся после
+    job_start, обязан был его отдать. Лока нет (SV7b), поэтому осталось состояние JOB."""
+    from api import _core
+
     with _core.LOCK:
         assert _core.JOB["running"] is False, "JOB[\"running\"] остался занят"
     assert _core.job_start(kind="cut", label="проверка") is True, "лок не отпущен"
@@ -100,14 +97,6 @@ def test_omnicut_run_отпускает_лок(client, tmp_path, clean_state, no
     cam1, _xml = _clip(tmp_path)
     _post(client, "/api/omnicut_run",
           {"outdir": str(tmp_path / "out"), "camdirs": [str(cam1)], "pairs": [["01.mp4"]]})
-    _released()
-
-
-def test_run_отпускает_лок(client, tmp_path, clean_state, no_threads):
-    cam1, _xml = _clip(tmp_path)
-    _post(client, "/api/run",
-          {"outdir": str(tmp_path / "out"), "camdirs": [str(cam1)], "pairs": [["01.mp4"]],
-           "stages": {}})
     _released()
 
 

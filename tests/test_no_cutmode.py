@@ -56,10 +56,11 @@ def test_omnicut_run_does_not_depend_on_asr_field(monkeypatch, tmp_path):
     assert resp.status_code == 200
     assert resp.get_json().get("ok") is True
     assert len(started_args) == 1
-    args, _ = started_args[0]
-    # 7-й позиционный аргумент run_omnicut_job — mode, он обязан быть "gigaam"
-    mode_arg = args[6]
-    assert mode_arg == "gigaam"
+    args, kwargs = started_args[0]
+    # Режима нарезки у run_omnicut_job больше нет: поле asr=old из запроса не должно
+    # доехать до джоба ни одним позиционным аргументом
+    assert "old" not in args
+    assert "old" not in kwargs.values()    # вызов теперь именованный (kwargs=)
 
 
 def test_api_ai_config_set_active_cut_asr(monkeypatch, tmp_path):

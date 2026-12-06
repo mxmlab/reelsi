@@ -19,8 +19,9 @@
   ai_config.json  ключи; заводить вторые незачем
   insertlib.json  база вставок; индекс один на человека
   terms.json, badwords.user.txt, okwords.user.txt   словари
-  job.lock        ЛОК ДЖОБА — общий НАРОЧНО: GPU один, и переполнение VRAM на
-                  Windows не даёт OOM, а вешает машину целиком
+  job.lock        путь-ЯКОРЬ сервиса ресурсов (его файлы рядом: .modelsvc.json,
+                  .resprofile.json, замок .gpu). Лока задач между копиями нет (SV7b):
+                  очередь за видеокартой ведёт сервис, общий путь держит одно состояние
 Что своё: ui_state.json (две сессии затирали бы состояние друг друга),
 папка генерации видео, порт UI.
 
@@ -88,9 +89,11 @@ $env_ps = @"
 `$env:REELSI_TERMS     = "$home_wt\terms.json"
 `$env:REELSI_BADWORDS  = "$home_wt\badwords.user.txt"
 `$env:REELSI_OKWORDS   = "$home_wt\okwords.user.txt"
-`$env:REELSI_JOB_LOCK  = "$home_wt\job.lock"           # НАРОЧНО общий: GPU один
+`$env:REELSI_JOB_LOCK  = "$home_wt\job.lock"           # общий: якорь состояния сервиса ресурсов
 `$env:REELSI_UI_STATE  = "`$PSScriptRoot\ui_state.json"   # своё
 `$env:REELSI_VIDEO_DIR = "`$PSScriptRoot\_videogen"       # своё
+`$env:REELSI_VOICE_MODEL_DIR = "$home_wt\voice_models"   # модели и состояние спикеров (VD) — общие: правки одни
+`$env:REELSI_VOICE_BASE = "$home_wt\voice_keep_base.npz" # базовый набор ступени «Голос» — общий
 `$env:PORT             = "$Port"
 Write-Host "wt-${Name}: ключи и база — общие, состояние UI своё, порт $Port"
 "@

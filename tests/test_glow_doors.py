@@ -262,26 +262,36 @@ def test_галки_в_base_схеме_и_переводах():
     en = json.load(io.open(os.path.join(ROOT, "static", "i18n", "en.json"),
                            encoding="utf-8"))
 
+    # Ключ — галка: либо `toggle` группы, лежащей внутри intro.glow (на любой глубине),
+    # либо поле ctl=bool там же. Ровно одно вхождение в схеме.
     found = {}
 
-    def walk(items, gid=None):
+    def walk(items, in_glow):
         for x in items:
-            cur = x["id"] if x.get("type") == "group" else gid
+            is_glow = in_glow or x.get("id") == "intro.glow"
+            if x.get("type") == "group" and x.get("toggle") in NEW_KEYS:
+                found.setdefault(x["toggle"], []).append((is_glow, x))
             if x.get("type") == "field" and x.get("key") in NEW_KEYS:
-                found[x["key"]] = (cur, x)
-            walk(x.get("items", []), cur)
+                found.setdefault(x["key"], []).append((is_glow, x))
+            walk(x.get("items", []), is_glow)
 
     for layer in style_schema.LAYERS:
-        walk(layer.get("items", []), layer.get("id"))
+        walk(layer.get("items", []), layer.get("id") == "intro.glow")
 
     for key in NEW_KEYS:
         assert styles.BASE.get(key) is True, "дефолт %s не True — golden поедет" % key
-        assert key in found, "ключа %s нет в схеме стиля" % key
-        gid, field = found[key]
-        assert gid == "intro.glow", "%s заведён не в группе «Свечение»: %s" % (key, gid)
-        assert field.get("ctl") == "bool", "%s перестала быть галкой" % key
-        assert en.get(field["label"]), "нет перевода подписи %s" % key
-        assert en.get(field["tip"]), "нет перевода подсказки %s" % key
+        hits = found.get(key, [])
+        assert len(hits) == 1, "ключ %s должен встречаться в схеме ровно один раз: %d" % (key, len(hits))
+        is_glow, node = hits[0]
+        assert is_glow, "%s заведён не в группе «Свечение»" % key
+        if node.get("type") == "field":
+            assert node.get("ctl") == "bool", "%s перестала быть галкой" % key
+        else:
+            assert node.get("label") and en.get(node["label"]), "нет перевода подписи группы %s" % key
+            assert node.get("tip") and en.get(node["tip"]), "нет перевода подсказки группы %s" % key
+            continue
+        assert en.get(node["label"]), "нет перевода подписи %s" % key
+        assert en.get(node["tip"]), "нет перевода подсказки %s" % key
 
 
 # ---- Дефолты ничего не меняют (golden) --------------------------------------------------

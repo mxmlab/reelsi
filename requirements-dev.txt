@@ -24,9 +24,6 @@ ruff==0.16.1
 # [tool.mypy] pyproject.toml, the ratchet in tests/test_typing_ratchet.py.
 # Pinned by minor: a new major changes the rules and fails the build for no reason
 mypy>=2.3,<3
-# ONLY for retraining the breath detector (train_breath.py);
-# production ships the extracted breath_model.json
-scikit-learn>=1.3
 # git pre-commit hooks runner; run `pre-commit install` once
 pre-commit>=3
 

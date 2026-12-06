@@ -420,11 +420,12 @@ def _voice_run_bake(xml: str, src: str, fx: dict[str, Any]) -> None:
             # AE/DRP/XML; ровно то же разделение, что в готовой ветке `_voice_bake_json`.
             _voice_finish(xml, cache_dst, final_dst, voicefx.final_voice_key(src, norm))
         else:
-            path = voicefx.denoise_track(
-                src, norm["denoise"], emit=_voice_emit(xml),
+            # Дорожка ПОВЕРХ автозвука — та же дверь, что у превью и хоста; ключ — сам путь.
+            path = voicefx.voice_track(
+                src, norm, emit=_voice_emit(xml),
                 progress=_voice_progress(xml),
                 cancelled=lambda: _voice_cancelled(xml), pid_of=_voice_pid(xml))
-            _voice_finish(xml, path, "", voicefx.denoise_cache_path(src, norm["denoise"]))
+            _voice_finish(xml, path, "", path)
     except (ReelsiError, SystemExit) as e:
         if _voice_cancelled(xml):
             _voice_stop(xml)
@@ -541,8 +542,8 @@ def _voice_bake_json(xml: str, src: str, fx: dict[str, Any], final: bool = False
     else:
         # Превью играет ДОРОЖКУ ШУМОДАВА: плагины — вживую через хост. Готовность
         # проверяем по файлу дорожки (`denoise_cache_path`), а не по итоговому голосу.
-        dn_path = voicefx.denoise_cache_path(src, norm["denoise"])
-        if os.path.isfile(dn_path):
+        dn_path = voicefx.voice_track_ready(src, norm)
+        if dn_path:
             with VOICELOCK:
                 _voice_set(_voice_slot(xml), running=False, queued=False, done=True, want=False,
                            path=dn_path, final_wav="", pct=100,

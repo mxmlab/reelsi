@@ -9,8 +9,8 @@
 кусков, сними галку рото в стиле» уходило из потока мимо лога и списка failed.
 
 Здесь зовём ровно те функции, что стоят в `threading.Thread`: сборку
-(`_run_build_job`), рендер (`_run_render_single`, `_run_render_job`) и нарезку
-(`run_job`). Внешний вызов, который бросает SystemExit, подменён. На main все тесты
+(`_run_build_job`) и рендер (`_run_render_single`, `_run_render_job`). Нарезка тут
+не нужна: классический путь (`run_job`) удалён. Внешний вызов, который бросает SystemExit, подменён. На main все тесты
 падают: в failed пусто, текста про рото в логе задания нет.
 
 Запуск:  python -m pytest tests/test_job_systemexit.py -q
@@ -193,34 +193,3 @@ def test_render_job_systemexit_goes_to_failed(tmp_path, monkeypatch):
     assert ROTO in render.RJOB["failed"][0]["reason"], render.RJOB["failed"]
     assert ROTO in _log_text(render.RJOB["log"]), "текста про рото нет в логе рендера"
     assert render.RJOB["running"] is False, "рендер остался висеть running=True"
-
-
-def test_cut_job_systemexit_marks_clip_failed(tmp_path, monkeypatch):
-    """3. Нарезка: cutjob.process_pair бросает SystemExit(umsg(…)) — клип в failed с
-    понятным текстом, та же строка в логе, задание завершено (не висит running)."""
-    from core import cutjob
-    from api import jobs
-    from api._core import JOB
-
-    _clear_job(JOB)
-
-    def boom(cams, out_xml, args, model=None, emit=None):
-        raise _roto_stop()
-
-    monkeypatch.setattr(cutjob, "process_pair", boom)
-
-    opts = {"subs": False, "dedup": False, "srt": False, "ae": False, "keep": True,
-            "model": "small", "scale": 1.0, "vad_thresh": 0.5, "min_silence": 0.3,
-            "pad": 0.1}
-    pairs = [[str(tmp_path / "01_cam1.mp4")]]
-
-    escaped = _call_worker(jobs.run_job, "", str(tmp_path / "out"), pairs, opts)
-
-    assert escaped is None, "SystemExit вышел из потока нарезки: %s" % escaped
-    assert JOB["failed"], "падение клипа не попало в failed"
-    assert JOB["failed"][0]["name"] == "01_cam1"
-    assert ROTO in JOB["failed"][0]["reason"], JOB["failed"]
-    item = next(i for i in JOB["items"] if i["name"] == "01_cam1")
-    assert item["stage"] == "error", item
-    assert ROTO in _log_text(JOB["log"]), "текста про рото нет в логе нарезки"
-    assert JOB["running"] is False, "нарезка осталась висеть running=True"

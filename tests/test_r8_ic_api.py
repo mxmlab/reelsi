@@ -662,7 +662,12 @@ def cfg_file(tmp_path, monkeypatch):
 
 def _saved_key(path):
     import json
-    return json.loads(path.read_text(encoding="utf-8"))["profiles"]["old"]["api_key"]
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    prof = cfg["profiles"]["old"]
+    # после переноса в подключения ключ лежит у подключения профиля
+    if prof.get("connection"):
+        return cfg["connections"][prof["connection"]]["api_key"]
+    return prof["api_key"]
 
 
 def test_save_profile_mask_other_address_refused(client, cfg_file):

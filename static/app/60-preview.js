@@ -846,8 +846,33 @@ function eaClock(){
 function eaPos(c){const P=eaOwner();
   if(eaIsMon(P))return (c&&c.tm!=null)?c.tm:(+P.tm||0);
   return c?c.cs:ED.cs;}
+// Тяга края блока (редактор шага 1): пока кнопка зажата, очередь звука не пересобираем.
+// Каждое движение мыши меняет блоки → подпись `eaSig` другая → очередь гасилась и ставилась
+// заново до 60 раз в секунду: звук подлагивал. Заодно это и есть лаг, а не графика.
+function eaEdgeDrag(){
+  return !!(ED.drag&&ED.drag.i!=null&&!eaIsMon(eaOwner()));}
+// Изменилось ли то, что ЕЩЁ БУДЕТ звучать от текущего места? Остаток прежней очереди от места
+// обрезаем и сверяем с новым планом (допуск 1 мс). Правка края позади плейхеда будущего не
+// меняет: очередь цела, подпись обновляем, звук не прерывается.
+function eaFutureSame(){
+  if(!EA.segs)return false;
+  const cs=eaPos(eaClock());
+  const old=[];
+  for(const s of EA.segs){
+    if(s.s1<=cs+1e-4)continue;
+    const s0=Math.max(s.s0,cs),last=old[old.length-1];
+    if(last&&Math.abs(s0-last[1])<1e-3)last[1]=s.s1;else old.push([s0,s.s1]);}
+  const nw=eaPlan(cs).map(p=>[p.s0,p.s1]);
+  if(old.length!==nw.length)return false;
+  return old.every((a,i)=>Math.abs(a[0]-nw[i][0])<1e-3&&Math.abs(a[1]-nw[i][1])<1e-3);}
 function eaSync(){
   if(!EA.segs)eaStart(eaPos(null));
+  else if(eaEdgeDrag())EA.edgeHold=true;     // тяга: очередь стоит, часы идут
+  else if(EA.edgeHold){                      // край отпустили: одна пересборка и только если будущее изменилось
+    EA.edgeHold=false;
+    const again=(EA.clk==='perf'&&AUDIO&&AUDIO.state==='running');
+    if(!again&&eaFutureSame())EA.sig=eaSig();
+    else eaStart(eaPos(eaClock()));}
   else if(EA.sig!==eaSig()||(EA.clk==='perf'&&AUDIO&&AUDIO.state==='running')){
     const c=eaClock();eaStart(eaPos(c));}
   eaGain();
@@ -1071,7 +1096,7 @@ function vtFx(P){
   return vtProfileFx(P);}
 // Отцепить звук: трек больше не наш (другой клип, выключенная обработка).
 function vtDetach(P){
-  const st=vtOf(P);st.on=false;st.path='';st.fin=false;st.dn='';st.stale=false;
+  const st=vtOf(P);st.on=false;st.path='';st.fin=false;st.dn='';st.bakedFx='';st.stale=false;
   // Шаг 1: буфер обработанного голоса снимаем — звучит звук камеры 1 (eaBuf).
   if(vtEa(P)&&typeof eaVoice==='function')eaVoice(null);}
 // Выключили обработку (или открыли другой клип): звук обратно камере, трек — в никуда.
@@ -1269,7 +1294,11 @@ async function vtPrep(P){
   // проверку нарочно: после закрытия окна заказан итоговый, и дорожка шумодава,
   // оставшаяся в `path`, за «то же самое» не считается.
   const dn=JSON.stringify((fx&&fx.denoise)||{});
-  if(xml&&src&&st.on&&st.path&&st.dn===dn&&!!st.fin===!!isFinal&&!st.stale)return;
+  // Итоговый голос запечён под КОНКРЕТНЫЕ настройки плагинов (`st.bakedFx`). Окно закрыли,
+  // плагин выключили — шумодав и тип трека те же, и без этой проверки заказ не уходил бы:
+  // в ушах оставался бы звук с выключенным плагином до перезахода в клип.
+  if(xml&&src&&st.on&&st.path&&st.dn===dn&&!!st.fin===!!isFinal&&!st.stale
+    &&(!isFinal||st.bakedFx===st.want))return;
   // Хост ещё жив, а нужен итоговый голос (окно только что закрыли, ушли со шага):
   // сначала он отдаёт состояние ВСЕХ плагинов в профиль и гаснет, и только потом
   // заказываем голос — иначе он посчитался бы под ПРЕЖНИЕ настройки плагинов и
@@ -1281,6 +1310,10 @@ async function vtPrep(P){
     if(seq!==st.seq)return;                // пока гасили, панель перерисовали
     vtPrep(P);return;}
   st.wantDn=dn;
+  // Настройки, под которые заказан этот трек: метка берётся ЗДЕСЬ, в момент заказа. Пока ответ
+  // ходит, `st.want` может смениться (ручку тронули) — тогда трек в `vtUse` пометить текущим
+  // значением значило бы соврать про то, что в нём запечено.
+  st.wantBaked=st.want;
   // Пока печётся новый голос, играет ПРЕДЫДУЩАЯ запечённая дорожка, а не звук камеры:
   // человеку нечего заново слушать сырой звук. Отцепляем дорожку только тогда, когда
   // играть нечего (первый заход, смена клипа) — там играет звук камеры, это честно.
@@ -1430,7 +1463,7 @@ function vtUse(P,path,seq,fin){
   const st=vtOf(P);
   if(seq!=null&&seq!==st.seq)return;
   if(!path)return;
-  st.on=true;st.dn=st.wantDn;st.fin=!!fin;st.stale=false;
+  st.on=true;st.dn=st.wantDn;st.bakedFx=st.wantBaked;st.fin=!!fin;st.stale=false;
   // Надпись панели — под то, что слышно: иначе после счёта (или мгновенно из кеша)
   // висело «голос обрабатывается…», хотя обработанный голос уже играл.
   vtNote(P,t('обработанный голос клипа готов'));

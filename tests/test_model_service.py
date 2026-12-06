@@ -65,9 +65,9 @@
   «занятый порт» держится обычным `bind` (там `Listener` сам ставит `SO_REUSEADDR`,
   который уже слушаемый адрес не отдаёт). Прямое обращение к имени роняло тест
   `AttributeError` ещё до проверок;
-- `vram_fits` зовётся с подменённым на `cuda` устройством: на машине без карты
-  `_service_device()` отвечает «процессор», и проверка VRAM пропускалась целиком —
-  тест зеленел бы, ничего не проверив (в Linux-прогоне так и было);
+- допуск по видеопамяти планировщика идёт с подменённым на `cuda` устройством: на
+  машине без карты `_service_device()` отвечает «процессор», и проверка VRAM
+  пропускалась целиком — тест зеленел бы, ничего не проверив (в Linux-прогоне так и было);
 - флаги процесса (`service_creationflags(nt=…)`), слоты и потолок памяти берут
   устройство и числа параметрами, а `pick_device` перед проверкой карты спрятан за
   monkeypatch; `torch`, когда нужен, — `importorskip`, то есть на машине без него
@@ -136,6 +136,7 @@ import contextlib
 import io
 import itertools
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -360,12 +361,17 @@ def ws(tmp_path: Path) -> dict[str, Any]:
     # подмены тест читал бы боевой файл адреса живой машины.
     original = model_service._settings_path
     model_service._settings_path = lambda: str(settings)  # type: ignore[assignment]
+    # Профиль машины — тоже во временной папке: замеры теста не должны попасть в боевой профиль.
+    original_profile = model_service.profile_path
+    profile = tmp_path / "res.resprofile.json"
+    model_service.profile_path = lambda lock_path=None: str(profile)  # type: ignore[assignment]
     spawned_before = len(conftest._SPAWNED_SERVICES)
     try:
         yield {"tmp": tmp_path, "lock": lock, "settings": settings, "wav": str(wav),
-               "env": env}
+               "env": env, "profile": profile}
     finally:
         model_service._settings_path = original
+        model_service.profile_path = original_profile  # type: ignore[assignment]
         model_service.unload_models()
         # Затвор чтения весов — состояние подменного модуля, а он живёт в процессе:
         # тест мог не дойти до снятия (падение утверждения), и тогда следующий тест
@@ -1002,6 +1008,10 @@ def test_слоты_держат_потолок_одновременных(
     service = _server(ws["settings"], slots=slots)
     try:
         _warm_up(ws["wav"])
+        # Первый вызов грузит веса и цену не замеряет (разовая загрузка идёт отдельно), а
+        # планировщик незнакомого потребителя пускает одного. Второй вызов даёт замер цены —
+        # только тогда два вызова могут идти разом (как и в бою после первого замера).
+        assert model_service.transcribe(ws["wav"], "v3_ctc"), "замер цены не прошёл"
         # Ждём соседа по счёту (`together=expected`) и держим паузу: только тогда
         # `max_concurrent` меряет семафор, а не расписание потоков. Сломанный
         # семафор не сведёт счётчики — ожидание кончится по сроку, и тест краснеет.
@@ -1051,7 +1061,7 @@ def test_чужой_authkey_не_пускают(ws: dict[str, Any]) -> None:
     try:
         settings = model_service.read_settings(str(ws["settings"])) or {}
         assert settings["authkey"] == b"right-key".hex()
-        with pytest.raises(Exception):
+        with pytest.raises((multiprocessing.AuthenticationError, EOFError, OSError)):
             with connection.Client(("127.0.0.1", int(settings["port"])),
                                    authkey=b"wrong-key") as conn:
                 conn.send(("ping", None))
@@ -1671,26 +1681,101 @@ def test_опроса_достаточно_для_выхода_без_будил
     assert not accept.is_alive(), "поток приёма остался жить"
 
 
+def _sleep_until(moment: float) -> None:
+    """Уснуть до момента `moment` (по `time.monotonic`); прошедший момент — без сна."""
+    time.sleep(max(0.0, moment - time.monotonic()))
+
+
 def test_простой_считается_от_последнего_запроса(ws: dict[str, Any]) -> None:
     """Простой отсчитывается от ПОСЛЕДНЕГО запроса, а не от старта сервиса.
 
-    Счёт идёт, пока `idle` не истёк ПОСЛЕ последнего запроса: клиент, пришедший
-    за секунду до срока, обязан получить ответ, а не оборванное соединение, а
-    процесс — выйти ровно через `idle` после него, а не сразу.
-
-    Ждём не «секунды по часам», а СЛЕДУЮЩЕГО опроса сторожа (`_monitor_idle`
-    просыпается каждые 0.2 с) плюс секунду на сам выход: под полной нагрузкой
-    (`-n auto`) поток сторожа просыпается не мгновенно, и жёсткий срок в `idle`
-    краснел бы на ровном месте, ничего не доказывая.
+    Ловит именно дефект: `_last_used` выставлялся только в `__init__`, и сервис,
+    поднятый и не получавший запросов дольше `idle`, гас в первую же паузу — даже
+    если просьба пришла секунду назад. Здесь просьба приходит в `0.8·idle` после
+    старта: сервис обязан быть жив в `1.3·idle` после старта (от старта он бы уже
+    погас — срок истекает в `1.0·idle`). Срок `idle` взят 2 с, чтобы запас у
+    проверки в `0.3·idle` перекрывал опоздание опроса сторожа под нагрузкой.
     """
-    service = _server(ws["settings"], slots=1, idle=0.5)
+    idle = 2.0
+    service = _server(ws["settings"], slots=1, idle=idle)
     try:
+        start = time.monotonic()
+        _sleep_until(start + 0.8 * idle)
         assert model_service.transcribe(ws["wav"], "v3_ctc"), "запрос к сервису не прошёл"
-        assert service.wait_until_stopped(timeout=10.0) is True, (
-            "после запроса сервис не вышел по простою"
+        _sleep_until(start + 1.3 * idle)
+        assert not service._stopped.is_set(), (
+            "простой отсчитан от старта сервиса, а не от последнего запроса"
         )
+        assert model_service.service_alive(), "сервис не отвечает после простоя от запроса"
     finally:
         _join(service)
+
+
+def test_пинг_не_продлевает_простой(ws: dict[str, Any]) -> None:
+    """`ping` не считается запросом: иначе клиенты, шлющие его перед каждым вызовом,
+    не дали бы сервису погаснуть никогда.
+
+    Пинги идут каждые 0.1 с до `1.8·idle`; при учёте пингов сервис жил бы весь
+    этот срок. Без учёта он гаснет в `idle` после старта — то есть ВО ВРЕМЯ пингов.
+    """
+    idle = 1.0
+    service = _server(ws["settings"], slots=1, idle=idle)
+    try:
+        start = time.monotonic()
+        while time.monotonic() < start + 1.8 * idle:
+            model_service.service_alive()
+            time.sleep(0.1)
+        assert service._stopped.is_set(), "пинги продлили простой — сервис не гаснет"
+    finally:
+        _join(service)
+
+
+def test_стоп_на_распознавании_не_уходит_на_локальный_путь(ws: dict[str, Any],
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сервис ответил «снято Стопом» — клиент обязан остановиться, а не считать сам.
+
+    До фикса `call` превращал ответ `cancelled` в `ServiceUnavailable`, и нарезка
+    после «Стопа» поднимала GigaAM в своём процессе (то есть ровно то, от чего
+    сервис заведён). Мутация: вернуть `ServiceUnavailable` — фолбэк `fallback`
+    отработает, и тест краснеет.
+    """
+    from core import resources
+    from core.gigaam_cut import pipeline
+    from core.xml2ae.parse import Cancelled
+
+    def снято(*_args: Any, **_kwargs: Any) -> Any:
+        raise resources.Cancelled()
+
+    monkeypatch.setattr(model_service, "transcribe_loaded", снято)
+    service = _server(ws["settings"], slots=1)
+    local: list[str] = []
+
+    def запасной(wav: str, emit: Any = None) -> tuple[str, list[dict[str, Any]]]:
+        local.append(wav)                  # локальный путь — это и есть «считать здесь»
+        return ("", [])
+
+    try:
+        with pytest.raises(Cancelled):
+            pipeline.words_for_cut(ws["wav"], "gigaam", lambda *a, **k: None, fallback=запасной)
+    finally:
+        _join(service)
+    assert local == [], "после «Стопа» нарезка пересчитала распознавание в своём процессе"
+
+
+def test_эмбеддинги_стоп_не_уходит_на_поиск_без_векторов() -> None:
+    """«Стоп» на векторах вставок пробрасывается, а не превращается в «векторов нет».
+
+    Общий `except Exception` в `_emb_call` поглощал бы `Cancelled`: сборка продолжила
+    бы поиск по вставкам без векторов вместо остановки. Мутация: убрать `except Cancelled`.
+    """
+    from core import insertlib
+    from core.xml2ae.parse import Cancelled
+
+    def снято() -> list[list[float]]:
+        raise Cancelled()
+
+    with pytest.raises(Cancelled):
+        insertlib._emb_call(снято, 1)
 
 
 def test_боевой_процесс_выходит_по_простою(ws: dict[str, Any]) -> None:
@@ -2072,30 +2157,63 @@ def test_сдавшийся_клиент_гасит_свой_сервис(ws: di
 
 
 # --------------------------------------------------------------------------- #
-# 4. Слоты и запас VRAM — чистая арифметика
+# 4. Слоты — из профиля машины; допуск по памяти — у планировщика
 # --------------------------------------------------------------------------- #
-def test_слоты_по_свободной_карте(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Слоты считаются как `free // (512 + 1024)`, в границах 1..4.
+def _write_profile(path: Path, key: str, limits: dict[str, int],
+                   vram: dict[str, float] | None = None) -> None:
+    """Профиль машины на диске — той же формы, что пишет `resources.Profile`.
 
-    Устройство подменено на `cuda`: профиль тестов ставит `cpu` (чтобы сервис не
-    трогал живую карту), и без подмены эта ветка не проверялась бы вовсе.
+    `limits` — предел каждого потребителя. `vram` — цена вызова: три замера по ней, как
+    после трёх настоящих вызовов (без замера потребитель для планировщика незнакомый).
+    """
+    consumers: dict[str, Any] = {}
+    for name, limit in limits.items():
+        cost = (vram or {}).get(name)
+        samples = [{"vram_mib": cost, "ram_mib": 0.0, "sec": 0.1, "units": 1.0, "k": 1}
+                   for _ in range(3)] if cost is not None else []
+        consumers[name] = {"limit": limit, "ceiling": None, "samples": samples,
+                           "load_vram": [], "load_ram": []}
+    path.write_text(json.dumps({"key": key, "v": 2, "consumers": consumers}), encoding="utf-8")
+
+
+@pytest.fixture
+def prof_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Профиль машины во временной папке; ключ машины — от имени устройства.
+
+    Ключ без `nvidia-smi` и без числа ядер: тест пишет профиль под тот же ключ, что
+    считает сервис, на любой машине одинаково.
+    """
+    path = tmp_path / "res.resprofile.json"
+    monkeypatch.setattr(model_service, "profile_path", lambda lock_path=None: str(path))
+    monkeypatch.setattr(model_service.resources, "machine_key", lambda dev: "test|" + dev)
+    return path
+
+
+def test_слоты_по_профилю_машины(prof_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Слоты — предел распознавания из профиля машины, а не константа.
+
+    Профиля нет — один вызов (сервис начинает с одного и растёт по замерам). Потребители не
+    распознавания (`embed`) в слоты не идут. Профиль чужой машины не читается вовсе.
     """
     monkeypatch.delenv("REELSI_MODEL_SERVICE_SLOTS", raising=False)
-    monkeypatch.setattr(model_service, "_service_device", lambda: "cuda")
-    assert model_service.slot_count(free_mib=4096) == 2
-    assert model_service.slot_count(free_mib=7000) == 4
-    assert model_service.slot_count(free_mib=1536) == 1
-    assert model_service.slot_count(free_mib=100) == 1, "карта занята — всё равно один слот"
-    assert model_service.slot_count(free_mib=None) == model_service.MAX_SLOTS
+    assert model_service.slot_count(device="cuda") == 1, "профиля нет — начинаем с одного вызова"
+    _write_profile(prof_path, "test|cuda", {"asr:v3_ctc": 3, "embed": 5})
+    assert model_service.slot_count(device="cuda") == 3, "слоты — предел распознавания из профиля"
+    _write_profile(prof_path, "test|cuda", {"embed": 5})
+    assert model_service.slot_count(device="cuda") == 1, "без распознавания слотов не набрать"
+    _write_profile(prof_path, "другая карта|x", {"asr:v3_ctc": 3})
+    assert model_service.slot_count(device="cuda") == 1, "профиль другой машины не читаем"
 
 
-def test_слоты_на_процессоре_по_ядрам(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Процессор: слотов — половина логических ядер, но не больше четырёх.
+def test_слоты_на_процессоре_по_ядрам(prof_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Процессор: предел из профиля, но не больше половины логических ядер.
 
-    Мутация: снять ветку `cpu` — на машине без карты потолок стал бы 4 всегда.
+    Вызовы делят те же ядра: больше половины не даём, как и планировщик. Мутация: снять
+    ветку `cpu` — предел профиля пошёл бы мимо ядер.
     """
     monkeypatch.delenv("REELSI_MODEL_SERVICE_SLOTS", raising=False)
     monkeypatch.setattr(model_service, "_service_device", lambda: "cpu")
+    _write_profile(prof_path, "test|cpu", {"asr:v3_ctc": 4})
     monkeypatch.setattr(model_service.os, "cpu_count", lambda: 16)
     assert model_service.slot_count() == 4
     monkeypatch.setattr(model_service.os, "cpu_count", lambda: 6)
@@ -2104,40 +2222,37 @@ def test_слоты_на_процессоре_по_ядрам(monkeypatch: pytes
     assert model_service.slot_count() == 1
 
 
-def test_запас_vram_считается_с_резервом(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Слот влезает только вместе с запасом: 1536 МиБ мало, 1535 — ещё меньше.
+def test_вызов_сервиса_ждёт_свободной_vram(ws: dict[str, Any],
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """Занятая карта: вызов встаёт в очередь планировщика, а не считает и не падает.
 
-    Устройство подменено на `cuda` ЯВНО: на машине без видеокарты `_service_device`
-    отвечает «процессор», и `vram_fits` пропускает проверку целиком — тест зеленел
-    бы, ничего не проверив, и зависел бы от железа (в Linux-прогоне проверки VRAM
-    не было вовсе). `free_mib` при этом назван числом: мерить живую карту незачем.
+    Устройство подменено на `cuda` ЯВНО: на машине без карты допуск по памяти не
+    проверяется вовсе, и тест зеленел бы, ничего не проверив. Цена распознавания
+    замерена в профиле (512 МиБ), запас — 1024: при 500 МиБ свободных вызов не
+    допускается, при 4000 — проходит. Чужой RoFormer карту отпустит сам.
+    Мутация: убрать память из допуска — вызов пройдёт сразу, и тест краснеет.
     """
-    monkeypatch.delenv("REELSI_MODEL_SERVICE_DEVICE", raising=False)
+    free = {"mib": 500}
     monkeypatch.setattr(model_service, "_service_device", lambda: "cuda")
-    assert model_service.vram_fits(free_mib=1600) is True
-    assert model_service.vram_fits(free_mib=model_service.ASR_VRAM_MIB) is False
-    assert model_service.vram_fits(free_mib=None) is True, "мера неизвестна — не гадаем"
-
-
-def test_ожидание_свободной_vram_не_падает() -> None:
-    """Занятая карта — сервис ждёт, а не отказывает: чужой RoFormer карту отпустит.
-
-    `sleep` подменён: тест проверяет счётчик попыток, а не реальные секунды.
-    """
-    checks = {"n": 0, "slept": 0.0}
-
-    def fits() -> bool:
-        checks["n"] += 1
-        return checks["n"] >= 3              # свободно стало на третьей проверке
-
-    def sleep(sec: float) -> None:
-        checks["slept"] += sec
-
-    model_service.wait_for_vram(emit=lambda *a, **k: None, fits=fits, sleep=sleep)
-    assert checks["n"] == 3, f"ждали не до свободной VRAM: {checks}"
-    assert checks["slept"] == pytest.approx(model_service.VRAM_WAIT_S), (
-        f"между проверками спали {checks['slept']}с — сервис крутил бы холостой цикл"
-    )
+    monkeypatch.setattr(model_service, "device_free_vram_mib", lambda: free["mib"])
+    monkeypatch.setattr(model_service, "_free_ram_mib", lambda: None)
+    _write_profile(ws["profile"], "test|cuda", {"asr:v3_ctc": 1}, vram={"asr:v3_ctc": 512.0})
+    monkeypatch.setattr(model_service.resources, "machine_key", lambda dev: "test|" + dev)
+    service = _server(ws["settings"], slots=1)
+    out: dict[str, Any] = {}
+    worker = threading.Thread(target=lambda: out.update(words=model_service.transcribe(
+        ws["wav"], "v3_ctc")))
+    try:
+        worker.start()
+        time.sleep(1.0)
+        assert worker.is_alive() and not out, "вызов прошёл без свободной видеопамяти"
+        free["mib"] = 4000
+        worker.join(timeout=20)
+        assert not worker.is_alive(), "вызов не дождался свободной видеопамяти"
+        assert out.get("words"), "после освобождения карты вызов должен посчитать слова"
+    finally:
+        _join(service)
+        worker.join(timeout=5)
 
 
 # --------------------------------------------------------------------------- #
@@ -2159,12 +2274,14 @@ def test_сервис_берёт_только_головы_gigaam() -> None:
 # --------------------------------------------------------------------------- #
 # 6. Нарезка: сервис недоступен — считаем локально и называем причину
 # --------------------------------------------------------------------------- #
-def test_pipeline_без_сервиса_считает_локально_и_пишет_причину() -> None:
-    """Сервиса нет → запасной путь под `gpu_lock` и строка с причиной в журнале.
+def test_pipeline_без_сервиса_ReelsiError_и_локально_не_считает() -> None:
+    """Сервиса нет → `ReelsiError` с причиной; распознавание в этом процессе не запускается.
 
-    Мутация: убрать строку причины — тест краснеет; убрать запасной путь — тоже.
+    Запасного пути нет (решение владельца, 30.10): прежний путь грузил GigaAM под `gpu_lock`.
+    Мутация: вернуть запасной путь в `words_for_cut` — `fallback` позовут, тест краснеет.
     """
     from core.gigaam_cut import pipeline
+    from core.umsg import ReelsiError
 
     calls: list[str] = []
 
@@ -2172,18 +2289,10 @@ def test_pipeline_без_сервиса_считает_локально_и_пи�
         calls.append(wav)
         return "слово", [{"w": "слово", "start": 0.0, "end": 1.0}]
 
-    lines: list[str] = []
-
-    def emit(line: str = "", /, **vars: Any) -> None:
-        lines.append(line.format(**vars) if vars else line)
-
-    text, words = pipeline.words_for_cut("a.wav", "gigaam", emit, fallback=fallback)
-
-    assert calls == ["a.wav"], "локальный путь не позвали"
-    assert text == "слово" and words == [{"w": "слово", "start": 0.0, "end": 1.0}]
-    note = [ln for ln in lines if "сервис моделей недоступен" in ln]
-    assert note, f"нет строки причины в журнале: {lines}"
-    assert "— считаю в этом процессе" in note[0], note[0]
+    with pytest.raises(ReelsiError) as ei:
+        pipeline.words_for_cut("a.wav", "gigaam", lambda *a, **k: None, fallback=fallback)
+    assert "сервис моделей не запустился" in str(ei.value)
+    assert calls == [], "локальное распознавание не позвали"
 
 
 def test_pipeline_с_сервисом_локальный_путь_не_зовут(ws: dict[str, Any]) -> None:
@@ -2208,30 +2317,28 @@ def test_pipeline_с_сервисом_локальный_путь_не_зову�
     assert [w["w"] for w in words] == ["v3_ctc_word", "second"]
 
 
-def test_pipeline_падающий_сервис_уходит_на_локальный_путь(ws: dict[str, Any]) -> None:
-    """Сервис отвечает отказом распознавания — нарезка считает сама.
+def test_pipeline_падающий_сервис_ReelsiError_без_локального_пути(ws: dict[str, Any]) -> None:
+    """Сервис отвечает отказом распознавания — `ReelsiError`, а не молчаливый запасной путь (30.10).
 
-    Так проверяется не «порт молчит», а именно отказ сервиса: клиент должен
-    увидеть ошибку и уйти на запасной путь, а не унести её наверх.
+    Так проверяется не «порт молчит», а отказ сервиса: клиент видит ошибку, и задача падает с ней.
     """
     from core.gigaam_cut import pipeline
+    from core.umsg import ReelsiError
 
     _broken_subst(ws)
     service = _server(ws["settings"], slots=1)
-    lines: list[str] = []
+    calls: list[str] = []
 
-    def emit(line: str = "", /, **vars: Any) -> None:
-        lines.append(line.format(**vars) if vars else line)
+    def fallback(wav: str, emit: Any = None) -> Any:
+        calls.append(wav)
+        return "слово", [{"w": "слово", "start": 0.0, "end": 1.0}]
 
     try:
-        _text, words = pipeline.words_for_cut(
-            ws["wav"], "gigaam", emit,
-            fallback=lambda wav, emit=None: ("слово", [{"w": "слово", "start": 0.0, "end": 1.0}]))
+        with pytest.raises(ReelsiError):
+            pipeline.words_for_cut(ws["wav"], "gigaam", lambda *a, **k: None, fallback=fallback)
     finally:
         _join(service)
-
-    assert [w["w"] for w in words] == ["слово"], words
-    assert any("сервис моделей недоступен" in ln for ln in lines), lines
+    assert calls == [], "локальный путь не должен вызываться"
 
 
 # --------------------------------------------------------------------------- #
@@ -2604,6 +2711,92 @@ def _fresh_caches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(breath, "_CED", None)
 
 
+def test_frvad_через_сервис_равен_локальному(ws: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Вероятность речи через сервис == `core.frvad.frame_probs` локально, побайтно.
+
+    Сессия — настоящая (веса из кеша); считаем, сколько раз сервис её открыл: два клиента
+    подряд — одна загрузка. Мутация: убрать кеш `_loaded_frvad` — загрузок станет две.
+    Нет весов и сети — пропуск с причиной.
+    """
+    from core import frvad
+    from core.umsg import ReelsiError
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("torchaudio")
+    try:
+        session = frvad.load_session()
+    except ReelsiError as ex:
+        pytest.skip("веса FireRedVAD недоступны: %s" % ex)
+
+    loads = {"n": 0}
+
+    def counting_load() -> Any:
+        loads["n"] += 1
+        return session
+
+    monkeypatch.setattr(frvad, "load_session", counting_load)
+    monkeypatch.setattr(model_service, "_frvad_models", {})
+    wav = _ramp_wav(ws["tmp"] / "frvad_ramp.wav")
+
+    service = _server(ws["settings"], slots=1, idle=300.0)
+    try:
+        served = model_service.frvad_probs(wav)
+        served_again = model_service.frvad_probs(wav)
+    finally:
+        _join(service)
+
+    local = frvad.frame_probs(session, wav)
+    assert served.dtype == local.dtype and served.shape == local.shape
+    assert served.tobytes() == local.tobytes(), "вероятности речи через сервис разошлись с локальными"
+    assert served_again.tobytes() == local.tobytes()
+    assert loads["n"] == 1, "сессия FireRedVAD открыта %d раз вместо одного" % loads["n"]
+
+
+def test_frvad_два_клиента_разом_одна_сессия(ws: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Два клиента разом просят вероятности речи: сессия открывается ОДИН раз."""
+    import threading
+    from core import frvad
+    from core.umsg import ReelsiError
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("torchaudio")
+    try:
+        session = frvad.load_session()
+    except ReelsiError as ex:
+        pytest.skip("веса FireRedVAD недоступны: %s" % ex)
+
+    loads = {"n": 0}
+
+    def counting_load() -> Any:
+        loads["n"] += 1
+        return session
+
+    monkeypatch.setattr(frvad, "load_session", counting_load)
+    monkeypatch.setattr(model_service, "_frvad_models", {})
+    wav = _ramp_wav(ws["tmp"] / "frvad_pair.wav")
+    results: list[Any] = []
+    errors: list[BaseException] = []
+
+    def ask() -> None:
+        try:
+            results.append(model_service.frvad_probs(wav))
+        except BaseException as ex:  # noqa: BLE001 — падение потока должно попасть в утверждение
+            errors.append(ex)
+
+    service = _server(ws["settings"], slots=2, idle=300.0)
+    try:
+        threads = [threading.Thread(target=ask) for _ in range(2)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=120)
+    finally:
+        _join(service)
+
+    assert not errors, errors
+    assert len(results) == 2
+    assert results[0].tobytes() == results[1].tobytes()
+    assert loads["n"] == 1, "сессия FireRedVAD открыта %d раз при двух клиентах" % loads["n"]
+
+
 def test_ced_в_сервисе_читается_один_раз_на_двух_клиентов(ws: dict[str, Any],
                                                           monkeypatch: pytest.MonkeyPatch) -> None:
     """Два клиента разом просят вздохи: веса CED читаются ОДИН раз.
@@ -2726,106 +2919,65 @@ def test_эмоции_через_сервис_равны_локальным(ws: 
     assert served == local, (served, local)
 
 
-def test_сервиса_нет_вздохи_идут_под_замком_и_с_причиной(
-    monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Сервис недоступен → вздохи считаются здесь, под `gpu_lock("вздохи")`, с причиной.
+def test_сервиса_нет_вздохи_не_считаются_здесь(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сервиса нет (нет весов, не стартовал) → `ReelsiError` с причиной; CED здесь не считаем.
 
-    Мутации: убрать запасной путь (считать без замка) — краснеет проверка замка и
-    `service=False`; убрать строку причины — краснеет последняя проверка.
+    Запасного пути нет (решение владельца, 30.10): прежний путь считал CED в процессе нарезки под
+    `gpu_lock`, а его копия держала видеопамять, которую ждал сервис.
+    Мутация: вернуть запасной путь в `_breath_stage` — `_cut_breaths` позвался бы с `service=False`, тест красный.
     """
-    import contextlib
-
     from core.gigaam_cut import pipeline
+    from core.umsg import ReelsiError
 
-    taken: list[str] = []
     calls: list[bool] = []
-
-    @contextlib.contextmanager
-    def fake_lock(label: str = "", emit: Any = None) -> Any:
-        taken.append(label)
-        yield
 
     def fake_breaths(keep: Any, assign: Any, wav: str, words: Any, out: str,
                      emit: Any = None, service: bool = False) -> Any:
         calls.append(service)
         return keep, assign, []
 
-    lines: list[str] = []
+    def no_service() -> None:
+        raise model_service.ServiceUnavailable("нет весов CED")
 
-    def emit(line: str = "", /, **vars: Any) -> None:
-        lines.append(line.format(**vars) if vars else line)
-
-    monkeypatch.setattr(pipeline, "gpu_lock", fake_lock)
-    monkeypatch.setattr(pipeline, "breath_detector_ready", lambda: True)
-    monkeypatch.setattr(model_service, "preload_breath", lambda: False)
+    monkeypatch.setattr(model_service, "preload_breath", no_service)
     monkeypatch.setattr(pipeline, "_cut_breaths", fake_breaths)
 
-    keep, assign, marks = pipeline._breath_stage(
-        [(0.0, 1.0)], None, "a.wav", [], "out.xml", emit)
-
-    assert keep == [(0.0, 1.0)] and assign is None and marks == []
-    assert taken == ["вздохи"], "вздохи без сервиса обязаны идти под замком видеокарты"
-    assert calls == [False], "запасной путь обязан считать в этом процессе"
-    assert any("сервис моделей недоступен" in ln and "вздохи" in ln for ln in lines), lines
+    with pytest.raises(ReelsiError) as ei:
+        pipeline._breath_stage([(0.0, 1.0)], None, "a.wav", [], "out.xml", lambda *a, **k: None)
+    assert "вздохи" in str(ei.value) and "нет весов CED" in str(ei.value)
+    assert calls == [], "без сервиса CED в этом процессе не считаем"
 
 
-def test_сервис_есть_вздохи_идут_без_замка(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Сервис готов считать CED → вздохи через него, и файловый замок НЕ берётся.
+def test_сервис_есть_вздохи_идут_через_сервис_без_замка(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сервис готов считать CED → вздохи через него. Замок `gpu_lock` здесь уже не нужен: его нет вовсе.
 
-    С замком ролики ждали бы друг друга ровно так же, как до сервиса: веса уже в
-    его памяти, а одновременный счёт ограничивают слоты. Мутация: вернуть
-    `gpu_lock` вокруг сервисного пути — тест краснеет.
+    Мутация: вернуть `service=False` в вызов `_cut_breaths` — тест краснеет.
     """
-    import contextlib
-
     from core.gigaam_cut import pipeline
 
-    taken: list[str] = []
     calls: list[bool] = []
-
-    @contextlib.contextmanager
-    def fake_lock(label: str = "", emit: Any = None) -> Any:
-        taken.append(label)
-        yield
 
     def fake_breaths(keep: Any, assign: Any, wav: str, words: Any, out: str,
                      emit: Any = None, service: bool = False) -> Any:
         calls.append(service)
         return keep, assign, []
 
-    monkeypatch.setattr(pipeline, "gpu_lock", fake_lock)
-    monkeypatch.setattr(pipeline, "breath_detector_ready", lambda: True)
-    monkeypatch.setattr(model_service, "preload_breath", lambda: True)
+    monkeypatch.setattr(model_service, "preload_breath", lambda: None)
     monkeypatch.setattr(pipeline, "_cut_breaths", fake_breaths)
 
-    pipeline._breath_stage([(0.0, 1.0)], None, "a.wav", [], "out.xml",
-                           lambda *a, **k: None)
-
-    assert taken == [], "сервисный путь не должен брать файловый замок"
+    pipeline._breath_stage([(0.0, 1.0)], None, "a.wav", [], "out.xml", lambda *a, **k: None)
     assert calls == [True], "вздохи обязаны уехать в сервис"
 
 
-def test_отказ_сервиса_на_вздохах_уходит_под_замок(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Сервис отказал посреди счёта → шаг повторяется здесь, под замком, с причиной.
+def test_отказ_сервиса_на_вздохах_ReelsiError_без_повтора_здесь(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сервис отказал посреди счёта → `ReelsiError`, шаг здесь не повторяем.
 
-    Так закрыт настоящий риск: если сервис умер между «он жив» и «посчитай», веса
-    нельзя грузить мимо замка — на Windows переполнение VRAM вешает машину.
-    Мутация: проглотить `ServiceUnavailable` внутри `_cut_breaths` — шаг остался бы
-    несделанным, и тест краснеет.
+    Мутация: вернуть повтор `_cut_breaths(service=False)` в обработчик — `calls` станет [True, False], тест красный.
     """
-    import contextlib
-
     from core.gigaam_cut import pipeline
+    from core.umsg import ReelsiError
 
-    taken: list[str] = []
     calls: list[bool] = []
-    lines: list[str] = []
-
-    @contextlib.contextmanager
-    def fake_lock(label: str = "", emit: Any = None) -> Any:
-        taken.append(label)
-        yield
 
     def fake_breaths(keep: Any, assign: Any, wav: str, words: Any, out: str,
                      emit: Any = None, service: bool = False) -> Any:
@@ -2834,58 +2986,51 @@ def test_отказ_сервиса_на_вздохах_уходит_под_за�
             raise model_service.ServiceUnavailable("сервис моделей не ответил за 900с")
         return keep, assign, []
 
-    def emit(line: str = "", /, **vars: Any) -> None:
-        lines.append(line.format(**vars) if vars else line)
-
-    monkeypatch.setattr(pipeline, "gpu_lock", fake_lock)
-    monkeypatch.setattr(pipeline, "breath_detector_ready", lambda: True)
-    monkeypatch.setattr(model_service, "preload_breath", lambda: True)
+    monkeypatch.setattr(model_service, "preload_breath", lambda: None)
     monkeypatch.setattr(pipeline, "_cut_breaths", fake_breaths)
 
-    pipeline._breath_stage([(0.0, 1.0)], None, "a.wav", [], "out.xml", emit)
+    with pytest.raises(ReelsiError) as ei:
+        pipeline._breath_stage([(0.0, 1.0)], None, "a.wav", [], "out.xml", lambda *a, **k: None)
+    assert "не ответил за 900с" in str(ei.value)
+    assert calls == [True]
 
-    assert calls == [True, False], "после отказа сервиса шаг обязан повториться здесь"
-    assert taken == ["вздохи"], taken
-    assert any("отказал на вздохах" in ln for ln in lines), lines
 
+def test_детектор_выключен_сервис_все_равно_нужен_кашлю(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Нет json модели вздохов → вздохов нет, но кашель считает тот же CED, и он идёт через сервис.
 
-def test_детектор_выключен_сервис_о_вздохах_не_спрашивают(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Нет json модели вздохов → сервис не поднимаем и о CED не спрашиваем.
-
-    Считать всё равно нечего, а прогрев CED читал бы веса впустую (на машине без
-    обученной модели — на каждой нарезке).
+    Прежнее «детектор выключен — сервис не спрашиваем» верно только для вздохов: кашель считается
+    отдельным шагом и без модели вздохов, поэтому локального CED не остаётся вовсе.
     """
-    import contextlib
-
     from core.gigaam_cut import pipeline
 
-    taken: list[str] = []
+    calls: list[bool] = []
+    asked: list[str] = []
 
-    @contextlib.contextmanager
-    def fake_lock(label: str = "", emit: Any = None) -> Any:
-        taken.append(label)
-        yield
+    def fake_breaths(keep: Any, assign: Any, wav: str, words: Any, out: str,
+                     emit: Any = None, service: bool = False) -> Any:
+        calls.append(service)
+        return keep, assign, []
 
-    def boom() -> bool:
-        raise AssertionError("сервис о вздохах спросили при выключенном детекторе")
+    monkeypatch.setattr(model_service, "preload_breath", lambda: asked.append("ask"))
+    monkeypatch.setattr(pipeline, "_cut_breaths", fake_breaths)
 
-    monkeypatch.setattr(pipeline, "gpu_lock", fake_lock)
-    monkeypatch.setattr(pipeline, "breath_detector_ready", lambda: False)
-    monkeypatch.setattr(model_service, "preload_breath", boom)
-    monkeypatch.setattr(pipeline, "_cut_breaths", lambda k, a, *args, **kw: (k, a, []))
+    pipeline._breath_stage([(0.0, 1.0)], None, "a.wav", [], "out.xml", lambda *a, **k: None)
+    assert asked == ["ask"] and calls == [True]
 
-    pipeline._breath_stage([(0.0, 1.0)], None, "a.wav", [], "out.xml",
-                           lambda *a, **k: None)
-    assert taken == ["вздохи"], taken
-
-
-def test_эмоции_без_сервиса_берут_модель_здесь(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`load_emo_model` без сервиса отдаёт модель ЭТОГО процесса, а не обёртку."""
+def test_эмоции_без_сервиса_ReelsiError(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`load_emo_model` без сервиса — `ReelsiError`; голова эмоций этого процесса не грузится (30.10)."""
     from core import emphasis
-    sentinel = object()
-    monkeypatch.setattr(model_service, "preload_emo", lambda: False)
-    monkeypatch.setattr(emphasis, "load_emo_model_local", lambda: sentinel)
-    assert emphasis.load_emo_model() is sentinel
+    from core.umsg import ReelsiError
+
+    def refused() -> None:
+        raise model_service.ServiceUnavailable("сервис моделей не запустился")
+
+    monkeypatch.setattr(model_service, "preload_emo", refused)
+    monkeypatch.setattr(emphasis, "load_emo_model_local",
+                        lambda: pytest.fail("голова emo загружена в процессе клиента"))
+    with pytest.raises(ReelsiError) as ei:
+        emphasis.load_emo_model()
+    assert "эмоция" in str(ei.value)
 
 
 def test_эмоции_с_сервисом_весов_здесь_не_читают(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2951,6 +3096,10 @@ def test_устройство_сервиса_берётся_из_настрой�
     assert model_service._service_device() == "cpu", (
         "сервис считал бы не на том устройстве, что выбрано в настройках")
     monkeypatch.setattr(model_service.os, "cpu_count", lambda: 6)
+    # Предел распознавания в профиле машины этого процессора: четыре, по ядрам — три.
+    monkeypatch.setattr(model_service, "profile_path", lambda lock_path=None: str(tmp_path / "p.json"))
+    monkeypatch.setattr(model_service.resources, "machine_key", lambda dev: "cpu|6")
+    _write_profile(tmp_path / "p.json", "cpu|6", {"asr:v3_ctc": 4})
     assert model_service.slot_count() == 3, "на процессоре слоты считаются по ядрам"
 
     # Своё число слотов у сервиса остаётся сильнее любой настройки.
@@ -2959,18 +3108,27 @@ def test_устройство_сервиса_берётся_из_настрой�
 
 
 def test_слоты_для_названного_устройства_не_зависят_от_этого_процесса(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    prof_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`slot_count(device=…)` — арифметика для ЯВНО названного устройства.
+    """`slot_count(device=…)` — для ЯВНО названного устройства, без опроса устройства процесса.
 
-    Так интерфейс считает подпись под «Роликов одновременно», не поднимая сервис
-    и не зная, на чём считает он сам. `free_mib` назван явно: мерить живую карту
-    тест не должен.
+    Так интерфейс считает подпись под «Роликов одновременно», не поднимая сервис и не
+    зная, на чём считает он сам. Устройство процесса подменено на бомбу: если
+    `slot_count` его спросит, тест падает. Мутация: читать `_service_device()` даже при
+    названном устройстве — краснеет.
     """
     monkeypatch.delenv("REELSI_MODEL_SERVICE_SLOTS", raising=False)
+
+    def устройство_процесса() -> str:
+        raise AssertionError("слоты названного устройства не должны спрашивать устройство процесса")
+
+    monkeypatch.setattr(model_service, "_service_device", устройство_процесса)
+    _write_profile(prof_path, "test|cpu", {"asr:v3_ctc": 4})
     monkeypatch.setattr(model_service.os, "cpu_count", lambda: 8)
     assert model_service.slot_count(free_mib=7000, device="cpu") == 4
+    _write_profile(prof_path, "test|cuda", {"asr:v3_ctc": 2})
     assert model_service.slot_count(free_mib=4096, device="cuda") == 2
+    _write_profile(prof_path, "test|cuda", {"asr:v3_ctc": 1})
     assert model_service.slot_count(free_mib=1536, device="cuda") == 1
 
 
@@ -2981,6 +3139,7 @@ def test_выбор_устройства_валидируется() -> None:
     знает, и сервис молча остался бы на прежнем устройстве, а настройка врала бы.
     """
     from core.aicut import config_actions
+    from core.umsg import ReelsiError
 
     cfg: dict[str, Any] = {}
     config_actions.set_model_device(cfg, {"value": "cpu"})
@@ -2990,7 +3149,7 @@ def test_выбор_устройства_валидируется() -> None:
     # Пусто — «авто» (значение по умолчанию), а не отказ: так снимается выбор.
     config_actions.set_model_device(cfg, {"value": ""})
     assert cfg["model_device"] == "auto"
-    with pytest.raises(Exception):
+    with pytest.raises(ReelsiError):
         config_actions.set_model_device(cfg, {"value": "supergpu"})
     assert cfg["model_device"] == "auto", "чужое слово всё-таки записалось"
 
@@ -3224,7 +3383,7 @@ def test_роут_потолка_отдаёт_устройство_и_слоты
     assert r.status_code == 200 and body.get("ok") is True, body
     assert body["setting"] == "cpu" and body["device"] == "cpu", body
     assert body["auto"] is False, body
-    assert isinstance(body["slots"], int) and 1 <= body["slots"] <= model_service.MAX_SLOTS, body
+    assert isinstance(body["slots"], int) and body["slots"] >= 1, body
 
 
 def test_потолок_виден_без_импорта_torch() -> None:
@@ -3263,7 +3422,7 @@ def test_потолок_виден_без_импорта_torch() -> None:
     assert body.get("ok") is True, body
     assert body.get("device") in ("cuda", "mps", "cpu"), body
     slots = body.get("slots")
-    assert isinstance(slots, int) and 1 <= slots <= model_service.MAX_SLOTS, body
+    assert isinstance(slots, int) and slots >= 1, body
     # В тестовом профиле устройство пришпилено к процессору (`REELSI_MODEL_SERVICE_DEVICE`):
     # иначе подпись на машине с картой мерила бы живую видеопамять, а тест — её занятость.
     assert body["device"] == "cpu", body
@@ -3288,7 +3447,7 @@ def test_авто_в_подписи_видит_карту_без_torch(monkeypat
     monkeypatch.setattr(model_service.device, "nvidia_free_mib", lambda: 7000)
     assert model_service.model_cap()["device"] == "cuda", (
         "при «Авто» и видимой карте подпись настроек говорит «процессор»")
-    assert 1 <= model_service.model_cap()["slots"] <= model_service.MAX_SLOTS
+    assert model_service.model_cap()["slots"] >= 1
 
     # Карты нет — процессор (на этой платформе mps быть не может).
     monkeypatch.setattr(model_service.device, "nvidia_free_mib", lambda: None)
@@ -3333,3 +3492,381 @@ def test_drop_stale_на_старте_сервера(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(model_service, "drop_stale", boom)
     assert webui._drop_stale_model_service() is False
 
+
+# --------------------------------------------------------------------------- #
+# 12. Планировщик в сервисе: профиль, метка задания, «Стоп», статус
+# --------------------------------------------------------------------------- #
+def test_profile_path_рядом_с_файлом_состояния(tmp_path: Path) -> None:
+    """Профиль лежит рядом с файлом состояния, и у разных локов — свой.
+
+    Изолированный профиль и рабочая копия пишут замеры в свой файл, и боевой профиль
+    машины чужие замеры не портят. Мутация: один путь для всех локов — краснеет.
+    """
+    lock_a = str(tmp_path / "a.lock")
+    lock_b = str(tmp_path / "b.lock")
+    pa = model_service.profile_path(lock_a)
+    state = model_service.state_path_for(lock_a)
+    assert pa == state[: -len(".modelsvc.json")] + ".resprofile.json"
+    assert os.path.dirname(pa) == os.path.dirname(state)
+    assert pa != model_service.profile_path(lock_b), "разные локи — разные профили"
+
+
+def test_метка_задания_ставится_в_копию_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Метка `job_scope` уходит в payload вызова; чужой словарь и чужая метка не трогаются.
+
+    Без сервиса: `_request` подменён и записывает, что ушло. Мутация: писать метку в
+    исходный словарь — последняя проверка краснеет.
+    """
+    seen: list[Any] = []
+    monkeypatch.setattr(model_service, "read_settings",
+                        lambda path=None: {"host": "127.0.0.1", "port": 1})
+    monkeypatch.setattr(model_service, "_settings_alive", lambda data, timeout=0.0: True)
+    monkeypatch.setattr(model_service, "_request",
+                        lambda cmd, data, payload, timeout=0.0, attempts=2:
+                        seen.append(payload) or {"ok": True})
+    payload = {"wav": "a.wav"}
+    with model_service.job_scope("ЗАДАЧА-1"):
+        model_service.call("breath", payload)
+        model_service.call("breath", {"job": "чужая"})
+    model_service.call("breath", payload)
+    assert seen == [{"wav": "a.wav", "job": "ЗАДАЧА-1"}, {"job": "чужая"}, {"wav": "a.wav"}], seen
+    assert payload == {"wav": "a.wav"}, "словарь вызывающего не должен меняться"
+
+
+def test_метка_по_умолчанию_из_окружения() -> None:
+    """Без `job_scope` метка берётся из `REELSI_JOB_TAG`: подпроцесс нарезки наследует задание.
+
+    Проверяется в ЧИСТОМ подпроцессе: метка читается при импорте модуля, а в этом
+    процессе модуль уже загружен тестами.
+    """
+    env = dict(os.environ)
+    env["REELSI_JOB_TAG"] = "J-FROM-ENV"
+    code = "from core import model_service as m\nprint(m.current_job())\n"
+    proc = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env,
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().splitlines()[-1] == "J-FROM-ENV"
+
+
+def test_отмена_снимает_ждущий_вызов_задания(ws: dict[str, Any]) -> None:
+    """«Стоп» задания снимает его ждущий вызов: ответ `cancelled`, счёт не идёт.
+
+    Слот один: первое задание держит его (счёт медленный), второе ждёт в очереди.
+    `cancel` по второму снимает ждущего — оно получает `cancelled: True`, первое досчитывает.
+    Мутация: не снимать ждущих в `cancel_job` — второе не вернётся и тест краснеет по сроку.
+    """
+    service = _server(ws["settings"], slots=1)
+    try:
+        _warm_up(ws["wav"])
+        _reset_fake()
+        _fake_state().configure(wait=1.5, together=1)
+        results: dict[str, Any] = {}
+
+        from core.xml2ae.parse import Cancelled
+
+        def run(job: str) -> None:
+            try:
+                results[job] = model_service.call(
+                    "transcribe", {"wav": ws["wav"], "head": "v3_ctc", "job": job},
+                    raise_on_error=False)
+            except Cancelled:                # «Стоп» — исключение, а не ответ с флагом (см. `call`)
+                results[job] = {"cancelled": True}
+
+        a = threading.Thread(target=run, args=("A",))
+        a.start()
+        assert _wait_for(lambda: any(
+            r["job"] == "A" for r in (model_service.service_status() or {}).get("running", []))), (
+            "вызов A не занял слот")
+        b = threading.Thread(target=run, args=("B",))
+        b.start()
+        assert _wait_for(lambda: any(
+            w["job"] == "B" for w in (model_service.service_status() or {}).get("waiting", []))), (
+            "вызов B не встал в очередь")
+        assert model_service.cancel_job("B") == 1, "«Стоп» B должен снять ровно один вызов"
+        b.join(timeout=20)
+        assert results.get("B", {}).get("cancelled") is True, results.get("B")
+        a.join(timeout=20)
+        assert results.get("A", {}).get("ok") is True, "снятие B не должно трогать A"
+    finally:
+        _join(service)
+
+
+def test_статус_показывает_бегущий_вызов_с_меткой_задания(ws: dict[str, Any]) -> None:
+    """`status` показывает бегущий вызов; метка `job_scope` доезжает до сервиса сама.
+
+    Вызов метку не знает — её ставит блок задания в клиенте. Так проверяется путь
+    метки целиком: от `job_scope` до билета планировщика в процессе сервиса.
+    """
+    service = _server(ws["settings"], slots=1)
+    try:
+        _warm_up(ws["wav"])
+        _reset_fake()
+        _fake_state().configure(wait=1.5, together=1)
+
+        def run() -> None:
+            with model_service.job_scope("ЗАДАЧА-7"):
+                model_service.transcribe(ws["wav"], "v3_ctc")
+
+        t = threading.Thread(target=run)
+        t.start()
+        try:
+            assert _wait_for(lambda: any(
+                r["job"] == "ЗАДАЧА-7" and r["consumer"] == "asr:v3_ctc"
+                for r in (model_service.service_status() or {}).get("running", []))), (
+                "бегущий вызов не виден в статусе с меткой задания")
+        finally:
+            t.join(timeout=20)
+        status = model_service.service_status()
+        assert status is not None and status["running"] == [], status
+    finally:
+        _join(service)
+
+
+def test_profile_отдаёт_потребителей_и_ключ(ws: dict[str, Any]) -> None:
+    """`profile` отдаёт потребителей и ключ машины: по нему видно, чей профиль на диске."""
+    service = _server(ws["settings"], slots=1)
+    try:
+        assert model_service.transcribe(ws["wav"], "v3_ctc"), "запрос к сервису не прошёл"
+        snap = model_service.profile_snapshot()
+        assert snap is not None, "живой сервис не отдал профиль"
+        assert snap["key"] == model_service.resources.machine_key("cpu"), snap
+        assert "asr:v3_ctc" in snap["consumers"], snap
+    finally:
+        _join(service)
+
+
+def test_model_cap_отдаёт_потребителей_профиля(prof_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """Подпись настроек получает предел распознавания и потребителей из профиля машины.
+
+    По процессору предел сжимается до половины ядер — как и у сервиса, одной формулой.
+    """
+    monkeypatch.setenv("REELSI_MODEL_SERVICE_DEVICE", "cpu")
+    monkeypatch.delenv("REELSI_MODEL_SERVICE_SLOTS", raising=False)
+    _write_profile(prof_path, "test|cpu", {"asr:v3_ctc": 2})
+    cap = model_service.model_cap()
+    assert cap["device"] == "cpu", cap
+    assert cap["consumers"]["asr:v3_ctc"]["limit"] == 2, cap
+    assert cap["slots"] == min(2, max(1, (os.cpu_count() or 2) // 2)), cap
+
+
+
+def test_ожидание_в_очереди_пишется_в_приёмник_задания(ws: dict[str, Any],
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """Строка «жду ресурсы» приходит в журнал задания, когда его вызов стоит в очереди (SV7b).
+
+    Было: ожидание в очереди сервиса выглядело в журнале задания как зависание — строк не
+    было вовсе, а отказа («Уже выполняется») тоже уже не было. Стало: через `WAIT_NOTE_S`
+    (здесь 0.2 с) вызов спрашивает сервис, видит свой ЖДУЩИЙ билет и пишет в приёмник задания
+    строку с именем потребителя и числом впереди. Слот один: вызов A держит его (счёт медленный),
+    вызов B ждёт. Мутация: не запускать `_wait_watch` — строки не будет, тест краснеет по сроку.
+    """
+    service = _server(ws["settings"], slots=1)
+    try:
+        _warm_up(ws["wav"])
+        _reset_fake()
+        _fake_state().configure(wait=1.5, together=1)
+        monkeypatch.setattr(model_service, "WAIT_NOTE_S", 0.2)
+        lines: list[str] = []
+
+        def sink(line: str, **vars: Any) -> None:
+            lines.append(line.format(**vars))
+
+        def run(job: str) -> None:
+            # Приёмник задания ставит job_scope в потоке задания — как в api/_core.job_thread.
+            with model_service.job_scope(job, emit=sink):
+                try:
+                    model_service.call("transcribe", {"wav": ws["wav"], "head": "v3_ctc"},
+                                       watch=True, raise_on_error=False)
+                except Exception:  # noqa: BLE001 — тесту важна строка журнала, не исход счёта
+                    pass
+
+        a = threading.Thread(target=run, args=("A",))
+        a.start()
+        assert _wait_for(lambda: any(
+            r["job"] == "A" for r in (model_service.service_status() or {}).get("running", []))), (
+            "вызов A не занял слот")
+        b = threading.Thread(target=run, args=("B",))
+        b.start()
+        assert _wait_for(lambda: any(
+            "жду ресурсы" in s for s in lines), timeout=5.0), (
+            "строка «жду ресурсы» не пришла в приёмник задания: %r" % lines)
+        assert any("впереди 0" in s and "asr:v3_ctc" in s for s in lines), lines
+        a.join(timeout=20)
+        b.join(timeout=20)
+    finally:
+        _join(service)
+
+def test_жду_ресурсы_одна_строка_на_метку(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Пять сторожей одной метки за период дают ОДНУ строку «жду ресурсы», а не пять.
+
+    Рендер шлёт по вызову на каждый кадр: у каждого свой сторож, и журнал тонул в одинаковых
+    строках. Момент последней строки общий на метку (`_WAIT_NOTE_LAST`). Мутация: вернуть
+    локальный `last` у сторожа — строк станет пять, тест краснеет.
+    """
+    monkeypatch.setattr(model_service, "WAIT_NOTE_S", 0.05)
+    monkeypatch.setattr(model_service, "service_status",
+                        lambda: {"waiting": [{"job": "R", "consumer": "asr:v3_ctc"}]})
+    lines: list[str] = []
+    done = threading.Event()
+
+    def sink(line: str, **vars: Any) -> None:
+        lines.append(line.format(**vars))
+
+    watchers = [threading.Thread(target=model_service._wait_watch, args=("R", sink, done))
+                for _ in range(5)]
+    for w in watchers:
+        w.start()
+    time.sleep(0.6)                      # за это время сторожа успевают несколько раз проснуться
+    done.set()
+    for w in watchers:
+        w.join(timeout=5)
+    assert len(lines) == 1, f"строк «жду ресурсы» {len(lines)} вместо одной: {lines}"
+
+
+def test_стоп_не_ждёт_зависшего_сервиса(monkeypatch: pytest.MonkeyPatch) -> None:
+    """«Стоп» (`cancel_job`) не держится четверть часа на зависшем сервисе.
+
+    Сервис жив по файлу адреса (ping проходит), а на `cancel` ответа нет. Подмена `_request`
+    ведёт себя как настоящий клиент: ждёт ровно тот срок, что ей передали (`conn.poll(timeout)`),
+    и отказывает. Срок обязан быть `CONTROL_TIMEOUT_S`, а не `TRANSCRIBE_TIMEOUT_S` (900 с):
+    тогда `cancel_job` возвращается за ~5 с. Мутация: убрать `timeout=` у `cancel_job` —
+    тест краснеет, потому что срок станет 900 с.
+    """
+    срок: dict[str, float] = {}
+
+    def зависший(cmd: str, data: Any, payload: Any = None,
+                 timeout: float = model_service.PING_TIMEOUT_S, attempts: int = 2) -> dict[str, Any]:
+        срок[cmd] = timeout
+        time.sleep(min(timeout, 6.0))      # ответа нет: ждём срок клиента и отказываем
+        raise model_service.ServiceUnavailable("сервис моделей не ответил за %.0fс" % timeout)
+
+    monkeypatch.setattr(model_service, "_settings_alive", lambda data, timeout=0.0: True)
+    monkeypatch.setattr(model_service, "read_settings", lambda path: {"host": "127.0.0.1", "port": 1})
+    monkeypatch.setattr(model_service, "_request", зависший)
+
+    t0 = time.monotonic()
+    assert model_service.cancel_job("стоп-зависший") is None
+    elapsed = time.monotonic() - t0
+    assert elapsed < 6.0, "«Стоп» висел %.1f с на зависшем сервисе" % elapsed
+    assert срок["cancel"] == model_service.CONTROL_TIMEOUT_S, срок
+
+
+def test_клиент_отключился_снимает_ждущий_вызов(ws: dict[str, Any]) -> None:
+    """Запрос отключившегося клиента снимается: очередь сервиса пуста за ≤ 2 с.
+
+    Голова не влезает (подмена допуска), поэтому вызов стоит в очереди, пока клиент на связи.
+    Клиент закрывает соединение — сторож соединения поднимает «клиент ушёл», и планировщик снимает
+    билет. Без сторожа мёртвая просьба ждала бы допуска вечно: так держались 31 запрос на снятие
+    фона 30.10. Мутация: не ставить `gone` в `_watch_client` — тест краснеет (очередь не пуста).
+    """
+    service = _server(ws["settings"])
+    service._sched._fits = lambda t: False     # голова не влезает: вызов обязан ждать
+    conn = multiprocessing.connection.Client(("127.0.0.1", service.port), authkey=_TEST_KEY)
+    try:
+        conn.send(("transcribe", {"head": "v3_ctc", "wav": ws["wav"], "job": "мёртвый"}))
+        assert _wait_for(lambda: len(service._sched.status()["waiting"]) == 1)
+    finally:
+        conn.close()
+    t0 = time.monotonic()
+    assert _wait_for(lambda: service._sched.status()["waiting"] == [], timeout=2.0), \
+        "запрос отключившегося клиента остался в очереди"
+    assert time.monotonic() - t0 <= 2.0
+    _join(service)
+
+
+def test_владелец_ушёл_сервис_гаснет(ws: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сервис гаснет за ≤ 5 с после смерти своего владельца, а не по простою.
+
+    Владелец — короткоживущий процесс; сервис заведён с его PID (`REELSI_MODEL_SERVICE_OWNER`).
+    Простой — пять минут, поэтому погаснуть он может только по владельцу. Мутация: убрать проверку
+    владельца в `_monitor_idle` — тест краснеет (сервис переживает владельца).
+    """
+    owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])
+    monkeypatch.setenv(model_service._hint_env(model_service.ENV_OWNER), str(owner.pid))
+    service = _server(ws["settings"], idle=300)
+    try:
+        assert not service._stopped.is_set(), "сервис погас, пока владелец ещё жив"
+        owner.wait(timeout=15)           # выход владельца; заодно снимает зомби на POSIX
+        assert _wait_for(service._stopped.is_set, timeout=5.0), "сервис пережил своего владельца"
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=15)
+        _join(service)
+
+
+def test_владелец_с_чужим_стартом_сервис_гаснет(ws: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Номер жив, но метка старта другая: процесс не тот владелец — сервис гаснет.
+
+    После перезагрузки номер достаётся чужому долгоживущему процессу. Одного PID тогда мало:
+    сервис жил бы до простоя. Владелец здесь живой (спит), метка старта сдвинута на час.
+    Мутация: убрать сверку метки в `_owner_alive` — тест краснеет.
+    """
+    owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        started = model_service._process_create_time(owner.pid)
+        assert started is not None, "время старта не прочитано — тест не может проверить сверку"
+        monkeypatch.setenv(model_service._hint_env(model_service.ENV_OWNER), str(owner.pid))
+        monkeypatch.setenv(model_service._hint_env(model_service.ENV_OWNER_START), repr(started - 3600))
+        service = _server(ws["settings"], idle=300)
+        assert _wait_for(service._stopped.is_set, timeout=5.0), \
+            "сервис жив, хотя номер владельца достался другому процессу"
+        _join(service)
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=15)
+
+
+def test_без_владельца_сервис_не_гаснет_сам(ws: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Владельца нет (нарезка из командной строки): сторож владельца сервис не гасит.
+
+    Выход — только по простою, как раньше. Ждём больше одного тика сторожа владельца.
+    """
+    monkeypatch.delenv(model_service._hint_env(model_service.ENV_OWNER), raising=False)
+    service = _server(ws["settings"], idle=300)
+    try:
+        time.sleep(model_service.OWNER_POLL_S + 0.5)
+        assert not service._stopped.is_set(), "сервис без владельца погас сам"
+    finally:
+        _join(service)
+
+def _call_pings(monkeypatch: pytest.MonkeyPatch, answers: list[bool]) -> None:
+    """Подмена клиента без процессов: ping отвечает по списку, счёт — сразу. Ничего не запускаем."""
+    seq = iter(answers)
+    monkeypatch.setattr(model_service, "_settings_path", lambda: "settings.json")
+    monkeypatch.setattr(model_service, "read_settings",
+                        lambda path: {"host": "127.0.0.1", "port": 1, "authkey": "x"})
+    monkeypatch.setattr(model_service, "_settings_alive", lambda data, timeout=None: next(seq, True))
+    monkeypatch.setattr(model_service, "ensure_started", lambda timeout=None, path=None: True)
+    monkeypatch.setattr(model_service, "_request",
+                        lambda cmd, data, payload=None, timeout=None, attempts=None: {"ok": True, "words": [1]})
+
+
+def test_пропущенный_ping_после_старта_не_отказ(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Первый ping после старта не прошёл, второй прошёл: `call` отдаёт ответ, а не `ServiceUnavailable`.
+
+    30.10 только что поднятый сервис под шестью клиентами пропустил единственный ping в 3 с:
+    клипы снимались как «сервиса нет», хотя он был жив. Живость теперь ждём до срока
+    `START_TIMEOUT_S`. Мутация: вернуть один ping после старта — `call` бросит `ServiceUnavailable`.
+    """
+    # ping до старта — мимо; ping сразу после старта — пропущен; следующий — живой
+    _call_pings(monkeypatch, [False, False, True])
+    assert model_service.call("transcribe", {"wav": "a.wav"}) == {"ok": True, "words": [1]}
+
+
+def test_сервис_не_ответил_до_срока_ServiceUnavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сервис так и не ответил до срока `START_TIMEOUT_S`: `ServiceUnavailable`, ждали сроком, а не одним ping.
+
+    Срок подменён коротким (0.4 с), чтобы тест шёл быстро. Мутация: вернуть один ping — проверок станет две.
+    """
+    _call_pings(monkeypatch, [False] * 1000)
+    monkeypatch.setattr(model_service, "START_TIMEOUT_S", 0.4)
+    checks: list[bool] = []
+    monkeypatch.setattr(model_service, "_settings_alive",
+                        lambda data, timeout=None: checks.append(True) or False)
+    with pytest.raises(model_service.ServiceUnavailable, match="не отвечает после старта"):
+        model_service.call("transcribe", {"wav": "a.wav"})
+    assert len(checks) > 2, "живость должна проверяться до срока, а не один раз"

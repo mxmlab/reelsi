@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reelsi"
-version = "0.4.3b0"
+version = "1.0.0"
 description = "AI video editor on top of Premiere and After Effects: multicam cut, word-by-word subtitles, AE assembly"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -12,12 +12,12 @@ requires-python = ">=3.10"
 dynamic = ["dependencies", "optional-dependencies"]
 
 [project.scripts]
-reelsi = "reelsi:main"
+reelsi = "webui:main"
 reelsi-webui = "webui:main"
 reelsi-doctor = "doctor:main"
 
 [tool.setuptools]
-py-modules = ["webui", "reelsi", "doctor"]
+py-modules = ["webui", "doctor"]
 
 [tool.setuptools.packages.find]
 include = ["core*", "api*"]
@@ -55,6 +55,7 @@ files = [
     "core/cams.py",
     "core/jobproc.py",
     "core/rclone.py",
+    "core/rclone_resume.py",
     "core/xml2ae/__init__.py",
     "core/xml2ae/__main__.py",
     "core/xml2ae/build.py",
@@ -91,7 +92,6 @@ files = [
     "core/aicut/video.py",
     "core/project_file.py",
     "core/frame.py",
-    "core/cutjob.py",
     "core/draftrender.py",
     "core/encoders.py",
     "core/drp.py",
@@ -172,10 +172,7 @@ files = [
     "core/gigaam_subs.py",
     "core/headtrack.py",
     "core/jobstate.py",
-    "core/omni_review.py",
-    "core/selfcheck.py",
     "core/speakers.py",
-    "core/ssm.py",
     "core/style_schema.py",
     "core/style_geometry.py",
     "core/styles.py",
@@ -185,7 +182,6 @@ files = [
     "core/xmltext.py",
     "core/ytmusic.py",
     "doctor.py",
-    "reelsi.py",
     "webui.py",
     "tools/analyze_blobs.py",
     "tools/ast_same.py",
@@ -226,6 +222,7 @@ module = [
     "core.aerender",
     "core.cams",
     "core.rclone",
+    "core.rclone_resume",
     "core.xml2ae.__init__",
     "core.xml2ae.__main__",
     "core.xml2ae.build",
@@ -262,7 +259,6 @@ module = [
     "core.aicut.video",
     "core.project_file",
     "core.frame",
-    "core.cutjob",
     "core.draftrender",
     "core.encoders",
     "core.drp",
@@ -343,10 +339,7 @@ module = [
     "core.gigaam_subs",
     "core.headtrack",
     "core.jobstate",
-    "core.omni_review",
-    "core.selfcheck",
     "core.speakers",
-    "core.ssm",
     "core.style_schema",
     "core.style_geometry",
     "core.styles",
@@ -356,7 +349,6 @@ module = [
     "core.xmltext",
     "core.ytmusic",
     "doctor",
-    "reelsi",
     "webui",
     "tools.analyze_blobs",
     "tools.ast_same",

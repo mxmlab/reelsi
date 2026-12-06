@@ -347,7 +347,7 @@ summary:hover{color:var(--tx)}
    считает tipShow в app.js), а не ::after внутри «!». Псевдоэлемент обрезался любым
    скролл-контейнером (во вкладке «Стиль» предпросмотра были нечитаемы все подсказки
    блока стиля) и уходил за правый край окна при ширине ~760px (аудит, D2/D3). */
-#tipbox{position:fixed;display:none;max-width:min(320px,70vw);white-space:normal;
+#tipbox{position:fixed;display:none;max-width:min(320px,70vw);white-space:pre-line;
   background:var(--bg2);color:var(--tx);border:1px solid var(--iron);border-radius:var(--r);padding:9px 11px;
   font:400 12.5px/1.5 inherit;font-family:inherit;letter-spacing:0;text-transform:none;z-index:120;pointer-events:none}
 #tipbox.on{display:block}
@@ -705,6 +705,16 @@ input[type=range]:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 /* общая карточка (вставки и куски подкаста): фон, рамка, радиус, поля; полоска слева — цвет по смыслу, см. ниже */
 .edcard,.inscard{background:var(--bg2);border:1px solid var(--bd2);border-left:3px solid var(--bd2);border-radius:var(--r);padding:12px 14px;transition:border-color .12s,background .12s}
 .inscard{margin-top:10px}
+/* Прокрутка «по карточке»: одно колесо — одна карточка, её верх встаёт к верху списка.
+   Снап ставим на сами списки (вставки, куски подкаста, субтитры), а не на страницу: списки
+   клипов на шагах 2–3 прокручивают всю страницу и сюда не входят. Отступ верха у списков
+   нулевой, поэтому scroll-padding-top = 0. scroll-snap-stop:always — колесо не перескакивает
+   через карточку разом. */
+.inshostscroll,.pod-segs,.subrowslist{scroll-snap-type:y mandatory;scroll-padding-top:0}
+.inscard,.podseg,.subrow-item{scroll-snap-align:start;scroll-snap-stop:always}
+/* Строка «Папки» шага 1 уехала в подсказку кнопки; тут остаются только ошибки сканирования
+   (их видно, пока они есть). Пустой блок не занимает место. */
+#caminfo:empty{display:none}
 /* скрабберов в шапке прибавилось (масштаб + маска, у видео ещё «файл с») — в узкой
    панели строка переносится, а не выдавливает крестик удаления за край */
 .inscard .top{display:flex;flex-wrap:wrap;align-items:center;gap:10px;row-gap:8px;margin-bottom:8px}
@@ -719,6 +729,30 @@ input[type=range]:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 .inscard .insfname{flex:1 1 140px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .inscard .insfile .ic{flex:none}
 .inscard .insfile .del{flex:none}
+/* Карточка вставки — контейнер по ширине: узкое окно меняет вид САМОЙ карточки, а не окна.
+   Корзина — в правом верхнем углу при любой ширине; в .top под неё оставлено поле, поэтому
+   она никогда не перекрывает поля и не переносится в свою строку (раньше уходила на вторую
+   строку на 1000 px, и карточка становилась 240 px против 176 на 1440). */
+.inscard{container-type:inline-size;position:relative}
+.inscard .top{padding-right:26px}   /* корзина: 8px от края + 32px ширины, перекрытие поля — ноль (замер: край поля ≤ край корзины − 1 px) */
+.inscard .insdel{position:absolute;top:8px;right:8px}
+.inscard .insbtn>.ic{display:none}
+.inscard .insTime{min-width:70px}   /* время выравнивается по колонке карточек; в узком режиме — по содержимому */
+/* Порог 783 px — ширина СОДЕРЖИМОГО карточки (@container меряет content-box). Замер в Chrome
+   после document.fonts.ready, карточка 6 вставок, фото с полями маски: верхняя строка без корзины
+   шириной 756.5 px (ru) и 709.9 px (en) + поле под корзину 26 px = 782.5 px. Шире порога — всё в
+   одну линию; уже — метка типа значок, время без длительности (в подсказке), числа по содержимому
+   (3ch), зазор 6 px. Узкая строка: ru 459 px, en 439 px при доступных 504 (host 576) — влезает. */
+@container (max-width:783px){
+  .inscard .top{column-gap:6px}
+  .inscard .insTime{min-width:0}
+  /* ряд кнопок в одну линию: имя файла сжимается (многоточие, полное имя в title), а не держит 140 px */
+  .inscard .insfile{flex:1 1 60px}
+  .inscard .scrub{min-width:3ch;padding:2px 4px}   /* числа — по содержимому, не меньше 3 знаков */
+  .inscard .inslbl,.inscard .chklbl{display:none}
+  .inscard .insbtn>.ic{display:inline-block}
+  .inscard .insbtn{width:var(--h-sm);padding:0;justify-content:center}
+}
 /* скраббер-число как в AE: тянешь мышкой — бежит, двойной клик — ввод с клавиатуры */
 .xy{display:inline-flex;align-items:center;gap:5px;font-size:12px}
 .xy>b{color:var(--mut);font-weight:600;font-size:11px}
@@ -1205,6 +1239,14 @@ canvas.ipvroto{position:absolute;inset:0;width:100%;height:100%;pointer-events:n
    странице (не в превью) не тронута: там прокручивается страница, как раньше. */
 #aewstyle #stpanel{flex:1 1 auto;min-height:0;overflow:auto !important}
 #aewstyle #styleSaveRow{flex:none}
+/* Место под полосу прокрутки занято всегда (раскладка не прыгает, когда она появляется);
+   колесо, докрутив панель до края, не двигает окно под ней. */
+#aewstyle #stpanel{scrollbar-gutter:stable;overscroll-behavior:contain}
+/* Строка раскрытого слоя прилипает к верху панели, пока листаешь его группы. Фон — как у
+   модалки, чтобы содержимое под строкой не просвечивало. Указка st-focus перебивает фон
+   своей подсветкой. */
+#aewstyle #stpanel .stlayer{position:sticky;top:0;z-index:1;background:var(--bg2)}
+#aewstyle #stpanel .stlayer.st-focus{background:#202020}
 #aewstyle .sect:first-child{margin-top:0}
 #aewstyle select,#aewstyle input[type=text],#aewstyle input:not([type]){max-width:100%}
 /* Указка «сюда» на пару секунд (stFocusGroup, 94-stylepanel.js): строка группы, которую

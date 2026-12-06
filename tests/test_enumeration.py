@@ -8,7 +8,7 @@
 вхождения, оставляя «а где он сделал другое». Гейт общий — align.is_enumeration:
 союз-связка перед вторым вхождением + СВОЯ содержательная мысль у первого.
 
-Здесь проверяются текстовые пути (align/ssm); пословный пост-проход GigaAM —
+Здесь проверяется текстовый путь (align); пословный пост-проход GigaAM —
 в test_gigaam_postprocess.py.
 
 Запуск:  python -m pytest reelsi/tests -q
@@ -21,7 +21,6 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 from core import align  # noqa: E402
-from core import ssm  # noqa: E402
 
 ENUM = "где он сделал вот это а где он сделал другое"
 RESTART = "где он сделал ээ где он сделал другое"
@@ -43,13 +42,6 @@ def test_real_restart_still_found():
     """Тот же повтор, но без своей мысли у первого захода — режем как раньше."""
     rng, log = align.find_restarts(mk(RESTART))
     assert rng and log[0][2] == "где он сделал ээ"
-
-
-def test_ssm_text_gate_ignores_enumeration():
-    """Гейт SSM: акустический рез повтора разрешён только если текст подтвердил."""
-    assert ssm.text_has_repeat(ENUM) is False
-    assert ssm.text_has_repeat("где он сделал ээ где он сделал другое") is True
-    assert ssm.repeated_phrase(ENUM) == ""
 
 
 def test_link_alone_is_not_enough():

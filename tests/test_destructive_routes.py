@@ -131,10 +131,14 @@ def test_clip_delete_свою_нарезку_удаляет_как_раньше(
 # --------------------------------------------------------------------------- #
 # 4. clean_tmp: чужой каталог не чистится
 # --------------------------------------------------------------------------- #
-def test_clean_tmp_чужую_папку_не_чистит(client, tmp_path):
-    """Папка без `*.project.json` — отказ: `_tmp` и `roto/_cache` целы, и кэш
-    `<родитель outdir>/roto/_cache` тоже (он чистится только после проверки цели),
-    `.draft.mp4` рядом не тронут, хотя запрос просит и roto, и drafts."""
+def test_clean_tmp_чужую_папку_не_чистит(client, tmp_path, monkeypatch):
+    """Чужая папка в запросе — не цель: цели берутся из профилей спикеров и папки вывода
+    приложения, а присланный `outdir` игнорируется. Чужая папка без `*.project.json` не
+    попадает в список, и её `_tmp`, `roto/_cache` (и кэш родителя), `.draft.mp4` целы,
+    хотя запрос просит и roto, и drafts."""
+    monkeypatch.setattr("api.jobs.all_speakers", lambda: {})
+    monkeypatch.setattr("api.jobs.app_out_dir", lambda base: str(tmp_path / "absent"))
+    monkeypatch.setattr("api._core.app_out_dir", lambda base: str(tmp_path / "absent"))
     foreign = tmp_path / "foreign"
     deep = foreign / "_tmp" / "deep"
     deep.mkdir(parents=True)
@@ -156,17 +160,19 @@ def test_clean_tmp_чужую_папку_не_чистит(client, tmp_path):
     assert important.exists() and mask.exists(), "чужая папка очищена (_tmp или roto/_cache)"
     assert parent_mask.exists() and draft.exists(), \
         "тронут кэш родителя или чужой .draft.mp4"
-    assert d["err"] == "not_out_dir", d
-    assert "freed_mb" not in d
+    assert d["ok"] is True and d["folders"] == [] and d["freed_mb"] == 0.0, d
 
 
 # --------------------------------------------------------------------------- #
-# 5. clean_tmp: своя папка вывода чистится как раньше
+# 5. clean_tmp: своя папка результата чистится, как раньше, но по профилю
 # --------------------------------------------------------------------------- #
-def test_clean_tmp_свою_папку_вывода_чистит_как_раньше(client, tmp_path):
-    """Папка с `*.project.json` — своя: `_tmp` сносится, `.draft.mp4` и
-    `roto/_cache` удаляются, ответ — прежний `{ok, freed_mb}`."""
+def test_clean_tmp_свою_папку_вывода_чистит_как_раньше(client, tmp_path, monkeypatch):
+    """Папка профиля спикера с `*.project.json` — своя: `_tmp` сносится, `.draft.mp4` и
+    `roto/_cache` удаляются, ответ — `{ok, freed_mb, folders}`."""
     out = tmp_path / "Reelsi_out"
+    monkeypatch.setattr("api.jobs.all_speakers", lambda: {"s": {"outdir": str(out)}})
+    monkeypatch.setattr("api.jobs.app_out_dir", lambda base: str(tmp_path / "absent"))
+    monkeypatch.setattr("api._core.app_out_dir", lambda base: str(tmp_path / "absent"))
     tmp = out / "_tmp"
     tmp.mkdir(parents=True)
     # Файлы по мегабайту: `freed_mb` округляется до десятых, на паре байт он равен

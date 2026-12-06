@@ -97,7 +97,7 @@ else
 fi
 
 step "Installing dependencies"
-"$PY" -m pip install -r "$HERE/requirements.txt"
+"$PY" -m pip install -r "$HERE/requirements.txt" -c "$HERE/constraints.txt"
 
 if [ "$NO_OPTIONAL" = "0" ]; then
   step "Optional dependencies (skip with --no-optional)"
@@ -105,9 +105,23 @@ if [ "$NO_OPTIONAL" = "0" ]; then
   # set +e intentionally: gigaam pulls from git and fails where git is not installed.
   # That is not a reason to abort installation.
   set +e
-  "$PY" -m pip install -r "$HERE/requirements-optional.txt"
+  "$PY" -m pip install -r "$HERE/requirements-optional.txt" -c "$HERE/constraints.txt"
   set -e
 fi
+
+step "Модели автозвука"
+# Скачиваем заранее (~2 ГБ), а не посреди первой работы. Сбой — предупреждение, установка не падает.
+say "Скачиваю модели автозвука (~2 ГБ)…"
+(cd "$HERE" && "$PY" -m core.voice_auto --prefetch) || say "ВНИМАНИЕ: модели автозвука не скачались — докачаются при первом браке или при запуске сервера."
+# onnxruntime (FireRedVAD) ставим, только если не импортируется ни он, ни onnxruntime-gpu: два пакета
+# в одном окружении конфликтуют (core/ort_gpu.py).
+if ! "$PY" -c "import onnxruntime" >/dev/null 2>&1; then
+    say "Ставлю onnxruntime (FireRedVAD)…"
+    "$PY" -m pip install onnxruntime -c "$HERE/constraints.txt" || say "ВНИМАНИЕ: onnxruntime не поставился — ступень «Голос» нарезки не запустится."
+fi
+# FireRedVAD (детектор речи ступени «Голос»): веса 2.4 МБ, сбой — предупреждение, установка не падает.
+say "Скачиваю веса FireRedVAD (2.4 МБ)…"
+(cd "$HERE" && "$PY" -m core.frvad --prefetch) || say "ВНИМАНИЕ: веса FireRedVAD не скачались — скачаются при первой нарезке."
 
 step "Verification"
 # A failed check must not abort the installation, but staying silent about it is

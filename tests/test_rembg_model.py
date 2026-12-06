@@ -15,8 +15,6 @@ import io
 import json
 import os
 import sys
-import threading
-import time
 import types
 from types import SimpleNamespace
 
@@ -54,8 +52,20 @@ _CUDA_PROVIDERS = [("CUDAExecutionProvider", _CUDA_OPTS), "CPUExecutionProvider"
 
 
 def _no_service(img, model):
-    """Заглушка сервиса моделей: сервиса нет — `insertlib.remove_bg` уходит на локальный путь."""
+    """Заглушка сервиса моделей: сервиса нет — `insertlib.remove_bg` отдаёт `ReelsiError`, без запасного пути."""
     raise model_service.ServiceUnavailable("тест: сервиса моделей нет")
+
+
+def _service_asks(monkeypatch):
+    """Сервис отвечает вырезкой с цветом своей модели; возвращает список имён, о которых его спросили."""
+    asked = []
+
+    def service(img, model):
+        asked.append(model)
+        return {"png": _rgba_png(_COLOR[model]), "gpu": False, "note": ""}
+
+    monkeypatch.setattr(model_service, "remove_bg", service)
+    return asked
 
 
 def _uses_cuda(providers):
@@ -113,10 +123,6 @@ def env(tmp_path, monkeypatch):
     # Файл есть — автозасев с боевого конфига не сработает; подменяем на всякий случай.
     monkeypatch.setattr(aicut_config, "AI_CONFIG_PATH", str(cfg_path))
     monkeypatch.setattr(aicut_config, "_seed_ai_config", lambda: None)
-    monkeypatch.setattr(insertlib, "_RB_SESSION", None)
-    monkeypatch.setattr(insertlib, "_RB_SESSION_NAME", None)
-    monkeypatch.setattr(insertlib, "_RB_SESSION_GPU", False)
-    monkeypatch.setattr(insertlib, "_RB_IDLE_TIMER", None)
     # DLL из torch здесь не подключаем: тест на них сам сбрасывает флаг и подменяет os.add_dll_directory.
     monkeypatch.setattr(rembg_run, "_CUDA_DLLS_DONE", True)
     log = _RecordingLog()
@@ -136,9 +142,6 @@ def env(tmp_path, monkeypatch):
     ort.get_available_providers = lambda: ["CPUExecutionProvider"]
     monkeypatch.setitem(sys.modules, "onnxruntime", ort)
     yield SimpleNamespace(cfg=cfg_path, fake=fake, tmp=tmp_path, ort=ort, log=log, mp=monkeypatch)
-    # Таймер выгрузки не должен пережить тест: иначе он сбросит сессию в чужом тесте.
-    if insertlib._RB_IDLE_TIMER is not None:
-        insertlib._RB_IDLE_TIMER.cancel()
 
 
 def _set_model(env, model):
@@ -157,11 +160,11 @@ def _center_rgb(path):
         return tuple(im.convert("RGBA").getpixel((1, 1)))[:3]
 
 
-def test_default_model_is_u2net(env):
+def test_default_model_is_u2net(env, monkeypatch):
     assert aicut.rembg_model() == "u2net"
+    asked = _service_asks(monkeypatch)
     insertlib.remove_bg(_rgba_png((9, 9, 9)))
-    assert env.fake.sessions_created == ["u2net"]
-    assert env.fake.removals == ["u2net"]
+    assert asked == ["u2net"]
 
 
 def test_unknown_value_in_config_falls_back_to_u2net(env):
@@ -169,62 +172,49 @@ def test_unknown_value_in_config_falls_back_to_u2net(env):
     assert aicut.rembg_model() == "u2net"
 
 
-def test_birefnet_is_used_when_chosen(env):
+def test_birefnet_is_used_when_chosen(env, monkeypatch):
     _set_model(env, "birefnet-general")
     assert aicut.rembg_model() == "birefnet-general"
+    asked = _service_asks(monkeypatch)
     insertlib.remove_bg(_rgba_png((9, 9, 9)))
-    assert env.fake.sessions_created == ["birefnet-general"]
-    assert env.fake.removals == ["birefnet-general"]
+    assert asked == ["birefnet-general"]
 
 
-def test_model_switch_opens_new_session_and_drops_old(env):
-    insertlib.remove_bg(_rgba_png((9, 9, 9)))
-    assert env.fake.sessions_created == ["u2net"]
-
-    _set_model(env, "birefnet-general")
-    insertlib.remove_bg(_rgba_png((9, 9, 9)))
-    assert env.fake.sessions_created == ["u2net", "birefnet-general"]
-    assert insertlib._RB_SESSION_NAME == "birefnet-general"
-    assert env.fake.removals == ["u2net", "birefnet-general"]
-
-    # Та же модель — сессия переиспользуется, новая не создаётся.
-    insertlib.remove_bg(_rgba_png((9, 9, 9)))
-    assert env.fake.sessions_created == ["u2net", "birefnet-general"]
-
-
-def test_cutout_cache_is_model_specific(env):
+def test_cutout_cache_is_model_specific(env, monkeypatch):
     """Смена модели не отдаёт прошлую вырезку из кэша <стем>.nobg.png."""
+    asked = _service_asks(monkeypatch)
     pic = env.tmp / "pic.png"
     pic.write_bytes(_rgba_png((200, 200, 200)))
 
     dst = insertlib.nobg_path(str(pic))
     assert os.path.basename(dst) == "pic.png.nobg.png"
-    assert env.fake.removals == ["u2net"]
+    assert asked == ["u2net"]
     assert _center_rgb(dst) == _COLOR["u2net"]
 
     # Та же модель: кэш берём, вырезку заново не делаем.
     assert insertlib.nobg_path(str(pic)) == dst
-    assert env.fake.removals == ["u2net"]
+    assert asked == ["u2net"]
 
     # Смена модели: кэш той же картинки пересчитан, а не отдан старым.
     _set_model(env, "birefnet-general")
     assert insertlib.nobg_path(str(pic)) == dst
-    assert env.fake.removals == ["u2net", "birefnet-general"]
+    assert asked == ["u2net", "birefnet-general"]
     assert _center_rgb(dst) == _COLOR["birefnet-general"]
 
 
-def test_legacy_cache_without_tag_counts_as_u2net(env):
+def test_legacy_cache_without_tag_counts_as_u2net(env, monkeypatch):
     """Кэш, сделанный до выбора модели (без метки), остаётся годным для u2net."""
+    asked = _service_asks(monkeypatch)
     pic = env.tmp / "old.png"
     pic.write_bytes(_rgba_png((200, 200, 200)))
     dst = str(pic) + ".nobg.png"
     Image.open(io.BytesIO(_rgba_png(_COLOR["u2net"]))).save(dst, "PNG")  # без метки
     assert insertlib.nobg_path(str(pic)) == dst
-    assert env.fake.removals == []
+    assert asked == []
 
     _set_model(env, "birefnet-general")
     assert insertlib.nobg_path(str(pic)) == dst
-    assert env.fake.removals == ["birefnet-general"]
+    assert asked == ["birefnet-general"]
 
 
 def test_api_get_and_set_rembg_model(env):
@@ -259,80 +249,23 @@ def _gpu(env):
 
 def test_gpu_session_opens_with_cudnn_options(env):
     _gpu(env)
-    insertlib.remove_bg(_rgba_png((9, 9, 9)))
+    rembg_run.open_session("u2net", True, 16384)
     assert env.fake.session_calls == [("u2net", _CUDA_PROVIDERS)]
-    assert env.fake.removals == ["u2net"]
-
-
-def test_cpu_setting_never_asks_vram(env, monkeypatch):
-    """«Процессор» в настройке: nvidia-smi не зовём вовсе — меры VRAM на процессоре не нужны."""
-    def _must_not_run():
-        raise AssertionError("на процессоре VRAM не меряют")
-    monkeypatch.setattr(device, "nvidia_free_mib", _must_not_run)
-    insertlib.remove_bg(_rgba_png((9, 9, 9)))
-    assert env.fake.session_calls == [("u2net", ["CPUExecutionProvider"])]
 
 
 def test_cuda_failure_falls_back_to_cpu_with_warning(env):
-    """Сессия на видеокарте не поднялась: откат на CPU, причина в журнале, картинка обработана."""
+    """Сессия на видеокарте не поднялась: откат на CPU, причина в журнале (общая дверь `rembg_run`)."""
     _gpu(env)
     env.fake.cuda_broken = True
-    out = insertlib.remove_bg(_rgba_png((9, 9, 9)))
+    _session, on_gpu, _why = rembg_run.open_session("u2net", True, 16384)
     assert env.fake.session_calls == [
         ("u2net", _CUDA_PROVIDERS),
         ("u2net", ["CPUExecutionProvider"]),
     ]
     assert env.fake.sessions_created == ["u2net"]
-    assert env.fake.removals == ["u2net"]
+    assert on_gpu is False
     assert len(env.log.warnings) == 1
     assert "cudnn64_9.dll" in env.log.warnings[0]
-    # Откат на процессор тоже выгружается по простою: таймер заведён (см. test_cpu_session_is_unloaded_after_idle).
-    assert insertlib._RB_IDLE_TIMER is not None
-    with Image.open(io.BytesIO(out)) as im:
-        assert im.mode == "RGBA"
-
-
-def test_gpu_session_is_unloaded_after_idle(env, monkeypatch):
-    _gpu(env)
-    monkeypatch.setattr(rembg_run, "IDLE_S", 0.05)
-    insertlib.remove_bg(_rgba_png((9, 9, 9)))
-    deadline = time.monotonic() + 5
-    while insertlib._RB_SESSION is not None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert insertlib._RB_SESSION is None
-    assert insertlib._RB_SESSION_NAME is None
-
-    # После выгрузки следующий вызов открывает сессию заново.
-    insertlib.remove_bg(_rgba_png((9, 9, 9)))
-    assert env.fake.sessions_created == ["u2net", "u2net"]
-
-
-def test_cpu_session_is_unloaded_after_idle(env, monkeypatch):
-    """Процессорная сессия тоже выгружается по простою: иначе следующая очистка не спросит
-    видеокарту, даже когда карта освободилась (раньше процессорная жила до перезапуска)."""
-    monkeypatch.setattr(rembg_run, "IDLE_S", 0.05)
-    insertlib.remove_bg(_rgba_png((9, 9, 9)))
-    assert insertlib._RB_IDLE_TIMER is not None
-    deadline = time.monotonic() + 5
-    while insertlib._RB_SESSION is not None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert insertlib._RB_SESSION is None
-    assert insertlib._RB_SESSION_NAME is None
-
-
-def test_stale_idle_timer_does_not_unload(env, monkeypatch):
-    """Таймер, который сработал, пока вызов перезапускал его, сессию не трогает: поколение устарело."""
-    sentinel = object()
-    monkeypatch.setattr(insertlib, "_RB_SESSION", sentinel)
-    monkeypatch.setattr(insertlib, "_RB_SESSION_NAME", "u2net")
-    with insertlib._RB_LOCK:
-        insertlib._rb_arm_idle_timer()
-        stale = insertlib._RB_IDLE_GEN
-        insertlib._rb_arm_idle_timer()
-    insertlib._rb_idle_unload(stale)
-    assert insertlib._RB_SESSION is sentinel
-    insertlib._rb_idle_unload(insertlib._RB_IDLE_GEN)
-    assert insertlib._RB_SESSION is None
 
 
 def test_cuda_dll_dirs_added_once_from_torch_lib(env, monkeypatch, tmp_path):
@@ -419,49 +352,13 @@ def test_ошибка_живого_сервиса_не_уводит_в_лока�
     assert env.fake.sessions_created == [], "отказ живого сервиса не открывает вторую копию модели"
 
 
-def test_два_прогона_фона_локально_идут_по_одному(env, monkeypatch):
-    """Локальный путь: два потока разом — прогоны фона один за раз, как в сервисе.
+def test_no_service_is_reelserror_and_model_not_loaded_here(env, monkeypatch):
+    """Сервиса нет: фон не снят — `ReelsiError`, сессия здесь не открывается (запасного пути нет, 30.10).
 
-    Мутация: убрать `_RB_RUN_LOCK` из `_rb_local_png` — одновременных прогонов станет 2, тест покраснеет.
+    Мутация: вернуть запасной путь в `insertlib.remove_bg` — сессия откроется здесь, тест покраснеет.
     """
-    rembg_mod = sys.modules["rembg"]
-    state = {"now": 0, "max": 0}
-    state_lock = threading.Lock()
-
-    def remove(data, session=None):
-        with state_lock:
-            state["now"] += 1
-            state["max"] = max(state["max"], state["now"])
-        try:
-            time.sleep(0.2)
-            return _rgba_png(_COLOR[session.name])
-        finally:
-            with state_lock:
-                state["now"] -= 1
-
-    monkeypatch.setattr(rembg_mod, "remove", remove)
-    results = []
-    errors = []
-
-    def ask():
-        try:
-            results.append(insertlib.remove_bg(_rgba_png((9, 9, 9))))
-        except Exception as ex:
-            errors.append(ex)
-
-    threads = [threading.Thread(target=ask) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=30)
-    assert not errors, errors
-    assert len(results) == 2
-    assert state["max"] == 1, "два прогона фона шли разом"
-
-
-def test_no_service_falls_back_to_local_session(env, monkeypatch):
-    """Сервиса нет (`ServiceUnavailable`): фон снимаем здесь, сессия открывается локально."""
     monkeypatch.setattr(model_service, "remove_bg", _no_service)
-    out = insertlib.remove_bg(_rgba_png((9, 9, 9)))
-    assert env.fake.sessions_created == ["u2net"]
-    assert _center_of_bytes(out) == _COLOR["u2net"]
+    with pytest.raises(ReelsiError) as ei:
+        insertlib.remove_bg(_rgba_png((9, 9, 9)))
+    assert "сервис моделей не запустился" in str(ei.value)
+    assert env.fake.sessions_created == [], "без сервиса модель в процессе не грузится"

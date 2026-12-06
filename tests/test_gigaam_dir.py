@@ -286,11 +286,14 @@ def test_omni_asr_gigaam_path_passes_download_root(monkeypatch: Any, tmp_path: P
 
     seen: dict[str, Any] = {}
 
+    class _Head:
+        """Голова-заглушка: load_head ставит на неё атрибут выхода, строка тут не годится."""
+
     class _GigaAMStub:
-        def load_model(self, name: str, **kw: Any) -> str:
+        def load_model(self, name: str, **kw: Any) -> _Head:
             seen["name"] = name
             seen.update(kw)
-            return "model"
+            return _Head()
 
     fake = _GigaAMStub()
     monkeypatch.setitem(sys.modules, "gigaam", fake)

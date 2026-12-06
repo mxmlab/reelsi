@@ -37,9 +37,26 @@ from core import insertlib, styles, xml2ae  # noqa: E402
 from core.xml2ae import build as build_mod  # noqa: E402
 from core.xml2ae.build import read_style  # noqa: E402
 from core.xml2ae.jsutil import _jd, _r  # noqa: E402
-from core.xml2ae.layout import _cam_change_frames  # noqa: E402
+from core.xml2ae.layout import _cam_change_frames, box_blur_css_px  # noqa: E402
 from core.xml2ae.plan_inserts import (InsertTimingInputs, InsertsInputs,  # noqa: E402
                                       plan_insert_timings, plan_inserts)
+
+
+def _plan_view(inserts):
+    """Вставки так, как их отдаёт план: к каждому anim.blur добавлен blur_css.
+
+    Ключ blur_css — копия плана для превью: сигма Box Blur по каждому ключу blur
+    (layout.box_blur_css_px). Во вставках .jsx его нет, поэтому сравнивать с ним
+    напрямую нельзя — сравниваем с этим видом.
+    """
+    out = []
+    for x in inserts:
+        anim = x.get("anim") or {}
+        if anim.get("blur"):
+            anim = dict(anim, blur_css=[[t, box_blur_css_px(v)] for t, v in anim["blur"]])
+            x = dict(x, anim=anim)
+        out.append(x)
+    return out
 
 VERT = "C:/x/vert.mp4"          # файла нет: размеры даёт подмена build._media_dims
 
@@ -150,7 +167,7 @@ def _check(xml, style=None, inserts=None):
     plan = xml2ae.scene_plan(xml, **_call(style, inserts))
     timings, ip = _doors(xml, style=style, inserts=inserts)
     # данные вставок: их читает план (предпросмотр, /api/scene) и они же уезжают в .jsx
-    assert ip.inserts == plan["inserts"]
+    assert _plan_view(ip.inserts) == plan["inserts"]
     assert _jd(ip.inserts) == plan["_ae"]["inserts"]
     # окна ВИДЕОвставок: по ним группа интро уезжает наверх (INTRO_FRONT) — правило одно
     assert ip.video_segs == [(i["start"], i["end"]) for i in plan["inserts"]
@@ -223,7 +240,7 @@ def test_plan_inserts_style_knobs(xml_subs, tmp_path):
                    "insert_c2_y": 0.3, "insert_c1on2_x": -25, "insert_c1on2_y": 12,
                    "insert_style": "cam1"}):
         plan, _t, ip = _check(xml_subs, style=style, inserts=ins)
-        assert ip.inserts == plan["inserts"]
+        assert _plan_view(ip.inserts) == plan["inserts"]
     # ветки действительно разные (иначе цикл выше ничего не проверяет)
     rise = xml2ae.scene_plan(xml_subs, **_call({"insert_anim": "rise"}, ins))["inserts"][0]
     none = xml2ae.scene_plan(xml_subs, **_call({"insert_anim": "none"}, ins))["inserts"][0]

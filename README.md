@@ -2,7 +2,11 @@
 
 [![CI](https://github.com/mxmlab/reelsi/actions/workflows/ci.yml/badge.svg)](https://github.com/mxmlab/reelsi/actions/workflows/ci.yml)
 
-Reelsi is a local editing assistant for talking-head video. AI cuts footage by content and builds ready-to-edit projects for Adobe Premiere Pro and After Effects — or renders the finished clip itself, without After Effects. Nothing is uploaded to remote servers, except what is needed by your chosen cloud AI provider: transcript text, and if cloud features are enabled, audio for transcription and images for insert description and generation; with local models, nothing leaves your machine.
+Reelsi is a local editing assistant for talking-head video. AI cuts footage by content and builds ready-to-edit projects for Adobe Premiere Pro and After Effects — or renders the finished clip itself, without After Effects. Nothing is uploaded to remote servers, except what is needed by your chosen cloud AI provider: transcript text, and if cloud features are enabled, audio for transcription and images for insert description and generation; when cutting, the video's audio also goes to the provider if the cut model hears sound (the default «sound» decision path; choose «Text» in ⚙ → Cut to send only text); with local models, nothing leaves your machine.
+
+> **Project status: final release.** Reelsi 1.0.0 is the author's last release. The project is provided as is:
+> it is no longer developed, tested or supported, and issues and pull requests are not monitored.
+> Forks are welcome under the AGPL-3.0 license.
 
 > Russian version: [README.ru.md](README.ru.md).
 
@@ -13,10 +17,12 @@ Reelsi is a local editing assistant for talking-head video. AI cuts footage by c
 ### Cut
 
 - **Multicam audio sync**: aligns several camera tracks automatically by audio correlation. Built for up to four cameras, verified on two.
-- **Semantic AI cutting**: cuts speech by transcript content through a local model (LM Studio, Ollama) or a cloud provider. Cutting is a set of stages you choose: pauses, semantic cut, code cleanup of repeats and slips, snap to silence, breaths, draft mp4.
-- **Word-level transcription**: pluggable speech recognition engines (Whisper, whisper.cpp, GigaAM) that give every word its own timing.
+- **Semantic AI cutting**: cuts speech by transcript content through a local model (LM Studio, Ollama) or a cloud provider. Cutting is a set of stages you choose: pauses, semantic cut, code cleanup of repeats and slips, snap to silence, breaths, draft mp4. On the decision path «sound» the model also listens to the video, and by measurement it cuts twice as accurately; the recommended model is Gemini 3.8 Flash.
+- **Word-level transcription**: pluggable speech recognition engines (Whisper, whisper.cpp, GigaAM v3/v4) that give every word its own timing.
 - **Second text pass (optional)**: the setting **Cutting engine (text)** (⚙ → Cut, off by default) lets Whisper correct the spelling of the words GigaAM recognised; the timings stay GigaAM's. With it on, the subtitles go into the XML already when the clip is cut.
-- **Breath removal**: finds breaths before phrases and cuts them out; the disputed ones are shown as an orange strip in the editor and go with one click.
+- **Decision path «sound»**: instead of the text, a model with audio input listens to the whole video and reads the transcript; it makes half as many errors but costs several times more (about 3.7 times the text path per call). The choice is **Decision path** (⚙ → Cut), and the sound-path model is set separately from the text one. Measured on 10 clips with the owner's edits: Gemini 3.8 Flash at reasoning level low made 106 and 116 errors against about 225 on the text path, at about $0.006 per clip. This path is the default: if the setting was never changed, cutting goes by sound when the sound-path model takes audio input (by the model catalog), and otherwise by the text, with the reason in the job log. An explicit **Sound** with a model that cannot hear gives a clear error; an explicit **Text** always cuts by the text. With a cloud model that hears, the video's sound goes to that model's provider; choose **Text** to send only text.
+- **Listening when deciding (on by default)**: the cut model sees each phrase with sound tags (emotional, loud or quiet, lively or monotone, fast or slow), so it can pick the take that sounds better. The switch is **Listen to the sound when deciding** (⚙ → Cut); without the emotion model the loudness, pitch and tempo tags are still used.
+- **Breath removal**: finds breaths before phrases and cuts them out; the disputed ones are shown as an orange strip in the editor and go with one click. Coughs and throat clearing are found in short 0.2 s windows: in a pause or at the start of a phrase they are cut out, inside a word they are only marked.
 - **Cut editor**: corrects the result by hand — the cursor, the block edges, the removed pieces brought back with a double click, the cut-out audio for listening, and saving back to the XML. With the second text pass on, a piece brought back gets its subtitles again from the source words.
 - **Batch queue**: many clips in one queue, cameras paired by name or by sound, and clips that already have a cut skipped.
 - **Draft mp4**: a quick draft of every cut, to preview the result before markup.
@@ -34,6 +40,7 @@ Reelsi is a local editing assistant for talking-head video. AI cuts footage by c
 ### Sound
 
 - **Voice processing per speaker**: an AI denoiser and a chain of VST3 plug-ins ("denoiser first, then plug-ins"), with live monitoring through the plug-in window and volume sliders; the processed voice is baked into one track shared by the preview and the project, and the cut is made by this cleaned voice.
+- **Automatic sound (auto)**: a clip's sound is checked first; bad recordings are restored with the Sidon model, noise in pauses is reduced and loudness is evened out. It is on by default for everyone (switch it off in the voice panel). The installer downloads about 2 GB of auto-sound models (Sidon from Hugging Face, Silero, Squim); at server start, whatever is still missing is fetched in the background.
 - **Music**: kept in the style with a per-clip override; the chosen random track is shown by name, "Another track" re-picks it, and a link can be downloaded up front instead of during the build.
 
 ### Design
@@ -73,7 +80,7 @@ Reelsi is a local editing assistant for talking-head video. AI cuts footage by c
 
 A podcast takes its own path: **file or YouTube → transcript → AI picks N pieces → 16:9 editor → Convert to reels (angles, heads, speaker centred) → 1080×1920 file → step 1 queue**.
 
-Models — recognition, breaths, emotions, denoising — are computed by one local model service: it keeps the weights in memory instead of loading them per clip and counts several clips at once, up to a limit. Where it computes is a machine setting: the video card by default, the processor on a machine without a card or to keep the card free for a local LLM (LM Studio, Ollama). A render asks the service to release video memory before it starts.
+Models — recognition, breaths, emotions, denoising — are computed by one local model service: it keeps the weights in memory instead of loading them per clip and counts several clips at once, up to a limit. Where it computes is a machine setting: the video card by default, the processor on a machine without a card or to keep the card free for a local LLM (LM Studio, Ollama). A render does not stop the service: it waits for its turn in the queue, and the service unloads idle models itself when the render needs the video memory.
 
 ## Requirements
 
@@ -83,10 +90,10 @@ Tested only on Windows 11 with an NVIDIA GPU and Adobe After Effects / Premiere 
 - PyTorch, installed separately and first, in the build for your hardware: a CPU build works too, but the GPU-bound steps then run tens of times slower (`install.ps1 -Cpu`).
 - A Chromium-based browser (Chrome, Edge, Brave and the like). It is recommended for the preview: in Firefox the source audio of camera files with PCM tracks is not decoded at all, so the preview stays silent until it switches to the preview proxy. The built-in render needs a Chromium browser outright — it draws the frames in a windowless browser of its own.
 - An NVIDIA GPU with CUDA support is what the project is verified on; models can also be computed on the processor (⚙ → "Cut" → "Where models are computed"). On a card more recognitions run in parallel and it is faster, on the processor no video memory is taken at all.
-- A language model for the semantic steps — LM Studio or Ollama locally, or an API key for a cloud provider. The classic pause cutting with Whisper works without one.
+- A language model for the semantic steps — LM Studio or Ollama locally, or an API key for a cloud provider. The key is entered once per **connection** (⚙ "Connections"); a profile is a connection plus a model, so a new model of the same provider does not need the key copied. In each step's settings you pick a connection and a model from that provider's list; the profile for it is created automatically. Cutting without a language model works too: "Custom" with the "Meaning (AI)" stage switched off.
 - Adobe After Effects is optional: it is needed for the headless AE render and for editing the built `.jsx` by hand, while the built-in engine renders without it. Adobe Premiere Pro is optional as well — it is only needed to open the exported XML, Reelsi itself does not call it.
 - Optional tools: `rclone` (Google Drive downloads), `yt-dlp` (music and podcasts from YouTube). YouTube downloads also need `node` in PATH: yt-dlp runs with it as the JavaScript runtime.
-- Optional Python packages from `requirements-optional.txt` come one by one: every one enables exactly one feature and everything else keeps working (`pedalboard` — live monitoring through VST3 plug-ins and the output device list; `gigaam` — word-level cuts; `silero-vad`, `rembg`, `anthropic`, `yt-dlp`). `python doctor.py` names what is missing and what turns off without it.
+- Optional Python packages from `requirements-optional.txt` come one by one: every one enables exactly one feature and everything else keeps working (`pedalboard` — live monitoring through VST3 plug-ins and the output device list; `gigaam` — word-level cuts (without it cutting runs on the CTC model `ctc:ru`); `silero-vad`, `rembg`, `anthropic`, `yt-dlp`). `python doctor.py` names what is missing and what turns off without it.
 - `sentence-transformers` (insert library search, from `requirements-optional.txt`): the model `google/embeddinggemma-2` (about 1.5 GB) downloads on the first search.
 - The AI denoiser arrives on demand: the RoFormer engine is a separate environment with its own models, downloaded from the Voice panel, and without it the previous deep-filter binary is used.
 - Subtitle templates use SF Pro; rebuild them for another font via `python tools/harvest_good.py "path/to/reference.xml"`.
@@ -110,8 +117,8 @@ Or install manually:
 
 ```bash
 pip install torch==2.11.0 torchaudio==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu126
-pip install -r requirements.txt
-pip install -r requirements-optional.txt
+pip install -r requirements.txt -c constraints.txt
+pip install -r requirements-optional.txt -c constraints.txt
 ```
 
 Editable installation from clone (registers CLI commands `reelsi`, `reelsi-webui`, `reelsi-doctor`):
@@ -122,7 +129,7 @@ pip install -e .
 pip install -e ".[optional]"
 ```
 
-Dependency versions in `requirements.txt` carry an upper bound. Leave it in place: a fresh major release can break the subtitle step on a clean install — librosa 1.0 dropped its `audioread` fallback, and PyAV 19 removed an argument that faster-whisper 1.2 still passes, so PyAV is pinned below 19. If `pip check` or the subtitle step reports a version conflict, reinstall with the pinned versions rather than unpinning.
+Dependency versions in `requirements.txt` carry an upper bound. Leave it in place: a fresh major release can break the subtitle step on a clean install — librosa 1.0 dropped its `audioread` fallback, and PyAV 19 removed an argument that faster-whisper 1.2 still passes, so PyAV is pinned below 19. If `pip check` or the subtitle step reports a version conflict, reinstall with the pinned versions rather than unpinning. The installers install exact versions from `constraints.txt` — the set the tests were run on; `torch` is not in it, the installer installs it for your graphics card.
 
 Verify your environment with `python doctor.py` (or `reelsi-doctor`), which checks installed tools, GPU acceleration, and missing components.
 
@@ -149,9 +156,7 @@ Open http://127.0.0.1:5001 to run the three-step wizard (Cut, Markup, After Effe
 CLI commands:
 
 ```bash
-python reelsi.py --cams 2     # two cameras (after pip install -e .: reelsi --cams 2)
-python reelsi.py --single     # single camera
-python reelsi.py --no-cut     # subtitles only
+python -m core.omni_cut --cam1 A.MP4 --cam2 B.MP4 --out cut.xml
 ```
 
 ## Known limitations

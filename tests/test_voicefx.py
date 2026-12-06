@@ -164,7 +164,8 @@ def _fake_subprocess(calls, src_seconds=1.0, dn_seconds=0.97):
         calls.append(cmd)
         program = os.path.basename(cmd[0]).lower()
         if "ffmpeg" in program:
-            _write_wav(cmd[-1], src_seconds)
+            if cmd[-1] != "-":             # «-» — вывод в никуда (замер громкости), файла нет
+                _write_wav(cmd[-1], src_seconds)
         elif "deep-filter" in program:
             out_dir = cmd[cmd.index("-o") + 1]
             os.makedirs(out_dir, exist_ok=True)
@@ -200,6 +201,10 @@ def test_normalize_fx_defaults():
                          "atten_db": voicefx.DENOISE_DB_DEFAULT,
                          "mix": voicefx.DENOISE_MIX_DEFAULT},
              "vst": [], "cut": False, "final": False}
+    # Автозвук включён у всех по умолчанию: пустой профиль получает auto=True (раньше поля не было).
+    # Автозвук включён у всех по умолчанию, а вместе с ним обработка (cut/final выводятся из неё).
+    empty["auto"] = True
+    empty["cut"] = empty["final"] = True
     assert voicefx.normalize_fx(None) == empty
     assert voicefx.normalize_fx("нет") == empty
     assert voicefx.normalize_fx({}) == empty
@@ -240,8 +245,9 @@ def test_normalize_fx_migrates_old_cut_and_final():
     assert old["cut"] is True and old["final"] is True, "старые галки выключили обработку"
     assert voicefx.voice_fx_on({"denoise": {"on": True}, "cut": False, "final": False}) is True
 
-    # Битые галки галками и остаются — решает не они, а обработка
-    off = voicefx.normalize_fx({"cut": "да", "final": 1})
+    # Битые галки галками и остаются — решает не они, а обработка. Автозвук снят явно —
+    # обработки нет (без явного `auto: false` она работала бы по умолчанию у всех).
+    off = voicefx.normalize_fx({"cut": "да", "final": 1, "auto": False})
     assert off["cut"] is False and off["final"] is False
     assert voicefx.voice_fx_on(off) is False, "обработка нашлась там, где её не настраивали"
 
@@ -250,7 +256,7 @@ def test_normalize_fx_migrates_old_cut_and_final():
     assert vst["cut"] is True and vst["final"] is True and voicefx.voice_fx_on(vst) is True
 
     # Плагин без пути (его выбрасывает нормализация) обработкой не считается
-    assert voicefx.voice_fx_on({"vst": [{"path": "", "on": True}]}) is False
+    assert voicefx.voice_fx_on({"vst": [{"path": "", "on": True}], "auto": False}) is False
 
 
 @pytest.mark.parametrize("raw,want", [
@@ -284,7 +290,9 @@ def test_render_runs_deep_filter_with_atten_and_delay(tmp_path, monkeypatch, src
     calls = []
     monkeypatch.setattr(voicefx.subprocess, "run", _fake_subprocess(calls))
     out = tmp_path / "out.wav"
-    voicefx.render(src_wav, {"denoise": {"on": True, "engine": "deepfilter", "atten_db": 40}}, str(out))
+    # auto=False: тест про сам шумодав; автозвук (по умолчанию включён) шёл бы через клип целиком.
+    voicefx.render(src_wav, {"denoise": {"on": True, "engine": "deepfilter", "atten_db": 40}, "auto": False},
+                   str(out))
 
     assert out.is_file(), "render не положил результат"
     dn = _deep_filter_calls(calls)
@@ -302,7 +310,7 @@ def test_render_without_denoise_does_not_call_deep_filter(tmp_path, monkeypatch,
     calls = []
     monkeypatch.setattr(voicefx.subprocess, "run", _fake_subprocess(calls))
     out = tmp_path / "out.wav"
-    voicefx.render(src_wav, {"denoise": {"on": False, "atten_db": 40}}, str(out))
+    voicefx.render(src_wav, {"denoise": {"on": False, "atten_db": 40}, "auto": False}, str(out))
 
     assert out.is_file()
     assert _deep_filter_calls(calls) == [], "deep-filter позвали при выключенном шумодаве"
@@ -321,8 +329,8 @@ def test_render_keeps_source_duration_after_denoise(tmp_path, monkeypatch, src_w
     monkeypatch.setattr(voicefx.subprocess, "run", _fake_subprocess(calls, dn_seconds=0.97))
     out = tmp_path / "out.wav"
     lines = []
-    voicefx.render(src_wav, {"denoise": {"on": True, "engine": "deepfilter", "atten_db": 40}}, str(out),
-                   emit=lambda line="", **kw: lines.append(line))
+    voicefx.render(src_wav, {"denoise": {"on": True, "engine": "deepfilter", "atten_db": 40}, "auto": False},
+                   str(out), emit=lambda line="", **kw: lines.append(line))
     assert _duration(str(out)) == pytest.approx(1.0, abs=0.01), "длина разъехалась с исходной"
     with wave.open(str(out), "rb") as w:                      # хвост — именно тишина
         frames = w.readframes(w.getnframes())
@@ -343,7 +351,7 @@ def test_render_extracts_requested_piece(tmp_path, monkeypatch, src_wav, denoise
     """start/dur уезжают в ffmpeg: прослушивание берёт тот же кусок, что и «стало»."""
     calls = []
     monkeypatch.setattr(voicefx.subprocess, "run", _fake_subprocess(calls))
-    voicefx.render(src_wav, {}, str(tmp_path / "out.wav"), start=12.5, dur=20.0)
+    voicefx.render(src_wav, {"auto": False}, str(tmp_path / "out.wav"), start=12.5, dur=20.0)
     cmd = calls[0]
     assert cmd[cmd.index("-ss") + 1] == "12.500"
     assert cmd[cmd.index("-t") + 1] == "20.000"
@@ -384,7 +392,7 @@ def test_render_vst_chain_order_and_state(tmp_path, monkeypatch, src_wav):
 
     monkeypatch.setattr(voicefx, "_run_child", fake_child)
     state = base64.b64encode(b"\x01\x02\x03state").decode("ascii")
-    fx = {"vst": [
+    fx = {"auto": False, "vst": [   # автозвук выключен: тест про порядок цепочки, не про клип целиком
         {"path": "C:/first.vst3", "name": "", "state": state, "on": True},
         {"path": "C:/skip.vst3", "name": "", "state": "", "on": False},
         {"path": "C:/shell.vst3", "name": "Inner", "state": "", "on": True},
@@ -412,7 +420,7 @@ def test_render_without_enabled_vst_launches_nothing(tmp_path, monkeypatch, src_
     monkeypatch.setattr(voicefx, "_run_child", boom)
     monkeypatch.setattr(voicefx.subprocess, "run", _fake_subprocess([]))
     out = tmp_path / "out.wav"
-    voicefx.render(src_wav, {"vst": [{"path": "C:/p.vst3", "on": False}]}, str(out))
+    voicefx.render(src_wav, {"vst": [{"path": "C:/p.vst3", "on": False}], "auto": False}, str(out))
     assert out.is_file()
 
 
@@ -454,7 +462,7 @@ def test_render_cached_reuses_ready_file(monkeypatch, src_wav):
         f.write(b"RIFF ready")
     monkeypatch.setattr(voicefx.subprocess, "run",
                         lambda *a, **k: pytest.fail("кеш не сработал — полезли в рендер"))
-    assert voicefx.render_cached(src_wav, {}) == path
+    assert voicefx.render_cached(src_wav, {"auto": False}) == path
 
 
 # --------------------------------------------------------------------------- #
@@ -493,7 +501,8 @@ def test_deep_filter_missing_is_clear_error(tmp_path, monkeypatch, src_wav):
     monkeypatch.setattr(voicefx.subprocess, "run", _fake_subprocess([]))
     assert voicefx.deep_filter_path() is None
     with pytest.raises(ReelsiError) as e:
-        voicefx.render(src_wav, {"denoise": {"on": True, "engine": "deepfilter"}}, str(tmp_path / "o.wav"))
+        voicefx.render(src_wav, {"denoise": {"on": True, "engine": "deepfilter"}, "auto": False},
+                       str(tmp_path / "o.wav"))
     assert e.value.code == "deepfilter_missing"
     assert e.value.vars.get("dir"), "в ошибке нет папки, куда положить бинарник"
 
@@ -798,7 +807,7 @@ def test_save_writes_valid_voice_fx(tmp_path, monkeypatch):
     # И оно же переживает нормализацию без изменений: строгая проверка и зажим
     # не должны расходиться (иначе профиль «сохранился», а обработка другая).
     norm = voicefx.normalize_fx(speakers.load(key)["voice_fx"])
-    assert norm == dict(good, cut=True, final=True)
+    assert norm == dict(good, cut=True, final=True, auto=True)   # автозвук по умолчанию включён
     assert norm["cut"] is True and norm["final"] is True, "включённая обработка выключила себя"
 
 

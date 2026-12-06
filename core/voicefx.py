@@ -60,6 +60,7 @@ Python не лезет (`core/voicefx_sep`): нет его — нет тольк
 from __future__ import annotations
 import base64
 import binascii
+import contextlib
 import glob
 import hashlib
 import json
@@ -74,18 +75,18 @@ import threading
 import time
 import wave
 from dataclasses import dataclass, field
-from typing import IO, Any, Callable, Sequence
+from typing import IO, Any, Callable, Iterator, Sequence
 
 import numpy as np
 
 from core import paths
 from core import speakers
 from core import sync
+from core import voice_auto
 from core import voicefx_sep
 from core import voicefx_win
 from core.app_meta import child_env, console_emit, module_cmd, t
 from core.fileio import atomic_json_dump, atomic_stream_write, json_load_soft, quarantine_unreadable
-from core.gpulock import gpu_lock
 from core.jobstate import kill_tree, pump_stdout, task_popen_kwargs
 from core.project_file import read_project
 from core.umsg import ReelsiError, umsg
@@ -214,6 +215,15 @@ def _is_b64(s: str) -> bool:
         return False
 
 
+def _auto_flag(src: dict[str, Any]) -> bool:
+    """Автозвук включён? Поля нет или значение не bool — ДА; выключен только явным `False`.
+
+    Одно правило на все двери: сырое поле профиля и нормализованный ответ читаются этим же
+    местом. Панель пишет `auto: false` только когда галку сняли (стоящая — поле не нужно).
+    """
+    return src.get("auto") is not False
+
+
 def voice_fx_on(fx: Any) -> bool:
     """ОБРАБОТКА ГОЛОСА ВКЛЮЧЕНА — ОДНО правило на все двери и все превью.
 
@@ -228,6 +238,10 @@ def voice_fx_on(fx: Any) -> bool:
     нормализация не меняет ни `denoise.on`, ни включённость плагинов.
     """
     src = fx if isinstance(fx, dict) else {}
+    # Автозвук включён по умолчанию у всех (решение владельца): обработка работает сама по
+    # себе — он и есть обработка клипа. Выключен только явным `auto: false` (галку сняли).
+    if _auto_flag(src):
+        return True
     dn = src.get("denoise")
     if isinstance(dn, dict) and dn.get("on") is True:
         return True
@@ -284,7 +298,7 @@ def normalize_fx(raw: Any) -> dict[str, Any]:
 
     # Одно правило — и оно же в галках назначения: они зеркало, а не решение.
     on = voice_fx_on(src)
-    return {
+    out: dict[str, Any] = {
         # Сила у движков разная и живёт рядом: у deep-filter это предел подавления
         # в дБ, у RoFormer — доля обработанного в смеси, %. Оба значения хранятся
         # всегда: переключение движка туда-обратно не должно терять настройку.
@@ -296,6 +310,13 @@ def normalize_fx(raw: Any) -> dict[str, Any]:
         "cut": on,
         "final": on,
     }
+    # Служебный флаг автозвука: «автозвук уже один раз выключил шумодав этого спикера».
+    # Строго bool и только когда стоит: в профиле без него ничего не меняется.
+    if raw_dn.get("auto_off") is True:
+        out["denoise"]["auto_off"] = True
+    # Автозвук (core/voice_auto): всегда bool. По умолчанию включён у всех; мусор — включён.
+    out["auto"] = _auto_flag(src)
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -319,8 +340,14 @@ def _digest(src: str, fx: Any, *extra: Any) -> str:
     else:
         mtime, size = st.st_mtime, st.st_size
     norm = normalize_fx(fx)
+    # Ключ автозвука — версия алгоритма, когда он включён (по умолчанию — у всех). Выключенный
+    # автозвук ключ не меняет: в ключе остаётся `auto: false`.
+    key_norm = dict(norm)
+    if norm.get("auto"):
+        from core import voice_auto
+        key_norm["auto"] = voice_auto.AUTO_VERSION
     parts = [os.path.realpath(src), repr(mtime), str(size),
-             json.dumps(norm, sort_keys=True, ensure_ascii=False),
+             json.dumps(key_norm, sort_keys=True, ensure_ascii=False),
              voicefx_sep.stamp(str(norm["denoise"]["engine"]))]
     parts += [repr(x) for x in extra]
     return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
@@ -639,6 +666,30 @@ def _mix_wav(orig_wav: str, proc_wav: str, out_wav: str, percent: int,
     return out_wav
 
 
+@contextlib.contextmanager
+def _roformer_slot(emit: Callable[..., Any], cancelled: Callable[[], bool] | None) -> Iterator[None]:
+    """Место под программу RoFormer: аренда сервиса моделей. Без сервиса программа не запускается.
+
+    ЗАЧЕМ. Программа держит ~3.4 ГБ видеопамяти, а сервис о ней не знал: отдал бы карту моделям
+    поверх неё. Аренда `roformer` говорит ему о нагрузке и ждёт, пока освободится место.
+    Запасного пути нет: файловый замок `gpu_lock` не видит моделей сервиса, и две тяжёлые
+    программы на одной карте — ровно то, от чего сервис защищает. Поэтому аренда `offline`
+    (сервис не поднялся или пропал во время ожидания) — ошибка, программа не стартует.
+    «Стоп» во время ожидания выдачи — тоже до `yield`.
+    """
+    from core import model_service
+    lease = model_service.Lease("roformer", units=1.0).open()
+    try:
+        if not lease.offline and not lease.wait(cancel=cancelled):
+            raise ReelsiError(umsg("voicefx_cancelled", "шумодав RoFormer: отменено"))
+        if lease.offline:
+            raise ReelsiError(umsg("roformer_no_service",
+                                   "сервис моделей не запустился — шумодав RoFormer не посчитан"))
+        yield
+    finally:
+        lease.close()
+
+
 def _denoise_roformer(mono_wav: str, engine: str, work: str, emit: Callable[..., Any],
                       cancelled: Callable[[], bool] | None = None,
                       progress: Callable[[int, int], None] | None = None,
@@ -647,11 +698,11 @@ def _denoise_roformer(mono_wav: str, engine: str, work: str, emit: Callable[...,
 
     Окружение и модели — свои (`core/voicefx_sep`), команда — тот же консольный
     скрипт audio-separator, которым владелец сравнивал движки. Процесс держит
-    ~3.4 ГБ видеопамяти, поэтому идёт под общим замком видеокарты (`core/gpulock`):
-    на Windows переполнение VRAM не даёт честной ошибки — оно вешает машину.
-    Отмена и таймаут снимают процесс по PID (`_run_child`), иначе он остался бы
-    держать видеопамять до перезагрузки. `pid_of` отдаёт его PID наружу — «Стоп»
-    снимает счёт, не дожидаясь следующей строки процесса.
+    ~3.4 ГБ видеопамяти, поэтому идёт под арендой сервиса `roformer` (без сервиса
+    шумодав не считается вовсе, см. `_roformer_slot`): на Windows переполнение VRAM не даёт
+    честной ошибки — оно вешает машину. Отмена и таймаут снимают процесс по PID
+    (`_run_child`), иначе он остался бы держать видеопамять до перезагрузки. `pid_of`
+    отдаёт его PID наружу — «Стоп» снимает счёт, не дожидаясь следующей строки процесса.
 
     `progress(i, n)` — ход работы: audio-separator печатает его сам (`N/M` в
     строке), и по нему интерфейс показывает проценты. Своей оценки «сколько
@@ -664,7 +715,7 @@ def _denoise_roformer(mono_wav: str, engine: str, work: str, emit: Callable[...,
     out_dir = os.path.join(work, "sep")
     os.makedirs(out_dir, exist_ok=True)
     emit("Голос: ИИ-шумодав RoFormer — {model}", model=voicefx_sep.MODELS[engine])
-    with gpu_lock("шумодав RoFormer", emit):
+    with _roformer_slot(emit, cancelled):
         run = _run_child(voicefx_sep.separate_cmd(mono_wav, out_dir, engine),
                          "RoFormer", ROFORMER_TIMEOUT, emit, cancelled,
                          progress=progress, pid_of=pid_of)
@@ -978,6 +1029,59 @@ def _apply_vst(src: str, plugins: list[dict[str, Any]], out_wav: str,
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _auto_source(src: str, norm: dict[str, Any], emit: Callable[..., Any]) -> str:
+    """Источник звука для цепочки: при автозвуке — обработанный звук ВСЕГО клипа (кеш).
+
+    Автошаг считается на весь клип один раз (`voice_auto.clip_wav`), а отрезок `start/dur`
+    вырезается уже из результата той же дверью, что и сырой звук. Сбой автошага — предупреждение
+    и дальше по сырому звуку: нарезка важнее обработки, как у шумодава.
+    """
+    if not norm.get("auto"):
+        return src
+    from core import voice_auto
+    try:
+        return voice_auto.clip_wav(src, emit)
+    except Exception as e:  # noqa: BLE001 — нарезка важнее обработки
+        emit("! авто-звук не сработал ({err}) — дальше по сырому звуку", err=e)
+        return src
+
+
+def voice_track(src: str, fx: dict[str, Any], emit: Callable[..., Any] = console_emit,
+                cancelled: Callable[[], bool] | None = None,
+                progress: Callable[[int, int], None] | None = None,
+                pid_of: Callable[[int], None] | None = None) -> str:
+    """Дорожка шумодава ПОВЕРХ автозвука — один вход для превью, живого хоста и `render_cached` без VST.
+
+    Шумодав считается по тому же звуку, что уходит в ролик: сначала автозвук (`_auto_source`),
+    потом шумодав. Раньше превью и хост звали `denoise_track` с сырым звуком камеры, и владелец
+    слышал в превью другой голос, чем в итоге; RoFormer к тому же считался дважды (по сырому и по
+    обработанному). Баг 27.10: см. docs/ARCHITECTURE.md, блок «Автозвук».
+    """
+    norm = normalize_fx(fx)
+    return denoise_track(_auto_source(src, norm, emit), norm["denoise"], 0.0, None, emit,
+                         cancelled, progress, pid_of)
+
+
+def voice_track_ready(src: str, fx: dict[str, Any]) -> str | None:
+    """Путь готовой дорожки голоса БЕЗ счёта; None — её ещё нет.
+
+    Зеркало `voice_track`: та же цепочка ключей, но ничего не считает. Автозвук выключен —
+    дорожка шумодава по сырому звуку; включён — только если автозвук уже в кеше, и дорожка
+    шумодава по нему тоже уже лежит на диске.
+    """
+    norm = normalize_fx(fx)
+    dn = norm["denoise"]
+    if not norm.get("auto"):
+        path = denoise_cache_path(src, dn)
+        return path if os.path.isfile(path) else None
+    from core import voice_auto
+    a = voice_auto.cached_wav(src)
+    if not a:
+        return None
+    path = denoise_cache_path(a, dn)
+    return path if os.path.isfile(path) else None
+
+
 def render(src: str, fx: dict[str, Any], out_wav: str, start: float = 0.0,
            dur: float | None = None, emit: Callable[..., Any] = console_emit,
            cancelled: Callable[[], bool] | None = None,
@@ -1027,8 +1131,11 @@ def render(src: str, fx: dict[str, Any], out_wav: str, start: float = 0.0,
         raise ReelsiError(umsg("file_not_found", f"Файл не найден: {src}", path=src))
     out_dir = os.path.dirname(os.path.abspath(out_wav))
     os.makedirs(out_dir, exist_ok=True)
-    track = denoise_track(src, norm["denoise"], start, dur, emit, cancelled, progress, pid_of)
+    source = _auto_source(src, norm, emit)
     plugins = [p for p in norm["vst"] if p["on"]]
+    if norm["denoise"]["on"] or plugins:
+        voice_auto.step(voice_auto.STEP_CHAIN)
+    track = denoise_track(source, norm["denoise"], start, dur, emit, cancelled, progress, pid_of)
     if plugins:
         bad = _apply_vst(track, plugins, out_wav, emit, cancelled)
         if skipped is not None:
@@ -1056,7 +1163,7 @@ def render_cached(src: str, fx: dict[str, Any], emit: Callable[..., Any] = conso
     """
     norm = normalize_fx(fx)
     if not any(p["on"] for p in norm["vst"]):
-        return denoise_track(src, norm["denoise"], 0.0, None, emit, cancelled, progress, pid_of)
+        return voice_track(src, fx, emit, cancelled, progress, pid_of)
     path = cache_path(src, fx)
     if os.path.isfile(path):
         return path
@@ -1102,6 +1209,77 @@ def analysis_wav(full: str, dst: str, gain_db: float = 0.0,
     return dst
 
 
+# Замок записи профиля одного спикера: клипы одного спикера режутся параллельно, и два клипа
+# с браком не должны каждый по себе прочитать профиль и записать его. `speakers.save`
+# пишет атомарно, но чтения-правки-записи не защищает — это делает этот замок.
+_SPEAKER_LOCKS: dict[str, threading.Lock] = {}
+_SPEAKER_LOCKS_GUARD = threading.Lock()
+
+
+def _speaker_lock(stem: str) -> threading.Lock:
+    with _SPEAKER_LOCKS_GUARD:
+        lock = _SPEAKER_LOCKS.get(stem)
+        if lock is None:
+            lock = _SPEAKER_LOCKS[stem] = threading.Lock()
+        return lock
+
+
+def _speaker_stem(prof: dict[str, Any]) -> str | None:
+    """Имя файла профиля в speakers/ (ключ `speakers.all_speakers`); None — на диске его нет."""
+    label = prof.get("label")
+    for key, d in speakers.all_speakers().items():
+        if d.get("label") == label:
+            return key
+    return None
+
+
+def _auto_on(fx: dict[str, Any]) -> bool:
+    """Автозвук включён, шумодав работает, и автозвук его ещё не выключал."""
+    dn = fx["denoise"]
+    return fx.get("auto") is True and dn["on"] is True and dn.get("auto_off") is not True
+
+
+def _auto_shuts_denoise(prof: dict[str, Any], fx: dict[str, Any], cam1: str,
+                        emit: Callable[..., Any]) -> dict[str, Any]:
+    """Клип признан браком (Sidon восстановил голос) — шумодав спикера выключается в профиле.
+
+    Один раз: `denoise.auto_off` ставится вместе с `on: false`. Если пользователь включил
+    шумодав обратно (`on: true` при `auto_off`), профиль не трогаем — он работает поверх
+    восстановления. Небрак — ничего не меняем. Возвращает настройки, с которыми режем клип.
+    """
+    if not _auto_on(fx):
+        return fx
+    stem = _speaker_stem(prof)
+    if stem is None:
+        return fx                        # профиля на диске нет — писать некуда
+    try:
+        voice_auto.clip_wav(cam1, emit)  # кеш: второй раз модели не считаются
+        res = voice_auto.cached_result(cam1)
+    except Exception as e:               # noqa: BLE001 — нарезка важнее автозвука
+        emit("! автозвук: диагноз клипа не получен ({err}) — шумодав спикера не трогаю", err=e)
+        return fx
+    if not res or not res.get("brak"):
+        return fx
+    with _speaker_lock(stem):
+        # Профиль перечитываем под замком: другой клип того же спикера мог уже всё сделать.
+        cur = speakers.load(stem)
+        if not isinstance(cur, dict):
+            return fx
+        raw_cur = cur.get("voice_fx")
+        cur_raw: dict[str, Any] = raw_cur if isinstance(raw_cur, dict) else {}
+        if not _auto_on(normalize_fx(cur_raw)):
+            return normalize_fx(cur_raw)  # уже выключено или включено пользователем — не трогаем
+        raw_dn = cur_raw.get("denoise")
+        dn: dict[str, Any] = raw_dn if isinstance(raw_dn, dict) else {}
+        cur["voice_fx"] = {**cur_raw, "denoise": {**dn, "on": False, "auto_off": True}}
+        label = cur.get("label") or stem
+        speakers.save(stem, cur, file_key=stem)
+        new_fx = normalize_fx(cur["voice_fx"])
+    emit("голос: шумодав спикера «{спикер}» выключен — голос восстановлен Sidon "
+         "(включить обратно можно в профиле)", спикер=label)
+    return new_fx
+
+
 def apply_cut_fx(wav0: str, cam1: str, speaker: Any,
                  emit: Callable[..., Any] = console_emit) -> bool:
     """Нарезка по обработанному голосу: подменить `wav0` (одно правило — `voice_fx_on`).
@@ -1139,7 +1317,11 @@ def apply_cut_fx(wav0: str, cam1: str, speaker: Any,
         return False
     fx = normalize_fx(prof.get("voice_fx"))
     if not voice_fx_on(fx):
+        voice_auto.step(voice_auto.STEP_OFF)
         return False
+    # Брак, восстановленный Sidon, при включённом шумодаве выключает шумодав в профиле
+    # (один раз). Решение — до сборки цепочки: клип обрабатывается уже без него.
+    fx = _auto_shuts_denoise(prof, fx, cam1, emit)
     emit("голос: обработка для нарезки…")
     # Громкость голоса — свойство спикера (профиль, иначе его стиль): то же правило, что
     # у сборки и рендера, — нарезка слушает уровень, который уедет в ролик.
@@ -2140,7 +2322,7 @@ class EditorSession:
     t0: float
     opened_at: float = 0.0            # когда окно реально показалось (замер)
     track_ready: bool = False
-    track_input: str = ""             # какой вход сейчас звучит: "raw" или "denoised"
+    track_input: str = ""             # какой вход сейчас звучит: "raw", "auto" (после автозвука) или "denoised"
     state: str = ""                   # состояние плагина в base64 (после закрытия)
     exit_code: int | None = None
     done: bool = False
@@ -2665,8 +2847,8 @@ def _prepare_track(session: EditorSession, keep_pos: bool = False) -> None:
             # (иначе в лог уехала бы ошибка про несуществующий файл на ровном месте).
             return
         dn = normalize_fx(session.fx)["denoise"]
-        dn_path = denoise_cache_path(session.src, dn)
-        has_cache = os.path.isfile(dn_path) if dn_path else False
+        # Готовность — по дорожке ПОВЕРХ автозвука (та же дверь, что у `voice_track`).
+        has_cache = voice_track_ready(session.src, session.fx) is not None
         is_preview = (session.index < 0)
         # ВХОД ХОСТА — дорожка шумодава, если она включена И уже посчитана: хост обязан
         # играть тот же голос, что уйдёт в итог, а не сырой звук камеры. Сырому звуку
@@ -2674,7 +2856,7 @@ def _prepare_track(session: EditorSession, keep_pos: bool = False) -> None:
         # СРАЗУ (человеку есть что слушать, пока идёт шумодав), а на дорожку хост
         # пересаживается командой `track`, когда она появится.
         if not is_preview or keep_pos or not dn.get("on") or has_cache:
-            track = denoise_track(session.src, dn, emit=console_emit)
+            track = voice_track(session.src, session.fx, emit=console_emit)
             if normalize_fx(session.fx)["denoise"] != dn:
                 # Пока считалось, настройки шумодава сменили ещё раз: эта дорожка уже
                 # чужая, а свежую отдаст поток, запущенный той сменой. Отдай мы её — она
@@ -2693,14 +2875,23 @@ def _prepare_track(session: EditorSession, keep_pos: bool = False) -> None:
         # Хост превью, дорожки шумодава в кеше нет — СНАЧАЛА отдать хосту сырой звук
         # камеры (тот же путь, что denoise_track при выключенном шумодаве: извлечение
         # ffmpeg с кешем), а готовую дорожку досчитать следом и пересадить хост на неё.
-        raw_track = denoise_track(session.src, dict(dn, on=False), emit=console_emit)
+        # Промежуточный звук: если автозвук клипа уже в кеше — играем его без шумодава
+        # (тот же голос, что уйдёт в ролик, только ещё без очистки); иначе — сырой звук.
+        from core import voice_auto
+        auto_wav = voice_auto.cached_wav(session.src) if normalize_fx(session.fx).get("auto") else None
+        if auto_wav:
+            raw_track = denoise_track(auto_wav, dict(dn, on=False), emit=console_emit)
+            track_input = "auto"
+        else:
+            raw_track = denoise_track(session.src, dict(dn, on=False), emit=console_emit)
+            track_input = "raw"
         session.track_ready = True
-        session.track_input = "raw"
+        session.track_input = track_input
         if not live_track(session, raw_track, session.start):
             if session.track_file:
                 atomic_json_dump(session.track_file,
                                  {"track": raw_track, "at": float(session.start)}, indent=1)
-        track = denoise_track(session.src, dn, emit=console_emit)
+        track = voice_track(session.src, session.fx, emit=console_emit)
         if normalize_fx(session.fx)["denoise"] != dn:
             return
         session.track_ready = True

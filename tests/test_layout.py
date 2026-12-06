@@ -32,17 +32,17 @@ ROOT = os.path.dirname(HERE)
 
 from tests import gitfiles  # noqa: E402
 
-# 41 модуль, переехавший в core/ (TASKS.md, «Целевая раскладка»).
+# 38 модулей, переехавших в core/ (после удаления трёх модулей 2026-10-24) (TASKS.md, «Целевая раскладка»).
 CORE_MODULES = [
     "align", "app_meta", "arrowfix", "asr_backends", "assets", "bootstrap", "breath",
     "censor", "ctc_asr", "cuda_env", "cutstages", "cutstate", "device", "draftrender",
     "drp", "falign", "falign_cli", "fileio", "fonts", "gigaam_subs", "insertlib",
-    "omni_asr", "omni_cut", "omni_review", "roto", "selfcheck", "speakers", "ssm",
+    "omni_asr", "omni_cut", "roto", "speakers",
     "styles", "subs", "subtitle_blobs", "subtitle_xml", "sync", "terms", "transcribe",
     "umsg", "vad", "verify_jsx", "whisper_cpp", "xmlbuild", "ytmusic",
 ]
 CORE_PACKAGES = ["aicut", "gigaam_cut", "xml2ae"]
-ROOT_ENTRY_POINTS = {"webui.py", "reelsi.py", "doctor.py"}
+ROOT_ENTRY_POINTS = {"webui.py", "doctor.py"}
 
 # Ядро: тут `__file__` и sys.path не считает никто, кроме core/paths.py.
 CORE_DIRS = ("core", "api")
@@ -85,7 +85,6 @@ out = {
         "TERMS_PATH": mod("terms").TERMS_PATH,
         "BADWORDS_USER": censor.USER_PATHS["bad"],
         "OKWORDS_USER": censor.USER_PATHS["ok"],
-        "HALLUC_PHRASES_PATH": mod("omni_cut").HALLUC_PHRASES_PATH,
         "VIDEO_DIR": mod("api.videogen").VIDEO_DIR,
         "STYLE_DIR": mod("styles").STYLE_DIR,
         "SPEAKER_DIR": mod("speakers").SPEAKER_DIR,
@@ -97,7 +96,7 @@ out = {
         "OKWORDS_BASE": censor.BASE_PATHS["ok"],
         "DRP_TEMPLATE": mod("drp").TEMPLATE,
     },
-    "base": mod("reelsi").DEFAULT_BASE,
+    "base": mod("cams").DEFAULT_BASE,
     # Снимок sys.modules — ПОСЛЕ всех импортов выше: ядро (styles, insertlib, …)
     # подтягивается лениво, из обработчиков api/, а не на импорте webui.
     "modules": sorted(sys.modules),
@@ -150,7 +149,7 @@ def _probe():
 # Корень: только точки входа
 # --------------------------------------------------------------------------- #
 def test_root_has_only_entry_point_modules():
-    """Отслеживаемые *.py в корне — ровно webui.py, reelsi.py, doctor.py."""
+    """Отслеживаемые *.py в корне — ровно webui.py и doctor.py."""
     root_py = {f for f in _tracked_files() if f.endswith(".py") and "/" not in f}
     assert root_py == ROOT_ENTRY_POINTS, (
         "в корне лишние модули: %s" % sorted(root_py - ROOT_ENTRY_POINTS))
@@ -197,7 +196,7 @@ def test_no_sys_path_edits_in_core():
 def test_subprocesses_launch_via_dash_m():
     """Модули ядра запускаются подпроцессом через `-m`, а не по пути к файлу."""
     bad = []
-    rels = _core_py_files() + ["reelsi.py"]
+    rels = _core_py_files()
     for rel in rels:
         text = open(os.path.join(ROOT, rel), encoding="utf-8", errors="replace").read()
         for i, line in enumerate(text.splitlines(), 1):
@@ -258,13 +257,12 @@ def test_default_material_dir_is_above_repo():
     ["-m", "core.aicut", "--help"],
     ["-m", "core.gigaam_cut", "--help"],
     ["-m", "core.xml2ae", "--help"],
-    ["reelsi.py", "--help"],
+    ["webui.py", "--help"],
     ["tools/verify_ae.py", "--help"],
     # Остальные CLI со справкой без загрузки моделей (проверено: 0.1–0.4 с)
     ["-m", "core.whisper_cpp", "--help"],
     ["-m", "core.ctc_asr", "--help"],
     ["-m", "core.omni_asr", "--help"],
-    ["-m", "core.omni_review", "--help"],
     ["-m", "core.roto", "--help"],
     ["-m", "core.drp", "--help"],
     ["tools/train_breath.py", "--help"],
@@ -281,3 +279,18 @@ def test_cli_entry_points_work(cmd):
                        errors="replace", timeout=300)
     assert r.returncode == 0, "%s -> код %s\n%s\n%s" % (
         " ".join(cmd), r.returncode, r.stdout, r.stderr)
+
+
+def test_webui_help_prints_usage_and_exits():
+    """`webui.py --help` (он же точка входа `reelsi --help`) печатает справку и выходит.
+
+    Без parse_args `--help` поднимал бы сервер и висел: таймаут 60 с ловит именно это,
+    а `usage` в выводе — что справку напечатал argparse, а не что-то другое.
+    """
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    r = subprocess.run([sys.executable, "webui.py", "--help"], cwd=ROOT, env=env,
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=60)
+    assert r.returncode == 0, "код %s\n%s\n%s" % (r.returncode, r.stdout, r.stderr)
+    assert "usage" in r.stdout, r.stdout

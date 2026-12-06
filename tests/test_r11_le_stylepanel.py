@@ -246,7 +246,10 @@ function firstNumWithShowIf() {
 
 const f = firstNumWithShowIf();
 const si = f.show_if;
-const visibleVal = (si.eq !== undefined) ? si.eq : (Array.isArray(si.in) ? si.in[0] : null);
+// `ne` — видно, пока значение не равно заданному: видимое — любое другое, например «__другое__»
+// (поле start_blur_dur: show_if ne 0 — при start_blur = 0 оно скрыто).
+const visibleVal = (si.eq !== undefined) ? si.eq
+  : (si.ne !== undefined ? '__другое__' : (Array.isArray(si.in) ? si.in[0] : null));
 const hiddenVal = (si.ne !== undefined) ? si.ne : '__другое__';
 
 buildPanel();

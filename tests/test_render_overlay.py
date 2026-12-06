@@ -78,7 +78,7 @@ REVEAL_END = WORD_T + APPEAR_DUR * WORD_SQ
 BEFORE_T = round(REVEAL_END - 0.1, 6)
 
 # Кадры владельца на 3 и 12 с: наш кадр БЕЗ цвета (рендер того же клипа с lm_on=false,
-# `_tools_claude/render_cmp/C1476_lmoff.mp4`) против кадра эталона AE (exp/C1476.mov) —
+# `render_cmp/C1476_lmoff.mp4`) против кадра эталона AE (exp/C1476.mov) —
 # средние по бинам в 8 уровней яркости вместе с числом пикселей. Числа сняты с живых
 # файлов, а не выдуманы: пара «источник -> эталон» — это и есть то, что обязана
 # повторить кривая Lumetri. Пиксели выше 250 из средних исключаются: у нашего кадра
@@ -741,6 +741,9 @@ def _intro_js(render, js85=None, t=CHECK_T, groups=None, plan=None):
         _func(src, "ipvIntroAnimParams"),
         _func(src, "ipvGlitchOp"), _func(src, "ipvRenderChars"), _func(src, "ipvParseCount"),
         _func(src, "ipvRevealU"), _func(src, "ipvRenderMode"),
+        # тень и свечение слов интро: ipvIntro зовёт aeShadowCss/aeGlowCss и кладёт фильтр
+        # через ipvSpanFilter — без них стенд падал бы на первом же слове
+        _func(src, "aeShadowCss"), _func(src, "aeGlowCss"), _func(src, "ipvSpanFilter"),
         _func(src, "ipvRenderModeOn"), _INTRO_DOM.replace("__HTML_PARSE__", ""), """
     IPV.plan=%(plan)s;
     IPV.intro=%(groups)s;
@@ -926,12 +929,15 @@ CLIP_GROUPS = [
 # Числа анимаций из плана того же клипа (intro_anims — они же уезжают в INTRO_ANIMS .jsx):
 # блюр и масштаб СЛОЯ у раскрытия, масштаб неоткрытой БУКВЫ (Scale 3D аниматора, 11 %).
 REVEAL_BLUR, REVEAL_SCALE, CHAR_SCALE = 26.8, 0.7, 0.11
+# Сигма CSS того же блюра — поле blur_css плана (layout.css_blur_px = Blurriness / 4.2).
+# Превью берёт именно её: «Blurriness» AE в blur() не подставляется.
+REVEAL_BLUR_CSS = round(REVEAL_BLUR / 4.2, 2)
 # HL_DUR .jsx (core/xml2ae/layout.py) — им играет счётчик; план несёт его полем hl_dur.
 CLIP_HL_DUR = 0.35
 CLIP_ANIMS_JS = json.dumps({
     "glitch": {"dur": 0.44, "op_keys": [[0.0, 0], [0.05, 100], [0.1, 100], [0.1417, 0],
                                         [0.1833, 93], [0.225, 0], [0.2667, 100]]},
-    "reveal": {"dur": 0.44, "blur": REVEAL_BLUR, "scale": REVEAL_SCALE,
+    "reveal": {"dur": 0.44, "blur": REVEAL_BLUR, "blur_css": REVEAL_BLUR_CSS, "scale": REVEAL_SCALE,
                "scale_3d": [11, 11, 91.66667], "shape": 2, "smoothness": 100,
                "ease": [10, 95]}}, ensure_ascii=False)
 # Кадры сверки и моменты слов — из тех же чисел плана выше (второй копии нет).
@@ -1052,7 +1058,9 @@ def test_reveal_layer_plays_the_jsx_keys():
     blur = float(bl.group(1))
 
     assert abs(scale - (REVEAL_SCALE + (1 - REVEAL_SCALE) * u)) < 0.01, (scale, u)
-    assert abs(blur - REVEAL_BLUR * (1 - u)) < 0.2, (blur, u)
+    # Блюр — сигма CSS, умноженная на масштаб слоя слова: у заднего плана f = back_scale 0.69
+    # плана стенда (_INTRO_PLAN_JS), k кадра здесь 1 (ширина стенда = plan.w).
+    assert abs(blur - REVEAL_BLUR_CSS * 0.69 * (1 - u)) < 0.2, (blur, u)
     # Прозрачность — по кривой 35/90: заметно выше линейного хода (0.885 против 0.567).
     assert float(w["op"]) - u > 0.2, (w["op"], u)
 

@@ -200,7 +200,7 @@ def caps(provider: str | None, model: str | None, emit: Callable[..., Any] | Non
         return {"reasoning": None, "reasoning_kind": None, "efforts": None,
                 "structured_output": None, "temperature": None,
                 "out_limit": None, "ctx_limit": None, "cache": None,
-                "default": None, "cost": None, "catalog_provider": None}
+                "default": None, "cost": None, "catalog_provider": None, "audio_in": None}
     opts = entry.get("reasoning_options") or []
     kinds = [o.get("type") for o in opts if isinstance(o, dict)]
     kind, efforts = None, None
@@ -226,7 +226,19 @@ def caps(provider: str | None, model: str | None, emit: Callable[..., Any] | Non
         "default": "toggle" in kinds,
         "cost": cost_val,
         "catalog_provider": cat_prov,
+        "audio_in": _audio_in(entry),
     }
+
+
+def _audio_in(entry: dict[str, Any]) -> bool | None:
+    """Принимает ли модель звук на входе по models.dev: modalities.input содержит "audio".
+
+    True — звук есть, False — список входов известен и звука в нём нет, None — поля нет
+    (каталог молчит: вызывающий пробует сам, как и для прочих полей)."""
+    mods = entry.get("modalities")
+    if not isinstance(mods, dict) or not isinstance(mods.get("input"), list):
+        return None
+    return "audio" in mods["input"]
 
 
 def valid_level(provider: str | None, model: str | None, lvl: str | None, emit: Callable[..., Any] | None = None) -> bool:

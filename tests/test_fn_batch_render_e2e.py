@@ -29,6 +29,7 @@ sys.path.insert(0, ROOT)
 
 import api.render as render  # noqa: E402
 from core import render_job  # noqa: E402
+import ae_fake  # noqa: E402  (подставной AfterFX по тексту мастера)
 
 
 def _fileurl(p):
@@ -93,7 +94,7 @@ def test_combined_render_e2e_two_clips(batch_fixture, tmp_path, monkeypatch):
     )
     # Открытая копия After Effects останавливает прогон ДО запуска AfterFX (задание
     # AE-Hygiene) — в тесте AE «закрыт», иначе результат зависел бы от машины.
-    monkeypatch.setattr(render_job, "ae_running", lambda: False)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: False)
     monkeypatch.setenv("REELSI_AE_BUILD_WORKERS", "1")
 
     class FakePopen:
@@ -104,20 +105,10 @@ def test_combined_render_e2e_two_clips(batch_fixture, tmp_path, monkeypatch):
             exe = str(cmd[0]).lower()
 
             if "afterfx" in exe:
-                # AfterFX выполняет master_call. Создаем .aelog.txt и .aep
-                # Путь aep_path и aelog создаются в batch_dir (outdir)
-                aep_path = os.path.join(outdir, "reelsi_batch.aep")
-                aelog_path = os.path.join(outdir, "reelsi_batch.aelog.txt")
-                with open(aep_path, "wb") as f:
-                    f.write(b"fake_aep")
-                combined_jsx = os.path.abspath(os.path.join(outdir, "Reelsi_all.jsx")).replace("\\", "/")
-                with open(aelog_path, "w", encoding="utf-8") as f:
-                    f.write("REELSI-MASTER: начат\n")
-                    f.write(f"evalFile ok: {combined_jsx}\n")
-                    f.write("таймлайн ok: C0233\n")
-                    f.write("таймлайн ok: C0234\n")
-                    f.write("REELSI-MASTER: готово\n")
-                self.stdout = iter(["AfterFX master execution finished"])
+                # Журнал и проект пишет подставной AfterFX по тексту своего скрипта: часть
+                # набора — в _parts/, слияние — отдельно (см. tests/ae_fake.py).
+                ae_fake.respond(cmd, ["C0233", "C0234"])
+                self.stdout = iter(["AfterFX finished"])
             elif "aerender" in exe:
                 aerender_lines = [
                     "PROGRESS: Launching After Effects...",
@@ -226,7 +217,7 @@ def test_render_job_batch_dispatcher(batch_fixture, tmp_path, monkeypatch):
     )
     # Открытая копия After Effects останавливает прогон ДО запуска AfterFX (задание
     # AE-Hygiene) — в тесте AE «закрыт», иначе результат зависел бы от машины.
-    monkeypatch.setattr(render_job, "ae_running", lambda: False)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: False)
     monkeypatch.setenv("REELSI_AE_BUILD_WORKERS", "1")
 
     class FakePopen:
@@ -237,17 +228,9 @@ def test_render_job_batch_dispatcher(batch_fixture, tmp_path, monkeypatch):
             exe = str(cmd[0]).lower()
 
             if "afterfx" in exe:
-                aep_path = os.path.join(outdir, "reelsi_batch.aep")
-                aelog_path = os.path.join(outdir, "reelsi_batch.aelog.txt")
-                with open(aep_path, "wb") as f:
-                    f.write(b"fake_aep")
-                combined_jsx = os.path.abspath(os.path.join(outdir, "Reelsi_all.jsx")).replace("\\", "/")
-                with open(aelog_path, "w", encoding="utf-8") as f:
-                    f.write("REELSI-MASTER: начат\n")
-                    f.write(f"evalFile ok: {combined_jsx}\n")
-                    f.write("comp ok: C0233\n")
-                    f.write("comp ok: C0234\n")
-                    f.write("REELSI-MASTER: готово\n")
+                # Журнал и проект пишет подставной AfterFX по тексту своего скрипта: часть
+                # набора — в _parts/, слияние — отдельно (см. tests/ae_fake.py).
+                ae_fake.respond(cmd, ["C0233", "C0234"])
                 self.stdout = iter(["AfterFX finished"])
             elif "aerender" in exe:
                 aerender_lines = [

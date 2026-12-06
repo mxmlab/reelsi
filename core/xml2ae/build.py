@@ -331,7 +331,8 @@ def scene_plan(xml_path: str, cam1_scale: Any = None,   # None -> авто по 
                roto: bool = False, roto_bottom: float = 0.0, roto_device: Any = None, style: Any = None,
                music_random: bool = False, emit: Any = None, speaker: Any = None,
                include_xml_inserts: bool = True, cancel: Any = None, word_timings: Any = None,
-               caption: Any = None, glitch_glow: str = "builtin") -> dict[str, Any]:
+               caption: Any = None, glitch_glow: str = "builtin",
+               preview: bool = False) -> dict[str, Any]:
     """ПЛАН СЦЕНЫ: вся арифметика сборки, без записи .jsx и без GPU.
     to_ae_full рендерит из него шаблон после рото-масок; предпросмотр
     читает план напрямую. Поля — контракты JSX-структур (CAM/SUBS/INSERTS/INTRO_GROUPS)
@@ -672,7 +673,7 @@ def scene_plan(xml_path: str, cam1_scale: Any = None,   # None -> авто по 
     # то же правило, что в таймингах выше (`_clip_end` из plan_insert_timings).
     _ip = plan_inserts(InsertsInputs(
         inserts=inserts, meta=meta, fps=_fps0, clip_end=_clip_end,
-        media_dims=_media_dims, style=stv, emit=emit))
+        media_dims=_media_dims, style=stv, emit=emit, preview=preview))
     inserts_plan, inserts_js = _ip.inserts, _ip.inserts_js
     _video_segs = _ip.video_segs
 
@@ -1158,6 +1159,64 @@ def _render_tail(render_dir: str | None = None, aep_path: str | None = None, com
             "    }\n") % (_js(aelog), _js(aep), _js(render_dir))
 
 
+def timeline_source(j: dict[str, Any], idx: int, total: int, *, emit: Any, cancel: Any,
+                    comps_global: bool, comp_names_out: list[str] | None,
+                    timeline_filter: bool | None) -> tuple[str, int, int]:
+    """Исходник ОДНОГО таймлайна набора (как его кладёт в общий .jsx `build_combined`): src, клипов, субтитров.
+
+    idx — 0-based номер таймлайна в наборе: по нему проверка REELSI_ONLY пропускает не выбранные
+    таймлайны; total — только для строки журнала «[i/total]». emit должен прийти уже обёрнутым
+    (wrap_emit делает build_combined один раз на набор). cancel проверяем в начале: «Стоп»
+    должен срабатывать до сборки каждого таймлайна, а не только между наборами.
+    """
+    if cancel():
+        raise Cancelled()
+    stem = os.path.splitext(os.path.basename(j["xml_path"]))[0]
+    emit("[{cur}/{total}] {stem} — сборка таймлайна…", cur=idx + 1, total=total, stem=stem)
+    kw = {k: v for k, v in j.items() if k != "xml_path"}
+    kw.setdefault("emit", emit)
+    kw["cancel"] = cancel
+    if comps_global:
+        kw["binpfx"] = stem + " — "
+        kw["comps_global"] = True
+    if comp_names_out is not None:
+        kw["comp_name_out"] = comp_names_out
+    src, nc, ns = to_ae_full(j["xml_path"], return_source=True, **kw)
+    if j.get("xml_path"):
+        # .srt рядом с XML пишет отдельный scene_plan: to_ae_full при
+        # return_source=True его не пишет. Без фильтра сюда же уехали бы
+        # binpfx/comps_global/comp_name_out — их scene_plan не принимает.
+        plan_j = scene_plan(j["xml_path"], **{k: v for k, v in kw.items()
+                                              if k not in ("binpfx", "comps_global",
+                                                           "comp_name_out")})
+        if plan_j.get("subs"):
+            from core.subs import write_srt
+            write_srt(plan_j["subs"], os.path.splitext(j["xml_path"])[0] + ".srt")
+    emit("  готово: {clips} клипов, {subs} субтитров", clips=nc, subs=ns)
+    if timeline_filter is True or (timeline_filter is None and comps_global):
+        check_js = (
+            "    // REELSI_ONLY: сборка только указанных таймлайнов\n"
+            "    var _only = null;\n"
+            "    try {\n"
+            "        if (typeof $.global !== \"undefined\" && $.global && Object.prototype.toString.call($.global.REELSI_ONLY) === \"[object Array]\") {\n"
+            "            _only = $.global.REELSI_ONLY;\n"
+            "        } else {\n"
+            "            var _g = (typeof window !== \"undefined\" ? window : (typeof global !== \"undefined\" ? global : this));\n"
+            "            if (_g && Object.prototype.toString.call(_g[\"REELSI_ONLY\"]) === \"[object Array]\") {\n"
+            "                _only = _g[\"REELSI_ONLY\"];\n"
+            "            }\n"
+            "        }\n"
+            "    } catch (e) {}\n"
+            "    if (_only) {\n"
+            "        var _skip = true;\n"
+            f"        for (var _oi = 0; _oi < _only.length; _oi++) {{ if (_only[_oi] === {idx}) {{ _skip = false; break; }} }}\n"
+            "        if (_skip) return;\n"
+            "    }\n"
+        )
+        src = src.replace("(function () {\n", "(function () {\n" + check_js, 1)
+    return src, nc, ns
+
+
 def build_combined(jobs: list[dict[str, Any]], out_jsx: str, emit: Any = None, cancel: Any = None, progress: Any = None,
                    comps_global: bool = False, comp_names_out: list[str] | None = None,
                    timeline_filter: bool | None = None) -> tuple[str, int]:
@@ -1181,53 +1240,15 @@ def build_combined(jobs: list[dict[str, Any]], out_jsx: str, emit: Any = None, c
     parts = []
     for i, j in enumerate(jobs, 1):
         if cancel():
+            # проверка есть и внутри timeline_source, но progress зовём раньше неё: без этой
+            # проверки «Стоп» успел бы пометить таймлайн стадией «jsx» (см. _combined_progress)
             raise Cancelled()
-        stem = os.path.splitext(os.path.basename(j["xml_path"]))[0]
-        emit("[{cur}/{total}] {stem} — сборка таймлайна…", cur=i, total=len(jobs), stem=stem)
         if progress:
             progress(i, len(jobs))
-        kw = {k: v for k, v in j.items() if k != "xml_path"}
-        kw.setdefault("emit", emit)
-        kw["cancel"] = cancel
-        if comps_global:
-            kw["binpfx"] = stem + " — "
-            kw["comps_global"] = True
-        if comp_names_out is not None:
-            kw["comp_name_out"] = comp_names_out
-        src, nc, ns = to_ae_full(j["xml_path"], return_source=True, **kw)
-        if j.get("xml_path"):
-            # .srt рядом с XML пишет отдельный scene_plan: to_ae_full при
-            # return_source=True его не пишет. Без фильтра сюда же уехали бы
-            # binpfx/comps_global/comp_name_out — их scene_plan не принимает.
-            plan_j = scene_plan(j["xml_path"], **{k: v for k, v in kw.items()
-                                                  if k not in ("binpfx", "comps_global",
-                                                               "comp_name_out")})
-            if plan_j.get("subs"):
-                from core.subs import write_srt
-                write_srt(plan_j["subs"], os.path.splitext(j["xml_path"])[0] + ".srt")
-        emit("  готово: {clips} клипов, {subs} субтитров", clips=nc, subs=ns)
-        idx = i - 1
-        if timeline_filter is True or (timeline_filter is None and comps_global):
-            check_js = (
-                "    // REELSI_ONLY: сборка только указанных таймлайнов\n"
-                "    var _only = null;\n"
-                "    try {\n"
-                "        if (typeof $.global !== \"undefined\" && $.global && Object.prototype.toString.call($.global.REELSI_ONLY) === \"[object Array]\") {\n"
-                "            _only = $.global.REELSI_ONLY;\n"
-                "        } else {\n"
-                "            var _g = (typeof window !== \"undefined\" ? window : (typeof global !== \"undefined\" ? global : this));\n"
-                "            if (_g && Object.prototype.toString.call(_g[\"REELSI_ONLY\"]) === \"[object Array]\") {\n"
-                "                _only = _g[\"REELSI_ONLY\"];\n"
-                "            }\n"
-                "        }\n"
-                "    } catch (e) {}\n"
-                "    if (_only) {\n"
-                "        var _skip = true;\n"
-                f"        for (var _oi = 0; _oi < _only.length; _oi++) {{ if (_only[_oi] === {idx}) {{ _skip = false; break; }} }}\n"
-                "        if (_skip) return;\n"
-                "    }\n"
-            )
-            src = src.replace("(function () {\n", "(function () {\n" + check_js, 1)
+        src, _nc, _ns = timeline_source(j, i - 1, len(jobs), emit=emit, cancel=cancel,
+                                        comps_global=comps_global,
+                                        comp_names_out=comp_names_out,
+                                        timeline_filter=timeline_filter)
         parts.append(src)
     body = "\n\n// ===== следующий таймлайн =====\n\n".join(parts)
     if not comps_global and "REELSI_DG_MISS" in body:

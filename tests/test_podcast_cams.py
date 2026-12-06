@@ -73,6 +73,10 @@ def _setup(monkeypatch, shots, overrides=None):
                         lambda src, times, cancel=None: [
                             np.full((36, 64), ANGLE_VAL[_label(shots, t)], np.uint8) for t in times])
     monkeypatch.setattr(headtrack, "track", fake)
+    # Трек голов идёт через сервис (`_track_via_service`): один вызов фейка на все участки, как прежний `track`.
+    monkeypatch.setattr(headtrack, "_track_via_service",
+                        lambda video, merged, fps, cancel, emit, heads=False:
+                        fake(video, merged, emit=emit, cancel=cancel, fps=fps, heads=heads))
     return fake
 
 
@@ -519,3 +523,32 @@ def test_convert_segment_говорящий_левый_по_рту_на_обще
     assert rj["speakers"], "на склейке с двумя головами говорящий должен быть решён"
     assert all(s[2] == 0 for s in rj["speakers"]), rj["speakers"]
     assert all(p["head"] == 0 for p in rj["plan"]), rj["plan"]
+
+
+def test_трек_голов_без_сервиса_ReelsiError_и_track_здесь_не_зовётся(monkeypatch):
+    """Сервиса нет → `ReelsiError`; `track()` (RVM в этом процессе) не зовётся (решение 30.10).
+
+    Мутация: вернуть `track()` на отказе в `_track_heads` (через `try/except ReelsiError`) — тест красный.
+    """
+    from core import model_service
+
+    def недоступен(*_args, **_kwargs):
+        raise model_service.ServiceUnavailable("тест: сервиса нет")
+
+    monkeypatch.setattr(model_service, "rvm_head", недоступен)
+    monkeypatch.setattr(headtrack, "track",
+                        lambda *a, **k: pytest.fail("трек голов считается в процессе клиента"))
+    with pytest.raises(ReelsiError) as ei:
+        podcast_cams._track_heads("talk.mp4", [(0.0, 1.0)], lambda *a, **k: None, None)
+    assert "тест: сервиса нет" in str(ei.value)
+
+
+def test_трек_голов_пустые_участки_не_ошибка(monkeypatch):
+    """Нечего считать — не ошибка: пустой трек от `track()`, сервис не спрашиваем."""
+    from core import model_service
+
+    monkeypatch.setattr(model_service, "rvm_head",
+                        lambda *a, **k: pytest.fail("сервис спрошен про пустые участки"))
+    monkeypatch.setattr(headtrack, "track", lambda *a, **k: {"v": 1, "pts": [], "heads": True})
+    res = podcast_cams._track_heads("talk.mp4", [], lambda *a, **k: None, None)
+    assert res["pts"] == []

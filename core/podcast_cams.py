@@ -95,6 +95,23 @@ def _pachka(shot: tuple[float, float]) -> tuple[float, float] | None:
     return (round(a, 3), round(b, 3))
 
 
+def _track_heads(src: str, ranges: list[tuple[float, float]], emit: Callable[..., Any],
+                 cancel: Callable[[], bool] | None) -> dict[str, Any]:
+    """Трек голов по участкам: через сервис моделей, как трек головы кусков; сервиса нет — `ReelsiError`.
+
+    Раньше вызов шёл прямо в `headtrack.track` и грузил RVM в этот процесс мимо планировщика:
+    вторая копия модели рядом с той, что сервис держит в видеопамяти, и аренда её не видела.
+    Формат результата тот же: `pts` с макушками, `heads: True`.
+    """
+    merged = headtrack.merge_ranges(ranges)
+    if not merged:
+        # Пусто — нечего считать: `track` вернёт пустой трек раньше загрузки модели.
+        return headtrack.track(src, ranges, emit=emit, cancel=cancel, fps=TRACK_FPS, heads=True)
+    # Сервис недоступен — `ReelsiError` (запасного пути нет, 30.10): модель здесь не грузим.
+    return headtrack._track_via_service(src, merged, TRACK_FPS, cancel or (lambda: False),
+                                        emit, heads=True)
+
+
 def _track_pachki(src: str, jobs: list[tuple[tuple[float, float], int]],
                   emit: Callable[..., Any], cancel: Callable[[], bool] | None) -> dict[int, list[Any]]:
     """ОДИН вызов RVM на все участки `jobs` [(участок, номер склейки)] → точки по номеру склейки.
@@ -106,7 +123,7 @@ def _track_pachki(src: str, jobs: list[tuple[tuple[float, float], int]],
     ranges = [r for r, _ in jobs]
     owners = [i for _, i in jobs]
     raise_if_cancelled(cancel)
-    tr = headtrack.track(src, ranges, emit=emit, cancel=cancel, fps=TRACK_FPS, heads=True)
+    tr = _track_heads(src, ranges, emit, cancel)
     order = sorted(range(len(ranges)), key=lambda j: ranges[j][0])
     starts = [ranges[j][0] for j in order]
     out: dict[int, list[Any]] = {i: [] for i in owners}

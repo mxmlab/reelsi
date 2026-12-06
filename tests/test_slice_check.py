@@ -165,7 +165,7 @@ def repo(tmp_path):
         "      - name: Audit dependencies (pip-audit)\n"
         "        run: |\n"
         "          pip install pip-audit\n"
-        "          pip-audit -r requirements.txt --ignore-vuln PYSEC-2025-217\n",
+        "          pip-audit -r constraints.txt --no-deps --disable-pip --ignore-vuln PYSEC-2025-217\n",
         encoding="utf-8",
     )
 
@@ -305,17 +305,17 @@ def test_команда_pip_audit_повторяет_строку_ci(repo, fake_
     """
     args, err = slice_check.extract_ci_pip_audit_args(str(repo))
     assert err == ""
-    assert args == "--ignore-vuln PYSEC-2025-217"
+    assert args == "--no-deps --disable-pip --ignore-vuln PYSEC-2025-217"
 
     cmd = slice_check.pip_audit_command(args)
-    assert cmd[1:] == ["-m", "pip_audit", "-r", "requirements.txt",
-                       "--ignore-vuln", "PYSEC-2025-217"], cmd
+    assert cmd[1:] == ["-m", "pip_audit", "-r", "constraints.txt",
+                       "--no-deps", "--disable-pip", "--ignore-vuln", "PYSEC-2025-217"], cmd
 
     fake = fake_commands()
     assert slice_check.main(["--root", str(repo), "--only", "pip-audit"]) == 0
     calls = fake.calls_with("pip_audit")
     assert len(calls) == 1, f"шаг pip-audit запускался не один раз: {len(calls)}"
-    assert "-r requirements.txt" in calls[0]["args"]
+    assert "-r constraints.txt" in calls[0]["args"]
     assert "--ignore-vuln PYSEC-2025-217" in calls[0]["args"], (
         f"до pip-audit не дошли исключения из ci.yml: {calls[0]['args']}"
     )

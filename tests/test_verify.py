@@ -147,6 +147,79 @@ def test_declared_consts_do_not_false_positive():
     assert rep.errors == []
 
 
+def _undeclared_errors(code):
+    rep = verify_jsx.Report("mem.jsx")
+    verify_jsx.check_undeclared(code, rep)
+    return rep.errors
+
+
+def test_typeof_guarded_name_on_same_line_is_not_error():
+    """`typeof BACK_SCALE` на той же строке — защита, а не обращение: в ExtendScript
+    это не падает. Ровно так шаблон интро проверяет BACK_SCALE в роликах без строк
+    заднего плана (BACK_SCALE объявлен только в ветке `_any_back`)."""
+    code = 'var q=typeof BACK_SCALE!=="undefined" ? BACK_SCALE*100 : 100;\n'
+    assert _undeclared_errors(code) == []
+
+
+def test_typeof_guard_does_not_cover_other_lines():
+    """Защита живёт ОДНОЙ строкой: голое присваивание на следующей строке без объявления
+    AE роняет, и проверка обязана это поймать (иначе любой typeof прятал бы всё)."""
+    code = ('var q=typeof BACK_SCALE!=="undefined" ? BACK_SCALE*100 : 100;\n'
+            'L.scale = BACK_SCALE;\n')
+    errs = _undeclared_errors(code)
+    assert has(errs, "BACK_SCALE")
+
+
+def test_undeclared_name_without_typeof_is_still_error():
+    """Прежний случай INS_C2_Y_FR без объявления и без `typeof` — ошибка, как раньше."""
+    errs = _undeclared_errors("var y=Math.round(H*INS_C2_Y_FR);\n")
+    assert has(errs, "INS_C2_Y_FR")
+
+
+def test_typeof_guard_does_not_leak_across_block_comment():
+    """Многострочный комментарий не склеивает строки: защита `typeof` на строке до
+    комментария не должна покрыть голое обращение после него (strip_js сохраняет \\n)."""
+    code = 'var q=typeof BACK_SCALE!=="undefined";/* \n */ L.scale = BACK_SCALE;\n'
+    assert has(_undeclared_errors(code), "BACK_SCALE")
+
+
+def test_typeof_in_comment_does_not_protect():
+    """`typeof` в комментарии — не защита: strip_js убирает комментарий до проверки."""
+    code = '// typeof BACK_SCALE\nL.scale = BACK_SCALE;\n'
+    assert has(_undeclared_errors(code), "BACK_SCALE")
+
+
+def test_reveal_intro_timeline_without_back_lines_has_no_back_scale_error(tmp_path):
+    """Регресс предполёта 28.10 (конвейер SV4): ролик с интро-анимацией `reveal`, но БЕЗ
+    строк заднего плана. Шаблон интро пишет `typeof BACK_SCALE` (защита на той же строке),
+    а объявления BACK_SCALE в этом ролике нет — раньше поклиповый предполёт выкидывал
+    такой ролик как «BACK_SCALE is undefined», хотя AE на нём не падает.
+    Собираем тот же таймлайн, что боевой конвейер (`_timeline_job`), по фикстуре с интро."""
+    import gzip
+    import shutil
+
+    from core import fileio
+    from core.xml2ae import build as xbuild
+
+    xml = str(tmp_path / "timeline.xml")
+    with gzip.open(os.path.join(HERE, "fixtures", "timeline_subs.xml.gz"), "rb") as g, \
+            open(xml, "wb") as f:
+        shutil.copyfileobj(g, f)
+    intro = [dict(words=["РАСКРЫТИЕ"], color="white", times=[1.0], anim="reveal")]
+    j = {"xml_path": xml, "intro": intro, "intro_splits": [1], "style": {},
+         "intro_mode": "word", "disclaimer": ""}
+    src, _nc, _ns = xbuild.timeline_source(
+        j, 0, 1, emit=lambda *a, **k: None, cancel=lambda: False,
+        comps_global=True, comp_names_out=[], timeline_filter=None)
+    # Проверяем, что ветка с защитой действительно попала в исходник, а не пуста
+    assert "typeof BACK_SCALE" in src
+    assert "var BACK_SCALE" not in src and "BACK_SCALE=" not in src
+    path = str(tmp_path / "tl.jsx")
+    fileio.atomic_text_write(path, src, encoding="utf-8-sig")
+    rep = verify_jsx.verify(path)
+    assert not has(rep.errors, "BACK_SCALE"), rep.errors
+
+
 # --------------------------------------------------------------- вставки
 
 def test_webp_insert_is_error(tmp_path, parts):

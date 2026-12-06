@@ -10,8 +10,9 @@
 поэтому GigaAM выгружается ДО обращения к 27b, а тот — до рендера.
 """
 from __future__ import annotations
-import os, shutil, tempfile
+import hashlib, io, os, shutil, tempfile
 from typing import Any, Callable, Sequence, cast
+import numpy as np
 import soundfile as sf
 from core import aicut
 from core import xmlbuild
@@ -24,18 +25,21 @@ from core import frame
 from core import model_service
 from core.app_meta import env, wrap_emit
 from core.app_meta import console_emit
-from core.fileio import atomic_json_dump
+from core.xml2ae.parse import Cancelled
+from core.fileio import atomic_bytes_write, atomic_json_dump, remove_quiet
 from core.project_file import write_project
 from . import tune
 from . import textpass
-from .asr import transcribe_words_for_cut, transcribe_words_whole
+from . import audio_tags
+from . import edge_snap
+from . import voice_keep
+from .asr import load_head, transcribe_words_for_cut, transcribe_words_whole
 _orig_transcribe_words_whole = transcribe_words_whole
-from .decide import decide_markup
+from .decide import clip_mp3_b64, decide_markup_voted
 from .takes import build_cutlog, postprocess
-from .tune import (_cut_breaths, _silence_bounds, apply_speaker, breath_detector_ready,
+from .tune import (_cut_breaths, _silence_bounds, apply_speaker,
                    keep_intervals, refine_keep)
-from core.gpulock import gpu_lock
-from core.umsg import ReelsiError
+from core.umsg import ReelsiError, umsg
 
 
 def _reason_of(ex: BaseException) -> str:
@@ -48,60 +52,63 @@ def _reason_of(ex: BaseException) -> str:
     return "%s: %s" % (type(ex).__name__, text[:200]) if text else type(ex).__name__
 
 
+def _asr_no_service(why: str) -> ReelsiError:
+    return ReelsiError(umsg("asr_no_service",
+                            "сервис моделей не запустился: {why} — распознавание не посчитано",
+                            why=why))
+
+
 def words_for_cut(
     wav_path: str, engine: str, emit: Callable[..., Any],
     fallback: Callable[..., Any] | None = None,
     model_factory: Callable[[str], tuple[Callable[[], Any], Callable[[Any], None]]] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Слова для нарезки: сперва сервис моделей, иначе — здесь, под замком `.gpu`.
+    """Слова для нарезки: сервис моделей, и только он — запасного пути нет (решение владельца, 30.10).
 
     Две дороги, и обе кончаются одним и тем же: `(full_text, words)`.
 
-    1. **Сервис моделей.** Долгоживущий процесс держит веса GigaAM в памяти и
-       считает слоты разом; ролик приходит за словами и файловый замок НЕ берёт —
-       его заменяют слоты сервиса. Так каждая нарезка перестала платить заново за
-       `import torch`, CUDA-контекст и чтение весов (замер: загрузка 4.6–7.2 с
-       против счёта 3–6 с, а ожидание замка — до 123 с из 147 с ролика).
-    2. **Запасной путь.** Сервис не стартовал или упал — считаем ровно как раньше:
-       под `gpu_lock("распознавание")`, с выгрузкой наших моделей LM Studio и
-       локальной загрузкой GigaAM. Одна строка в журнале называет причину, иначе
-       «почему так медленно» и «почему сервиса нет» не различить.
+    1. **Голова GigaAM** (`engine_head`): слова считает сервис моделей. Файловый замок НЕ берём:
+       слоты сервиса делят карту сами, а чужой ролик не ждём (замер: загрузка 4.6–7.2 с против
+       счёта 3–6 с, а ожидание замка — до 123 с из 147 с ролика).
+    2. **Остальные движки** (`ctc:*`): их распознаёт `asr_backends` тоже через сервис.
 
-    `fallback` — подменённая функция распознавания (тесты): форма ответа та же,
-    что у `transcribe_words_for_cut`, и она же вызывается на запасном пути.
-    `model_factory` — фабрика «модель + выгрузка» для запасного пути: она грузит
-    GigaAM ОДИН раз на ролик и выгружает в конце, а не по разу на движок.
+    Сервиса нет или он отказал — `ReelsiError` с причиной: модель в процессе нарезки не
+    грузится, её копия рядом с занятой картой вешала машину.
+
+    `fallback` — подменённая функция распознавания (тесты): форма ответа та же, что у
+    `transcribe_words_for_cut`, и она же вызывается на движках без головы GigaAM.
+    `model_factory` — фабрика «модель + выгрузка» для локальной загрузки GigaAM внутри
+    `transcribe_words_for_cut`; на пути нарезки она больше не нужна (голова идёт в сервис).
     """
     emit = wrap_emit(emit)
     words: list[dict[str, Any]] = []
-    reason: str | None = None
     head = model_service.engine_head(engine)
 
     if head:
         # Замок НЕ берём: слоты сервиса делают то же самое, но без ожидания
         # чужого ролика, а чужой RoFormer сервис переждёт по свободной VRAM.
+        # Сервиса нет — ошибка: запасного пути нет (30.10), модель здесь не грузим.
         try:
             got = model_service.transcribe(wav_path, head)
-        except Exception as ex:          # сервис вспомогательный — падать из-за него нельзя
-            reason = _reason_of(ex)
+        except Cancelled:                # «Стоп» на распознавании — не «сервиса нет»: считать здесь нельзя
+            raise
+        except ReelsiError:
+            raise
+        except Exception as ex:
+            raise _asr_no_service(_reason_of(ex)) from ex
+        if not got:
+            raise _asr_no_service("сервис не ответил словами")
+        words = got
+    else:
+        # Движки не через GigaAM (ctc:*) распознаёт сервис внутри asr_backends. Замка здесь нет:
+        # слоты сервиса делят карту сами, а `gpu_lock` ждал бы чужой ролик.
+        aicut.warn_foreign_models(emit=emit)
+        if fallback is not None:
+            # Подменённая функция (тесты): у неё форма ответа боевой
+            _text, words = fallback(wav_path, emit=emit)
         else:
-            if got:
-                words = got
-            else:
-                reason = "сервис не ответил словами"
-
-    if not words:
-        if reason:
-            emit("сервис моделей недоступен: {why} — считаю в этом процессе", why=reason)
-        with gpu_lock("распознавание", emit=emit):
-            aicut.unload_ours(emit=emit)                # VRAM под GigaAM / CTC
-            aicut.warn_foreign_models(emit=emit)
-            if fallback is not None:
-                # Подменённая функция (тесты): у неё форма ответа боевой
-                _text, words = fallback(wav_path, emit=emit)
-            else:
-                _text, words = transcribe_words_for_cut(
-                    wav_path, engine=engine, emit=emit, model_factory=model_factory)
+            _text, words = transcribe_words_for_cut(
+                wav_path, engine=engine, emit=emit, model_factory=model_factory)
 
     words = [w for w in words if w["w"].strip()]
     words.sort(key=lambda w: w["start"])
@@ -126,10 +133,8 @@ def gigaam_factory(
     def model() -> Any:
         # Локальный импорт нарочно: `gigaam` тянет torch, и импортировать его в
         # начале ролика (до выбора пути) значило бы платить за это на сервисном пути.
-        import gigaam
-        from core.gigaam_cache import gigaam_dir
         emit("GigaAM: загрузка {model} (локально, word_timestamps)…", model=head, flush=True)
-        return gigaam.load_model(head, download_root=gigaam_dir())
+        return load_head(head)
 
     def unload(_m: Any) -> None:
         model_service.unload_models()
@@ -140,38 +145,25 @@ def gigaam_factory(
 
 def _breath_stage(cur_keep: Any, cur_assign: Any, wav_path: str, words: Any, out: str,
                   emit: Callable[..., Any]) -> tuple[Any, Any, list[Any]]:
-    """Вздохи: CED считает сервис моделей — тогда файловый замок `.gpu` НЕ берём.
+    """Вздохи и кашель: CED считает только сервис моделей, в этом процессе веса не читаем.
 
-    Замок стерёг ровно одно: веса CED-tiny читал КАЖДЫЙ ролик заново в своём
-    процессе. Замер десяти роликов по 120 с звука: 94 с у распознавания через
-    сервис против 64 с, и остаток ожидания (медиана 23 с) — это и были вздохи под
-    общим замком, тогда как сам счёт CED занимал доли секунды. Теперь веса держит
-    сервис и считает их в слотах: одновременный счёт ограничен так же, а ждать
-    чужой ролик не нужно.
+    Прежний запасной путь считал CED в процессе нарезки под `gpu_lock("вздохи")`. Запасного
+    пути нет (решение владельца, 30.10): копия модели рядом с занятой картой вешала машину.
+    Сервиса нет или он не прочитал веса — `ReelsiError`, задача падает понятной ошибкой.
 
-    Пока веса читает ЭТОТ процесс, замок обязателен: на Windows переполнение VRAM
-    не даёт честного OOM, оно вешает машину. Поэтому запасной путь — прежний, под
-    `gpu_lock("вздохи")`, и со строкой причины: без неё «почему так медленно» и
-    «почему сервиса нет» не различить.
-
-    Детектор выключен (нет json модели) — сервис не поднимаем вовсе: считать
-    всё равно нечего, а прогрев читал бы веса CED впустую.
+    Сервис нужен и без json модели вздохов: кашель считается отдельным шагом по тем же весам CED,
+    поэтому прежнее «детектор выключен — сервис не поднимаем» больше не действует.
     """
     emit = wrap_emit(emit)
-    if breath_detector_ready():
-        if model_service.preload_breath():
-            try:
-                return _cut_breaths(cur_keep, cur_assign, wav_path, words, out,
-                                    emit=emit, service=True)
-            except model_service.ServiceUnavailable as ex:
-                emit("сервис моделей отказал на вздохах ({why}) — считаю в этом "
-                     "процессе, под замком видеокарты", why=_reason_of(ex), flush=True)
-        else:
-            emit("сервис моделей недоступен — вздохи считаю в этом процессе, "
-                 "под замком видеокарты", flush=True)
-    with gpu_lock("вздохи", emit=emit):
+    try:
+        model_service.preload_breath()
         return _cut_breaths(cur_keep, cur_assign, wav_path, words, out,
-                            emit=emit, service=False)
+                            emit=emit, service=True)
+    except model_service.ServiceUnavailable as ex:
+        raise ReelsiError(umsg("breath_no_service",
+                               "сервис моделей не запустился: {why} — вздохи и кашель не посчитаны",
+                               why=str(ex))) from ex
+
 
 
 def _audio_file_diag(wav_path: str) -> str:
@@ -215,12 +207,136 @@ def _guard_keep(keep: Sequence[Any], words: Sequence[Any]) -> None:
             f"Проверь модель и промпт в настройках ⚙ и запусти ещё раз.")
 
 
+def _edge_stage(stages: dict[str, Any], keep: Any, assign: Any, wav_path: str,
+                emit: Callable[..., Any]) -> tuple[Any, Any, list[tuple[float, float]]]:
+    """Ступень «Края по звуку»: правило владельца поверх подгона и вздохов.
+
+    Идёт ПОСЛЕ подгона и вздохов (он уже выровнял куски по звуку) и ДО гарда и
+    сборки XML. Звук тот же wav, что у подгона и вздохов. Сбой чтения звука — не
+    повод ронять нарезку: предупреждение в лог и края как были. Пустой результат
+    тоже откатываем: нарезка важнее доводки. assign идёт за родителями кусков,
+    поэтому дыра внутри куска не меняет камеру. Возвращает (keep, assign, срезы для cutlog).
+    """
+    if not stages.get("edges", True):
+        return keep, assign, []
+    try:
+        mask = edge_snap.speech_mask(wav_path, tune.EDGE_DB)
+        # Длину берём из самого wav: маска короче звука на окно 30 мс, и хвост
+        # последнего куска законно доходит до конца файла.
+        duration = sf.info(wav_path).duration
+    except Exception as ex:
+        emit("  края по звуку: звук не прочитан ({err_type}: {err}), края оставлены как были",
+             err_type=type(ex).__name__, err=str(ex), flush=True)
+        return keep, assign, []
+    new_keep, parents, st = edge_snap.snap_keep_stats(
+        keep, mask, tune.EDGE_PAD_HEAD, tune.EDGE_PAD_TAIL, tune.EDGE_HOLE)
+    # Кусок не выходит за начало и конец звука (обрезка и выброс — с родителями)
+    new_keep, parents = edge_snap.clamp_keep(new_keep, parents, duration)
+    # Кусок не шире исходного: доводка расширяла края и возвращала вырезанные паузы
+    new_keep, parents = edge_snap.shrink_only(list(keep), new_keep, parents)
+    # Инвариант: куски упорядочены и не накладываются, с наложением монтаж не сойдётся
+    for j in range(len(new_keep)):
+        a, b = new_keep[j]
+        if a > b or (j + 1 < len(new_keep) and b > new_keep[j + 1][0] + 1e-9):
+            k = min(j + 1, len(new_keep) - 1)
+            raise ReelsiError(umsg("edge_overlap",
+                "края по звуку: куски наложились, кусок {j} [{a0:.2f}–{b0:.2f}] "
+                "и кусок {k} [{a1:.2f}–{b1:.2f}]. XML не записан",
+                j=j, k=k, a0=a, b0=b, a1=new_keep[k][0], b1=new_keep[k][1]))
+    if not new_keep and keep:
+        emit("  края по звуку: ничего не осталось, края оставлены как были", flush=True)
+        return keep, assign, []
+    new_assign = [assign[p] for p in parents] if assign is not None else None
+    spans = edge_snap.removed_spans(list(keep), new_keep)
+    emit("  края по звуку: подрезано краёв {n_edges}, вырезано вдохов {n_holes} ({sec:.1f} с)",
+         n_edges=st["edges"], n_holes=st["holes"], sec=st["sec"], flush=True)
+    return new_keep, new_assign, spans
+
+
 # --------------------------------------------------------------------------- #
 # Оркестратор
 # --------------------------------------------------------------------------- #
+def _added_outside(new: Sequence[tuple[float, float]], old: Sequence[tuple[float, float]]) -> float:
+    """Сколько секунд новые куски добавили сверх исходных: «по краям добрано» в строке лога."""
+    total = 0.0
+    for a, b in new:
+        part = b - a
+        for s, e in old:
+            part -= max(0.0, min(b, e) - max(a, s))
+        total += max(0.0, part)
+    return total
+
+
+def _write_voicefeat(path: str, res: Any, keep: Sequence[tuple[float, float]], words: Sequence[Any],
+                     model_name: str, model_sha: str) -> None:
+    """Сайдкар `.voicefeat.npz` — вход самообучения (VD): признаки и куски, звук заново не читаем.
+
+    Пишем через `core.fileio`: в памяти, затем атомарно. Куски — решения ДО extend (как пришли из модели).
+    """
+    buf = io.BytesIO()
+    np.savez_compressed(
+        buf,
+        X=np.asarray(res.X, dtype=np.float32),
+        pieces=np.asarray(keep, dtype=np.float64).reshape(-1, 2),
+        words_start=np.asarray([w["start"] for w in words], dtype=np.float64),
+        words_end=np.asarray([w["end"] for w in words], dtype=np.float64),
+        words_text=np.asarray([w["w"] for w in words], dtype=str),
+        n=np.asarray(len(res.X), dtype=np.int64),
+        model=np.asarray([model_name, model_sha], dtype=str),
+        post=np.asarray(voice_keep.POST, dtype=np.float64),
+        version=np.asarray(1, dtype=np.int64),
+    )
+    atomic_bytes_write(path, buf.getvalue())
+
+
+def _voice_stage(keep: Any, assign: Any, wav_path: str, words: Any, out: str, speaker: str | None,
+                 emit: Callable[..., Any]) -> tuple[Any, Any, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Ступень «Голос и паузы»: по кадрам 10 мс решает, что оставить; заменяет подгон, вздохи и края.
+
+    Звук — тот же wav, что у подгона и вздохов (`breath.read_mono`). Вероятности речи — сервис
+    моделей (FireRedVAD): без него ступень падает понятной ошибкой, запасного пути нет. Модель — общая
+    (`voice_keep.model_path`). Причины вырезов пишет `voice_keep.reason`, здесь их не дублируем.
+
+    Возвращает (keep, assign, метки для .breaths.json, вырезы для cutlog). Метки пишутся ВСЕГДА,
+    даже пустым списком (как `_cut_breaths`): иначе редактор показал бы метки прошлого прогона.
+    """
+    from core import breath
+    emit = wrap_emit(emit)
+    try:
+        firered = model_service.frvad_probs(wav_path)
+    except model_service.ServiceUnavailable as ex:
+        # Код общий с автозвуком (`core/voice_auto.py`): текст и перевод берутся по коду, {what} — что не посчиталось.
+        raise ReelsiError(umsg("voice_no_service",
+                               "сервис моделей не запустился: {why} — {what} не посчитано",
+                               why=str(ex), what="ступень «Голос»")) from ex
+    x = breath.read_mono(wav_path)
+    mpath = voice_keep.model_path(speaker)
+    model = voice_keep.load_model(mpath)
+    res = voice_keep.run(x, firered, words, list(keep), model)
+    new_keep = res.pieces_new
+    if not new_keep and keep:
+        raise ReelsiError("ступень «Голос» не оставила ни одного куска — прошлая нарезка цела")
+    if any(p < 0 for p in res.parents):
+        raise ReelsiError("ступень «Голос»: кусок без родителя — нарезка не записана")
+    new_assign = [assign[p] for p in res.parents] if assign is not None else None
+
+    name = os.path.basename(mpath)
+    with open(mpath, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    base = os.path.splitext(out)[0]
+    atomic_json_dump(base + ".breaths.json", res.marks, indent=1)
+    _write_voicefeat(base + ".voicefeat.npz", res, keep, words, name, sha)
+
+    removed_sec = sum(r["t1"] - r["t0"] for r in res.removed)
+    emit("  голос: кусков {n_in} → {n_out}, вырезано {sec:.1f} с, по краям добрано {add:.1f} с, модель {name}",
+         n_in=len(keep), n_out=len(new_keep), sec=removed_sec,
+         add=_added_outside(new_keep, keep), name=name, flush=True)
+    return new_keep, new_assign, res.marks, res.removed
+
+
 def run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str, scale: float, model: str | None = None,
         cam_return: int = 2, no_draft: bool = False, speaker: str | None = None, dedupe: bool | None = None, stages: dict[str, Any] | None = None, emit: Callable[..., Any] = console_emit,
-        engine: str | None = None) -> tuple[Any, Any, Any, Any]:
+        engine: str | None = None, votes: int | None = None) -> tuple[Any, Any, Any, Any]:
     """Полный GigaAM-путь. Возвращает (keep, cutlog, draft_path, info).
 
     wav_path  — 16кГц wav камеры 1 (уже извлечён sync'ом в omni_cut)
@@ -236,6 +352,7 @@ def run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str, 
     stages     — словарь ступеней нарезки; если задан, draft/dedupe/etc
                  берутся из него.
     engine     — ASR-движок с пословными таймингами (None -> aicut.cut_asr_engine()).
+    votes      — прогонов решения (1..3). None -> настройка из ai_config (aicut.cut_votes()).
     """
     emit = wrap_emit(emit)
     apply_speaker(speaker, emit=emit)
@@ -274,14 +391,14 @@ def run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str, 
         return _run(wav_path, cams, offsets, out, scale, model=model,
                     cam_return=cam_return, no_draft=no_draft,
                     speaker=speaker, dedupe=postprocess_dedupe, stages=norm_stages, emit=emit,
-                    engine=engine)
+                    engine=engine, votes=votes)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
 def _run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str, scale: float, model: str | None = None,
          cam_return: int = 2, no_draft: bool = False, speaker: str | None = None, dedupe: bool | None = None, stages: dict[str, Any] | None = None, emit: Callable[..., Any] = console_emit,
-         engine: str | None = None) -> tuple[Any, Any, Any, Any]:
+         engine: str | None = None, votes: int | None = None) -> tuple[Any, Any, Any, Any]:
 
     emit = wrap_emit(emit)
     N = len(cams)
@@ -299,8 +416,8 @@ def _run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str,
 
     # --- Шаг 1-2: GigaAM/CTC целиком -> слова с РОДНЫМИ таймингами (без wav2vec2) ---
     # Слова просим у сервиса моделей: он держит веса в памяти и считает слоты
-    # разом. Не ответил — считаем здесь, под прежним замком `.gpu` (см.
-    # words_for_cut). Подменённая в тестах функция идёт запасным путём: модель
+    # разом. Не ответил — ошибка задачи (см. words_for_cut), здесь не считаем.
+    # Подменённая в тестах функция подменяет распознавание целиком: модель
     # там не грузится, и разбирать её жизненный цикл нечего.
     emit("== GigaAM whole-file нарезка ==", flush=True)
     if transcribe_words_whole is not _orig_transcribe_words_whole:
@@ -311,9 +428,9 @@ def _run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str,
                                          model_factory=lambda head: gigaam_factory(head, emit))
     if not words:
         raise RuntimeError("GigaAM не дал ни одного слова — проверь аудио")
-    # Второй проход: Whisper правит написание слов CTC (тайминги остаются CTC). Слова
-    # для субтитров (текст Whisper с регистром и пунктуацией) сохраняем — их впишем в XML
-    # сразу, отдельное распознавание на шаге 2 тогда не нужно. Выключено — ничего не меняем.
+    # Второй проход: Whisper правит написание слов CTC (тайминги остаются CTC) — по этому
+    # тексту решается разрез. Слова исходника (`sub_src`) сохраняем для разбора правок на
+    # шаге 1; субтитры из них не строим — решение владельца 27.10. Выключено — ничего не меняем.
     text_engine = aicut.cut_text_asr_engine(emit=emit)
     sub_src: list[dict[str, Any]] | None = None
     if text_engine:
@@ -331,9 +448,52 @@ def _run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str,
 
     # --- Шаг 4: 27b решает ДОСЛОВНО (по всем словам, с полным контекстом) ---
     if stages.get("sense", True):
-        aicut.unload_ours(emit=emit)                    # VRAM под LM Studio
-        kept, drop, _notes, cutlog = decide_markup(
-            words, full_text, model=model, emit=emit, silence_bounds=silence_bounds)
+        # Метки звука считаем ДО выгрузки LM Studio: модель эмоций берёт видеопамять,
+        # и LM Studio должна уже отпустить её, а не держать рядом.
+        audio_text = None
+        audio: tuple[str, str] | None = None
+        cut_path_eff = aicut.cut_path_effective()
+        if cut_path_eff == "text" and aicut.cut_path() == "audio" and not aicut.cut_path_explicit():
+            # «Звук» по умолчанию, а модель шага cut_audio не слышит (или каталог о ней не
+            # знает) — идём текстом. Строка в журнале, иначе непонятно, почему не «звук».
+            try:
+                no_audio_model = aicut.resolve_profile(
+                    None, None, name=aicut.step_profile("cut_audio")).get("model") or "?"
+            except Exception:  # профиля нет — имя модели в строке журнала не главное
+                no_audio_model = "?"
+            emit("  путь решения: текст — модель «{model}» не принимает звук "
+                 "(путь «звук» включается сам только у модели со звуковым входом)",
+                 model=no_audio_model, flush=True)
+        if cut_path_eff == "audio":
+            # Путь «звук»: модель шага cut_audio слушает весь ролик сама, поэтому метки
+            # звука здесь не считаем. Модель без звукового входа по каталогу — отказ до вызова.
+            prof = aicut.resolve_profile(None, None, name=aicut.step_profile("cut_audio"))
+            emit("  путь решения: звук ({model})", model=prof.get("model"), flush=True)
+            if aicut.catalog.caps(prof.get("provider"), prof.get("model"), emit=emit)["audio_in"] is False:
+                raise ReelsiError(umsg("model_no_audio",
+                                       "Модель «{model}» не принимает звук — выбери для пути «звук» модель со звуковым входом",
+                                       model=prof.get("model") or "?"))
+            # Отрезок — весь ролик с полсекундой по краям (как в стенде): модель слышит тот же текст.
+            audio = (clip_mp3_b64(wav_path, max(0.0, words[0]["start"] - 0.5), words[-1]["end"] + 0.5), "mp3")
+        elif aicut.cut_audio_tags():
+            rows = audio_tags.phrase_features(wav_path, words, emit)
+            if rows:
+                audio_text = audio_tags.tagged_text(words, rows)
+                emit("  метки звука: {n} фраз, с метками {m}",
+                     n=len(rows), m=audio_text.count("⟨"), flush=True)
+        else:
+            emit("  метки звука: выключены (настройки)", flush=True)
+        # Модель LM Studio грузит и держит аренду сам запрос решения (`llm.hold_local_model`):
+        # выгружать «наши» модели здесь нельзя — это выгрузило бы модель соседнего ролика.
+        if audio is not None:
+            # Модель пути «звук» — профиль шага cut_audio (не CLI-переопределение `model`).
+            kept, drop, _notes, cutlog = decide_markup_voted(
+                words, full_text, model=None, emit=emit, silence_bounds=silence_bounds,
+                votes=votes if votes else aicut.cut_votes(), audio=audio)
+        else:
+            kept, drop, _notes, cutlog = decide_markup_voted(
+                words, full_text, model=model, emit=emit, silence_bounds=silence_bounds,
+                votes=votes if votes else aicut.cut_votes(), audio_text=audio_text)
         rule = {i: "decide_markup" for i in drop}
         # Санитарный гард решения модели (до чистки кодом):
         # если 27b забраковала почти всю речь, postprocess (особенно veto_unique_drops
@@ -377,7 +537,10 @@ def _run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str,
     assign = (align.assign_cameras(keep, N, return_every=cam_return, big_chunk_sec=6.0)
               if N > 1 else None)
 
-    def _apply_audio_stages(cur_keep: Any, cur_assign: Any) -> tuple[Any, Any, list[Any]]:
+    def _apply_audio_stages(cur_keep: Any, cur_assign: Any) -> tuple[Any, Any, list[Any], list[Any]]:
+        # «Голос и паузы» заменяет подгон, вздохи и края (normalize гасит их сам): один шаг вместо трёх.
+        if stages.get("voice", False):
+            return _voice_stage(cur_keep, cur_assign, wav_path, words, out, speaker, emit)
         if stages.get("refine", True):
             k, parents = refine_keep(cur_keep, wav_path, words=words, emit=emit)
             a = [cur_assign[p] for p in parents] if cur_assign is not None else None
@@ -388,11 +551,12 @@ def _run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str,
             k, a, b_marks = _breath_stage(k, a, wav_path, words, out, emit)
         else:
             b_marks = []
-        return k, a, b_marks
+        return k, a, b_marks, []
 
-    if stages.get("refine", True) or stages.get("breath", True):
+    voice_cuts: list[dict[str, Any]] = []
+    if stages.get("voice", False) or stages.get("refine", True) or stages.get("breath", True):
         try:
-            keep, assign, breath_marks = _apply_audio_stages(keep, assign)
+            keep, assign, breath_marks, voice_cuts = _apply_audio_stages(keep, assign)
         except (sf.SoundFileError, FileNotFoundError, OSError) as ex:
             diag = _audio_file_diag(wav_path)
             emit("  сбой чтения аудио ({err_type}: {err}), пробую перевыпустить WAV: {diag}",
@@ -402,7 +566,7 @@ def _run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str,
                     sync.extract_audio(cams[0], wav_path)
                 else:
                     raise RuntimeError(f"нет камер для извлечения звука ({cams})")
-                keep, assign, breath_marks = _apply_audio_stages(keep, assign)
+                keep, assign, breath_marks, voice_cuts = _apply_audio_stages(keep, assign)
                 emit("  WAV успешно перевыпущен, подгон звука и вздохи выполнены", flush=True)
             except ReelsiError: raise
             except Exception as retry_ex:
@@ -414,12 +578,18 @@ def _run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str,
     else:
         breath_marks = []
 
+    # --- края по звуку: после подгона и вздохов, до гарда и XML (см. _edge_stage) ---
+    if stages.get("voice", False):
+        edge_spans: list[tuple[float, float]] = []      # края — часть «Голоса», отдельного шага нет
+    else:
+        keep, assign, edge_spans = _edge_stage(stages, keep, assign, wav_path, emit)
+
     # --- зеркальный санитарный гард: речь > 30с одним куском — отказ ---
     # Речь длиннее 30с, вышедшая ОДНИМ куском, — признак того, что ступени подгона
     # по звуку и вздохов не отработали (HOLE_MIN=0.15с на живой речи всегда режет
     # несколько дыр). Защищаем готовый XML от перезаписи неразрезанным роликом.
-    # Проверяется ТОЛЬКО когда включён refine или breath.
-    if stages.get("refine", True) or stages.get("breath", True):
+    # Проверяется, когда включён refine, breath или voice.
+    if stages.get("refine", True) or stages.get("breath", True) or stages.get("voice", False):
         kept_s = sum(e - s for s, e in keep)
         if len(keep) == 1 and (kept_s > 30.0 or src_s > 30.0):
             raise ReelsiError(
@@ -432,22 +602,29 @@ def _run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str,
     # пишем ниже, после XML), а формат нужен прямо сейчас: он задаёт размер
     # секвенции. Профиля нет (обычная CLI-нарезка) — 9:16, как было.
     _seq_w, _seq_h = frame.frame_size(frame.speaker_format(speaker))
-    # Субтитры из второго прохода кладём в XML сразу: кадры на выходной ленте, как у
-    # cutjob. Без второго прохода — как раньше, субтитры добавит шаг 2.
-    sub_words = cut_subs.subs_for_keep(sub_src, keep)
+    # Субтитры в XML не кладём: решение владельца 27.10 — они считаются на шаге 2 после
+    # утверждения нарезки (Whisper, отдельно). Поэтому и .words.json/.srt здесь не пишем.
     last_info = xmlbuild.build(cams, keep, offsets, out, assign=assign,
                                seq_w=_seq_w, seq_h=_seq_h,
-                               sub_words=sub_words, music_path=None)
+                               sub_words=None, music_path=None)
+    # Субтитры прошлой нарезки этого клипа снимаем ПОСЛЕ удачной сборки: иначе старые
+    # .words.json/.srt остались бы рядом с новым XML без субтитров, и шаг 2 или редактор
+    # приняли бы их за свои.
+    cut_subs.clear_sidecars(out)
+    # Вход самообучения прошлой нарезки снимаем, когда ступень «Голос» выключена: иначе старый
+    # .voicefeat.npz остался бы рядом с новым XML. (.breaths.json и .cuts.json перезаписываются всегда.)
+    if not stages.get("voice", False):
+        remove_quiet(os.path.splitext(out)[0] + ".voicefeat.npz")
     if sub_src:
-        # Слова исходника сохраняем ПОСЛЕ удачной сборки: если сборка упала, прошлая
-        # нарезка осталась бы рядом с чужими словами. Правка блоков на шаге 1 берёт
-        # субтитры отсюда (core/cut_subs.py), а не из XML.
-        cut_subs.write_sidecars(out, sub_words, emit=emit)
+        # Слова всего исходника — для разбора правок на шаге 1 и стенда калибровки нарезки.
+        # Сохраняем ПОСЛЕ удачной сборки: если сборка упала, прошлая нарезка осталась бы
+        # рядом с чужими словами.
         cut_subs.save_source_words(out, sub_src)
     # обновить cutlog под итоговый drop (после возможных возвратов). rule — имя
     # функции/источника, снявшего каждый кусок: без него «кто виноват
     # в лишнем резе» не видно, всё помечено «GigaAM + 27b».
-    cutlog = build_cutlog(words, drop, silence_bounds, breath_marks, rule=rule)
+    cutlog = build_cutlog(words, drop, silence_bounds, breath_marks, rule=rule,
+                          edge_spans=edge_spans, voice_spans=voice_cuts)
 
     # --- сайдкары пишем ДО чернового рендера, а не после (2026-08-13) ---
     # Раньше их писал omni_cut.py уже ПОСЛЕ возврата пайплайна — то есть после
@@ -460,9 +637,6 @@ def _run(wav_path: str, cams: Sequence[str], offsets: Sequence[float], out: str,
             "scale": scale, "keep": [[round(s, 3), round(e, 3)] for s, e in keep]}
     if speaker:
         proj["speaker"] = speaker
-    if sub_src:
-        # Субтитры в XML от исходника: правка блоков пересоберёт их по .srcwords.json.
-        proj["text_subs"] = True
     write_project(os.path.splitext(out)[0] + ".project.json", cast(Any, proj))
     cutlog.sort(key=lambda c: c["t0"])
     atomic_json_dump(os.path.splitext(out)[0] + ".cuts.json", cutlog, indent=1)

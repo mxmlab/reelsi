@@ -1,0 +1,412 @@
+{
+ "_about": "Сетка калибровки эффектов: один источник для cal_fx.jsx (AE), cal_page.html (Chrome) и fit.py.",
+ "size": [
+  1080,
+  1920
+ ],
+ "bg_gray": 0.5,
+ "square": {
+  "size": 300,
+  "center": [
+   540,
+   960
+  ],
+  "color": [
+   1,
+   1,
+   1
+  ]
+ },
+ "text": {
+  "string": "ТЕСТ",
+  "font_ps": "BebasNeue-Bold",
+  "font_css": "Bebas Neue",
+  "size_pt": 140,
+  "color": [
+   1,
+   1,
+   1
+  ],
+  "center": [
+   540,
+   960
+  ]
+ },
+ "shadow_defaults": {
+  "op255": 255,
+  "color": [
+   0,
+   0,
+   0
+  ]
+ },
+ "variants": [
+  {
+   "name": "base_square",
+   "kind": "base",
+   "layer": "square"
+  },
+  {
+   "name": "base_text",
+   "kind": "base",
+   "layer": "text"
+  },
+  {
+   "name": "shadow_dir0_dist40_soft0",
+   "kind": "shadow",
+   "layer": "square",
+   "dir": 0,
+   "dist": 40,
+   "soft": 0,
+   "scale": 1
+  },
+  {
+   "name": "shadow_dir90_dist40_soft0",
+   "kind": "shadow",
+   "layer": "square",
+   "dir": 90,
+   "dist": 40,
+   "soft": 0,
+   "scale": 1
+  },
+  {
+   "name": "shadow_dir135_dist40_soft0",
+   "kind": "shadow",
+   "layer": "square",
+   "dir": 135,
+   "dist": 40,
+   "soft": 0,
+   "scale": 1
+  },
+  {
+   "name": "shadow_dir180_dist40_soft0",
+   "kind": "shadow",
+   "layer": "square",
+   "dir": 180,
+   "dist": 40,
+   "soft": 0,
+   "scale": 1
+  },
+  {
+   "name": "shadow_dir270_dist40_soft0",
+   "kind": "shadow",
+   "layer": "square",
+   "dir": 270,
+   "dist": 40,
+   "soft": 0,
+   "scale": 1
+  },
+  {
+   "name": "shadow_dir135_dist40_soft74",
+   "kind": "shadow",
+   "layer": "square",
+   "dir": 135,
+   "dist": 40,
+   "soft": 74,
+   "scale": 1
+  },
+  {
+   "name": "shadow_dir135_dist40_soft287",
+   "kind": "shadow",
+   "layer": "square",
+   "dir": 135,
+   "dist": 40,
+   "soft": 287,
+   "scale": 1
+  },
+  {
+   "name": "glow_thr60_rad42_int0.42",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 60,
+   "rad": 42,
+   "int": 0.42
+  },
+  {
+   "name": "glow_thr60_rad42_int0.62",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 60,
+   "rad": 42,
+   "int": 0.62
+  },
+  {
+   "name": "glow_thr60_rad42_int1.0",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 60,
+   "rad": 42,
+   "int": 1.0
+  },
+  {
+   "name": "glow_thr60_rad77_int0.42",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 60,
+   "rad": 77,
+   "int": 0.42
+  },
+  {
+   "name": "glow_thr60_rad77_int0.62",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 60,
+   "rad": 77,
+   "int": 0.62
+  },
+  {
+   "name": "glow_thr60_rad77_int1.0",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 60,
+   "rad": 77,
+   "int": 1.0
+  },
+  {
+   "name": "glow_thr60_rad93_int0.42",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 60,
+   "rad": 93,
+   "int": 0.42
+  },
+  {
+   "name": "glow_thr60_rad93_int0.62",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 60,
+   "rad": 93,
+   "int": 0.62
+  },
+  {
+   "name": "glow_thr60_rad93_int1.0",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 60,
+   "rad": 93,
+   "int": 1.0
+  },
+  {
+   "name": "glow_thr149_rad42_int0.42",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 149,
+   "rad": 42,
+   "int": 0.42
+  },
+  {
+   "name": "glow_thr149_rad42_int0.62",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 149,
+   "rad": 42,
+   "int": 0.62
+  },
+  {
+   "name": "glow_thr149_rad42_int1.0",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 149,
+   "rad": 42,
+   "int": 1.0
+  },
+  {
+   "name": "glow_thr149_rad77_int0.42",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 149,
+   "rad": 77,
+   "int": 0.42
+  },
+  {
+   "name": "glow_thr149_rad77_int0.62",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 149,
+   "rad": 77,
+   "int": 0.62
+  },
+  {
+   "name": "glow_thr149_rad77_int1.0",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 149,
+   "rad": 77,
+   "int": 1.0
+  },
+  {
+   "name": "glow_thr149_rad93_int0.42",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 149,
+   "rad": 93,
+   "int": 0.42
+  },
+  {
+   "name": "glow_thr149_rad93_int0.62",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 149,
+   "rad": 93,
+   "int": 0.62
+  },
+  {
+   "name": "glow_thr149_rad93_int1.0",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 149,
+   "rad": 93,
+   "int": 1.0
+  },
+  {
+   "name": "glow_thr211_rad42_int0.42",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 211,
+   "rad": 42,
+   "int": 0.42
+  },
+  {
+   "name": "glow_thr211_rad42_int0.62",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 211,
+   "rad": 42,
+   "int": 0.62
+  },
+  {
+   "name": "glow_thr211_rad42_int1.0",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 211,
+   "rad": 42,
+   "int": 1.0
+  },
+  {
+   "name": "glow_thr211_rad77_int0.42",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 211,
+   "rad": 77,
+   "int": 0.42
+  },
+  {
+   "name": "glow_thr211_rad77_int0.62",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 211,
+   "rad": 77,
+   "int": 0.62
+  },
+  {
+   "name": "glow_thr211_rad77_int1.0",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 211,
+   "rad": 77,
+   "int": 1.0
+  },
+  {
+   "name": "glow_thr211_rad93_int0.42",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 211,
+   "rad": 93,
+   "int": 0.42
+  },
+  {
+   "name": "glow_thr211_rad93_int0.62",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 211,
+   "rad": 93,
+   "int": 0.62
+  },
+  {
+   "name": "glow_thr211_rad93_int1.0",
+   "kind": "glow",
+   "layer": "text",
+   "thr": 211,
+   "rad": 93,
+   "int": 1.0
+  },
+  {
+   "name": "gauss_blur5",
+   "kind": "gauss",
+   "layer": "square",
+   "amt": 5
+  },
+  {
+   "name": "gauss_blur20",
+   "kind": "gauss",
+   "layer": "square",
+   "amt": 20
+  },
+  {
+   "name": "gauss_blur49",
+   "kind": "gauss",
+   "layer": "square",
+   "amt": 49
+  },
+  {
+   "name": "box_r5_n1",
+   "kind": "box",
+   "layer": "square",
+   "radius": 5,
+   "iter": 1
+  },
+  {
+   "name": "box_r5_n3",
+   "kind": "box",
+   "layer": "square",
+   "radius": 5,
+   "iter": 3
+  },
+  {
+   "name": "box_r15_n1",
+   "kind": "box",
+   "layer": "square",
+   "radius": 15,
+   "iter": 1
+  },
+  {
+   "name": "box_r15_n3",
+   "kind": "box",
+   "layer": "square",
+   "radius": 15,
+   "iter": 3
+  },
+  {
+   "name": "box_r40_n1",
+   "kind": "box",
+   "layer": "square",
+   "radius": 40,
+   "iter": 1
+  },
+  {
+   "name": "box_r40_n3",
+   "kind": "box",
+   "layer": "square",
+   "radius": 40,
+   "iter": 3
+  },
+  {
+   "name": "scale50_shadow_dir135_dist20_soft74",
+   "kind": "shadow",
+   "layer": "square",
+   "dir": 135,
+   "dist": 20,
+   "soft": 74,
+   "scale": 0.5
+  },
+  {
+   "name": "scale200_shadow_dir135_dist20_soft74",
+   "kind": "shadow",
+   "layer": "square",
+   "dir": 135,
+   "dist": 20,
+   "soft": 74,
+   "scale": 2
+  }
+ ]
+}

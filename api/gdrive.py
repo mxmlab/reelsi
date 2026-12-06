@@ -11,14 +11,17 @@
 Почему именно rclone, а не своя качалка на requests — в докстроке `core/rclone.py`.
 """
 import json, os, shutil, subprocess, threading, time
-from typing import Any, Callable
+from typing import IO, Any, Callable
 from flask import Response, jsonify, request
 from ._core import bp, job_log_add, job_log_since, jstr, kill_tree, umsg_err, sysexit_text
 from core.applog import get_logger
 from core.jobproc import STALLED_RC, run_watched
 from core.rclone import (checks_fields, clean_line, is_noise, parse_gdrive_link,
                          progress_line, rclone_cmd, rclone_list_cmd, rclone_remote,
-                         root_groups, stats_fields, top_folders)
+                         resume_cat_cmd, root_groups, stats_fields, top_folders)
+from core.rclone_resume import (MARGIN, RemoteFile, ResumePlan, ResumeSpec,
+                                contiguous_prefix, expected_files, find_partials,
+                                has_partials, md5_file, size_text)
 from core.umsg import ReelsiError, umsg
 
 log = get_logger("reelsi.gdrive")
@@ -64,10 +67,13 @@ def _gd_cancelled() -> bool:
     return bool(GDJOB.get("cancel"))
 
 
-def _run_rclone(args: list[str], emit: Callable[..., Any], stat: Callable[..., Any] | None = None) -> int:
+def _run_rclone(args: list[str], emit: Callable[..., Any], stat: Callable[..., Any] | None = None,
+                stdout_to: IO[bytes] | None = None) -> int:
     """rclone копией сабпроцессом: разбор вывода здесь, запуск и сторож — `core.jobproc.run_watched`.
 
     Статистика уходит в `stat` (живой статус страницы), события — в `emit` (лог джоба).
+    `stdout_to` — файл для ДАННЫХ процесса (докачка через `rclone cat`): тогда строки вывода —
+    только статистика и события, а сами байты уходят в файл.
 
     В лог прогресс дублируется раз в 10%: лог — это след событий, по которому
     потом видно, докуда дошло, а не лента процентов (наружу отдаются последние
@@ -127,7 +133,7 @@ def _run_rclone(args: list[str], emit: Callable[..., Any], stat: Callable[..., A
         # дописывать файл молча. Снимает только «Стоп».
         on_dead=lambda: emit("⚠ поток чтения вывода rclone умер — активность не отслеживается, "
                              "скачивание не снимаю по простою (снять — «Стоп»)"),
-        kill=_kill_proc)
+        kill=_kill_proc, stdout_to=stdout_to)
 
 
 # failed: None пока идём, True/False по итогу — страница показывала «скачивание
@@ -140,6 +146,11 @@ def _run_rclone(args: list[str], emit: Callable[..., Any], stat: Callable[..., A
 GDFRESH: dict[str, Any] = {"cur": "запуск rclone…", "i": 0, "n": 0, "pct": None, "bytes": "", "total": "",
            "speed": "", "eta": "", "file": "", "file_pct": None, "cancel": False,
            "cancelled": False, "part": 0, "parts": 0}
+# Поля прогресса, которые страница показывает во время скачивания. Докачка (`rclone cat`) и
+# сверка md5 оставляют в них свои значения, а `rclone copy`, который только сверяет готовое,
+# их не перезаписывает — без сброса страница висела бы на «сверяю md5» / 100 % до конца джоба.
+_PROGRESS_FIELDS: tuple[str, ...] = ("cur", "pct", "bytes", "total", "speed", "eta",
+                                     "file", "file_pct", "i", "n")
 GDJOB: dict[str, Any] = dict(GDFRESH, running=False, done=False, failed=None, log=[], log_base=0,
              url="", started=0)
 GDLOCK = threading.Lock()
@@ -157,7 +168,119 @@ def _gstat(fields: dict[str, Any]) -> None:
         GDJOB.update(fields)
 
 
-def _download_job(steps: list[tuple[list[str], tuple[str, dict[str, Any]] | None]], url: str) -> None:
+def _resume_listing(remote: str, url: str) -> tuple[list[dict[str, Any]] | None, str]:
+    """Листинг ссылки с md5 для докачки: (записи, "") или (None, причина отказа).
+
+    Тот же вызов, что `api_gdrive_list`, только с `--hash`: по md5 диска сверяем докачанное.
+    """
+    try:
+        proc = subprocess.run(rclone_list_cmd(remote, url, hashes=True), capture_output=True,
+                              encoding="utf-8", errors="replace",
+                              timeout=RCLONE_LIST_TIMEOUT_SEC,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return None, f"rclone не ответил за {RCLONE_LIST_TIMEOUT_SEC} секунд"
+    except OSError as e:
+        return None, f"{type(e).__name__}: {e}"
+    if proc.returncode != 0:
+        lines = [x for x in (proc.stderr or "").splitlines() if x.strip()]
+        return None, (clean_line(lines[-1]) if lines else f"код {proc.returncode}")
+    try:
+        items = json.loads(proc.stdout or "[]")
+    except ValueError:
+        return None, "rclone вернул не JSON"
+    if not isinstance(items, list):
+        return None, "rclone вернул не JSON"
+    return items, ""
+
+
+def _resume_all(plan: ResumePlan, url: str) -> None:
+    """Докачать недокачанное из `*.partial` ДО обычного скачивания (см. core/rclone_resume.py).
+
+    Листинг ссылки нужен только если в каком-то `dest` есть `.partial`: без них ни листинга,
+    ни строк в логе, скачивание идёт как раньше. Сбой одного файла не роняет скачивание —
+    такой файл просто скачается заново.
+    """
+    todo = [s for s in plan["specs"] if has_partials(s["dest"])]
+    if not todo:
+        return
+    with GDLOCK:
+        GDJOB["cur"] = "докачиваю недокачанное"
+    items, err = _resume_listing(plan["remote"], url)
+    if items is None:
+        _gemit("⚠ не получилось проверить недокачанное: {err} — качаю как обычно", err=err)
+        return
+    for spec in todo:
+        for f in expected_files(items, spec):
+            if _gd_cancelled():
+                return
+            try:
+                _resume_file(plan["remote"], url, spec["dest"], f)
+            except Exception as e:
+                # Ошибка одного файла не должна ронять скачивание: он просто скачается заново.
+                _gemit("{name}: не получилось подготовить докачку: {err}",
+                       name=f["rel"].rsplit("/", 1)[-1], err=f"{type(e).__name__}: {e}")
+
+
+def _resume_file(remote: str, url: str, dest: str, f: RemoteFile) -> None:
+    """Докачать ОДИН файл: дописать хвост `rclone cat --offset`, сверить md5 и подменить им файл.
+
+    Порядок защищает от порчи: готовый файл появляется (`os.replace`) только после совпавшего md5,
+    а хвост до этого дописывается в сам `.partial`. Не сошлось — `.partial` удаляется, файл качается заново.
+    """
+    name = f["rel"].rsplit("/", 1)[-1]
+    final = os.path.join(dest, *f["rel"].split("/"))
+    dirp = os.path.dirname(final)
+    if os.path.exists(final):                # готовый файл сверит сам rclone copy
+        return
+    cands = find_partials(dirp, name)
+    if not cands:
+        return
+    if not f["md5"]:
+        _gemit("{name}: на диске нет md5 — докачку не проверить, качаю заново", name=name)
+        return
+    # Продолжаем от самого заполненного кандидата: несколько `.partial` — остатки разных запусков.
+    scored = [(contiguous_prefix(c), c) for c in cands]
+    prefix, best = max(scored, key=lambda t: t[0])
+    off = max(0, min(prefix - MARGIN, f["size"]))
+    if off == 0:
+        _gemit("{name}: недокачанный кусок пустой — качаю заново", name=name)
+        return
+    with open(best, "r+b") as fh:
+        fh.truncate(off)                     # хвост за границей MARGIN могли записать не до конца
+    if off < f["size"]:
+        _gemit("докачиваю {name}: есть {done} из {total}", name=name,
+               done=size_text(off), total=size_text(f["size"]))
+        with open(best, "ab") as fh:
+            rc = _run_rclone(resume_cat_cmd(remote, url, f["remote"], off), _gemit, _gstat,
+                             stdout_to=fh)
+        if _gd_cancelled():
+            return                           # «Стоп»: .partial остаётся верным началом, не удаляем
+        if rc != 0:
+            _gemit("{name}: докачка оборвалась — продолжу при следующем скачивании", name=name)
+            return
+    with GDLOCK:
+        GDJOB["cur"] = "сверяю md5"
+    if os.path.getsize(best) != f["size"] or md5_file(best) != f["md5"]:
+        os.remove(best)
+        _gemit("{name}: докачка не сошлась по md5 — качаю заново", name=name)
+        return
+    os.replace(best, final)
+    if f["mtime"] is not None:
+        # Дата как на диске: rclone copy сравнит размер и дату и пропустит файл.
+        os.utime(final, (f["mtime"], f["mtime"]))
+    for other in cands:
+        if other == best:
+            continue
+        try:
+            os.remove(other)
+        except OSError:  # чужой мусор rclone, не критично: остался лежать — не помеха скачиванию
+            pass
+    _gemit("{name} докачан, md5 сошёлся", name=name)
+
+
+def _download_job(steps: list[tuple[list[str], tuple[str, dict[str, Any]] | None]], url: str,
+                  resume: ResumePlan | None = None) -> None:
     """Скачивание: команды rclone по очереди, в одном потоке.
 
     steps — (команда, подпись папки). Обычное скачивание — одна команда без подписи;
@@ -168,6 +291,12 @@ def _download_job(steps: list[tuple[list[str], tuple[str, dict[str, Any]] | None
     ok = False
     try:
         _gemit(f"качаю {url}")
+        # Недокачанное докачиваем до основного скачивания: rclone copy сам `.partial` не продолжает.
+        if resume is not None and not _gd_cancelled():
+            _resume_all(resume, url)
+            # Сброс прогресса от докачки: иначе статус висит на её последних значениях весь этап копирования.
+            with GDLOCK:
+                GDJOB.update({k: GDFRESH[k] for k in _PROGRESS_FIELDS})
         codes: list[int] = []
         for i, (cmd, label) in enumerate(steps, 1):
             if _gd_cancelled():
@@ -213,8 +342,12 @@ def _download_job(steps: list[tuple[list[str], tuple[str, dict[str, Any]] | None
                          failed=(not ok) and not cancelled)
 
 
-def _map_steps(remote: str, url: str, raw_map: Any) -> list[tuple[list[str], tuple[str, dict[str, Any]] | None]]:
+def _map_steps(remote: str, url: str, raw_map: Any) -> tuple[
+        list[tuple[list[str], tuple[str, dict[str, Any]] | None]], list[ResumeSpec]]:
     """Раскладка из запроса → команды rclone, по порядку.
+
+    Возвращает пару: шаги и по одному ResumeSpec на каждый ДОБАВЛЕННЫЙ шаг (пропущенные
+    «не качать» в оба списка не попадают) — по ним докачка ищет `.partial` в каждой папке.
 
     Элемент {dir, dest}: dir — имя подпапки ссылки, "" — файлы самой ссылки.
     Элемент {files, prefix, dest}: группа файлов корня (см. `core/rclone.root_groups`);
@@ -226,6 +359,7 @@ def _map_steps(remote: str, url: str, raw_map: Any) -> list[tuple[list[str], tup
         raise ReelsiError(umsg("gdrive_map_bad", "Раскладка по папкам задана неверно: {err}",
                                err="ждали список"))
     steps: list[tuple[list[str], tuple[str, dict[str, Any]] | None]] = []
+    specs: list[ResumeSpec] = []
     try:
         for el in raw_map:
             if not isinstance(el, dict):
@@ -246,6 +380,7 @@ def _map_steps(remote: str, url: str, raw_map: Any) -> list[tuple[list[str], tup
                 cmd = rclone_cmd(remote, url, to, root_only=True, files=files)
                 label = (("файлы «{prefix}…» → {dest}", {"prefix": prefix, "dest": to}) if prefix
                          else ("прочие файлы корня → {dest}", {"dest": to}))
+                spec_el: ResumeSpec = {"sub": None, "root_only": True, "files": files, "dest": to}
             else:
                 name = el.get("dir")
                 if not isinstance(name, str):
@@ -255,15 +390,17 @@ def _map_steps(remote: str, url: str, raw_map: Any) -> list[tuple[list[str], tup
                 cmd = rclone_cmd(remote, url, to, sub=name or None, root_only=not name)
                 label = (("папка «{dir}» → {dest}", {"dir": name, "dest": to}) if name
                          else ("файлы корня ссылки → {dest}", {"dest": to}))
+                spec_el = {"sub": name or None, "root_only": not name, "files": None, "dest": to}
             os.makedirs(to, exist_ok=True)
             steps.append((cmd, label))
+            specs.append(spec_el)
     except ValueError as e:
         raise ReelsiError(umsg("gdrive_map_bad", "Раскладка по папкам задана неверно: {err}",
                                err=str(e)))
     if not steps:
         raise ReelsiError(umsg("gdrive_map_bad", "Раскладка по папкам задана неверно: {err}",
                                err="ни одна папка не выбрана"))
-    return steps
+    return steps, specs
 
 
 @bp.route("/api/gdrive_download", methods=["POST"])
@@ -297,10 +434,16 @@ def api_gdrive_download() -> Response:
                 raise ReelsiError(umsg("no_dest", f"Не получается создать папку загрузки: {dest}",
                                       path=dest))
             steps: list[tuple[list[str], tuple[str, dict[str, Any]] | None]]
+            specs: list[ResumeSpec]
             if raw_map is None:
                 steps = [(rclone_cmd(remote, url, dest), None)]
+                specs = [{"sub": None, "root_only": False, "files": None, "dest": dest}]
             else:
-                steps = _map_steps(remote, url, raw_map)
+                steps, specs = _map_steps(remote, url, raw_map)
+            # Докачка — только для ссылки на папку: у ссылки на файл `rclone cat` не работает.
+            resume: ResumePlan | None = None
+            if spec["kind"] == "folder":
+                resume = {"remote": remote, "specs": specs}
         except OSError as e:
             raise ReelsiError(umsg("dest_error", f"{type(e).__name__}: {e}",
                                   err=f"{type(e).__name__}: {e}"))
@@ -308,7 +451,7 @@ def api_gdrive_download() -> Response:
             GDJOB.update(GDFRESH, running=True, done=False, failed=None, log=[], log_base=0,
                          url=url, started=int(time.time()), parts=len(steps))
         try:
-            threading.Thread(target=_download_job, args=(steps, url), daemon=True).start()
+            threading.Thread(target=_download_job, args=(steps, url, resume), daemon=True).start()
         except ReelsiError: raise
         except Exception:
             with GDLOCK:

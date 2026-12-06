@@ -617,7 +617,7 @@ def _extract_stub(calls: list[list[str]]):
     def fake_run(cmd, **kw):
         cmd = [str(c) for c in cmd]
         calls.append(cmd)
-        if cmd and cmd[0] == "ffmpeg":
+        if cmd and cmd[0] == "ffmpeg" and cmd[-1] != "-":   # «-» — замер громкости, файла нет
             _wav(cmd[-1])
         return SimpleNamespace(returncode=0, stdout="", stderr="")
     return fake_run

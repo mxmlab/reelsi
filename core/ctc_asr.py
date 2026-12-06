@@ -8,9 +8,8 @@
 `falign`/`gigaam_cut.align_full`) здесь НЕ нужен — тайминги родные, из тех же
 эмиссий, что и текст.
 
-Плюс к таймингам считаем ВЕРОЯТНОСТЬ слова — это то, на чём держится
-самопроверка стыков (`selfcheck`): слово, обрезанное катом, звучит огрызком и
-получает низкую вероятность. Берём МИНИМУМ softmax по буквам слова, а не
+Плюс к таймингам считаем ВЕРОЯТНОСТЬ слова: слово, обрезанное катом, звучит огрызком
+и получает низкую вероятность. Берём МИНИМУМ softmax по буквам слова, а не
 среднее: CTC самоуверен, у него почти все буквы ~1.0, и среднее размывает ту
 единственную покалеченную букву на срезе, ради которой всё и затевалось.
 
@@ -26,7 +25,7 @@
     python ctc_asr.py a.wav --model <hf-id> --out words.json
 """
 from __future__ import annotations
-import os, sys, json
+import os, sys, json, threading
 from typing import Any, Callable
 from core.app_meta import console_emit, wrap_emit
 from core.umsg import ReelsiError, cli_error
@@ -38,6 +37,10 @@ SEARCH = 4.0          # сек: в последних SEARCH сек окна и�
 TAIL = 0.10           # сек: не откусывать окончание слова (как в falign)
 
 _MODEL = None         # (model_id, device) -> (processor, model)
+# Замок загрузки: сервис моделей считает вызовы разом (слотами), и без него два вызова
+# с одной моделью читали бы веса дважды, а при разных моделях второй выгрузил бы первую
+# на полпути. Держим на время загрузки — `from_pretrained` идёт секунды и минуты.
+_LOAD_LOCK = threading.Lock()
 
 
 def get_model(model_id: str, device: str = "cuda") -> tuple[Any, Any, str]:
@@ -50,20 +53,27 @@ def get_model(model_id: str, device: str = "cuda") -> tuple[Any, Any, str]:
     if device == "cuda" and not torch.cuda.is_available():
         from core.device import pick_device
         device = pick_device()
-    if _MODEL is None or _MODEL[0] != (model_id, device):
-        release_model()
-        try:
-            proc = AutoProcessor.from_pretrained(model_id)
-        except ReelsiError: raise
-        except Exception:
-            # У части моделей в репозитории лежит процессор с языковой моделью
-            # (Wav2Vec2ProcessorWithLM) — он тянет pyctcdecode, которого у нас нет.
-            # Нам нужен только токенайзер под greedy-декод: берём обычный процессор
-            # (ровно так же поступает falign с этой же моделью).
-            proc = Wav2Vec2Processor.from_pretrained(model_id)
-        model = AutoModelForCTC.from_pretrained(model_id).to(device).eval()
-        _MODEL = ((model_id, device), proc, model)
-    return _MODEL[1], _MODEL[2], device
+    with _LOAD_LOCK:
+        if _MODEL is None or _MODEL[0] != (model_id, device):
+            release_model()
+            try:
+                proc = AutoProcessor.from_pretrained(model_id)
+            except ReelsiError: raise
+            except Exception:
+                # У части моделей в репозитории лежит процессор с языковой моделью
+                # (Wav2Vec2ProcessorWithLM) — он тянет pyctcdecode, которого у нас нет.
+                # Нам нужен только токенайзер под greedy-декод: берём обычный процессор
+                # (ровно так же поступает falign с этой же моделью).
+                proc = Wav2Vec2Processor.from_pretrained(model_id)
+            model = AutoModelForCTC.from_pretrained(model_id).to(device).eval()
+            _MODEL = ((model_id, device), proc, model)
+        return _MODEL[1], _MODEL[2], device
+
+
+def model_loaded(model_id: str) -> bool:
+    """Загружена ли сейчас эта CTC-модель в кэше `get_model` (для сервиса моделей: разовая
+    цена загрузки или нет). Устройство не сверяем: сервис держит одну модель за раз."""
+    return _MODEL is not None and _MODEL[0][0] == model_id
 
 
 def release_model() -> bool:

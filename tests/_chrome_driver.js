@@ -7,8 +7,11 @@
 // это настоящие события браузера, а не вызовы обработчиков):
 //   {op:"eval", js, name}          — выполнить JS на странице, значение пойдёт в results[name]
 //   {op:"wait", ms}                — пауза в реальном времени
+//   {op:"waitFor", js, ms}         — ждать, пока JS вернёт истину (потолок ms, по умолчанию 3000);
+//                                  не дождался — ошибка шага (тест падает, а не идёт дальше вслепую)
 //   {op:"mouse", type, sel, fx, fy, x, y, button, clickCount}
 //                                  — одно событие мыши (type: mouseMoved|mousePressed|mouseReleased)
+//   {op:"wheel", sel, fx, fy, dy}  — колесо мыши над элементом (mouseWheel, deltaY = dy)
 //   {op:"drag", sel, fx, fy, dx, dy, button, steps}
 //                                  — нажать в точке элемента, провести на (dx,dy), отпустить
 // Ответ: одна строка JSON {results, error?}. Процесс Chrome, который запустили, убивается по PID.
@@ -98,12 +101,21 @@ async function main() {
         if (st.name) out.results[st.name] = v;
       } else if (st.op === 'wait') {
         await sleep(st.ms);
+      } else if (st.op === 'waitFor') {
+        // Ожидание условия вместо паузы «на глаз»: анимации страницы (плавная прокрутка панели)
+        // идут разное время, и фиксированная пауза то хватает, то нет.
+        const limit = Date.now() + (st.ms || 3000);
+        while (!(await evalJs(st.js))) {
+          if (Date.now() > limit) throw new Error('waitFor: не дождался ' + st.js.slice(0, 160));
+          await sleep(20);
+        }
       } else if (st.op === 'mouse') {
         const [x, y] = st.sel ? await point(st.sel, st.fx, st.fy) : [st.x, st.y];
         await mouse(st.type, x, y, st.button || 'left', st.clickCount || 1);
       } else if (st.op === 'key') {
         // настоящая клавиша (Input.dispatchKeyEvent): key, code, vk — как у браузерного ввода
         const down = { type: 'keyDown', key: st.key, code: st.code || st.key, windowsVirtualKeyCode: st.vk || 0 };
+        if (st.mod) down.modifiers = st.mod;          // битовая маска CDP: Shift = 8
         if (st.key === 'Enter') down.text = '\r';
         await send('Input.dispatchKeyEvent', down);
         await send('Input.dispatchKeyEvent', Object.assign({}, down, { type: 'keyUp', text: undefined }));
@@ -114,6 +126,11 @@ async function main() {
         const v = await evalJs(st.js);
         if (!v) throw new Error('mouseAt: JS вернул пусто');
         await mouse(st.type, v[0], v[1], st.button || 'none', st.clickCount || 0);
+      } else if (st.op === 'wheel') {
+        // колесо мыши над элементом (Input.dispatchMouseEvent mouseWheel): настоящая прокрутка
+        // браузера, снап прокрутки срабатывает так же, как при живом колесе
+        const [x, y] = await point(st.sel, st.fx == null ? 0.5 : st.fx, st.fy == null ? 0.5 : st.fy);
+        await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: st.dy, modifiers: 0 });
       } else if (st.op === 'drag') {
         const [x0, y0] = await point(st.sel, st.fx, st.fy);
         const x1 = x0 + st.dx, y1 = y0 + st.dy;

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1080">
+<title>fx cal</title>
+<style>
+html,body{margin:0;padding:0;background:#808080;overflow:hidden;}
+#stage{position:relative;width:1080px;height:1920px;background:rgb(128,128,128);overflow:hidden;}
+#sq{position:absolute;background:#ffffff;}
+#tx{position:absolute;white-space:nowrap;font-family:"Bebas Neue";font-weight:700;
+    color:#ffffff;line-height:1;transform:translate(-50%,-50%);}
+</style>
+</head>
+<body>
+<div id="stage"><div id="sq" style="display:none"></div><div id="tx" style="display:none">ТЕСТ</div></div>
+<script>
+// Функции — ВЫРЕЗАННЫЕ из static/app/85-inserts-view.js (их вставляет shoot.py),
+// а не копии: одна дверь перевода на всё превью, так же как у интро и субтитров.
+/*@FUNCS@*/
+</script>
+<script>
+// Параметры варианта (кладёт shoot.py из grid.json). Поля:
+//   layer — "square" | "text" | "none"; k — пиксели на пиксель кадра (масштаб слоя);
+//   shadow — {op255, dir, dist, soft, color} или null; blur_css — строка filter, например
+//   "blur(3.20px)" или ""; glow — {thr, rad, int} или null.
+var V = /*@VARIANT@*/null;
+(function () {
+    var stage = document.getElementById('stage');
+    var sq = document.getElementById('sq');
+    var tx = document.getElementById('tx');
+    if (V.layer === 'square') {
+        var s = V.k;                       // масштаб слоя = множитель кадра превью
+        var side = 300 * s;
+        sq.style.display = 'block';
+        sq.style.width = side + 'px';
+        sq.style.height = side + 'px';
+        sq.style.left = (540 - side / 2) + 'px';
+        sq.style.top = (960 - side / 2) + 'px';
+        // Тень ДО блюра (как в ipvSpanFilter): ту же строку кладёт в dataset ipvIntro.
+        sq.dataset.shadowCss = (V.shadow) ? aeShadowCss(V.shadow, s) : '';
+        ipvSpanFilter(sq, V.blur_css || '');
+    } else if (V.layer === 'text') {
+        tx.style.display = 'block';
+        tx.style.left = '540px';
+        tx.style.top = '960px';
+        tx.style.fontSize = '140px';
+        var halos = (V.glow) ? aeGlowCss(V.glow, '#ffffff', 1, false) : [];
+        tx.style.textShadow = halos.length ? halos.join(',') : 'none';
+    }
+    stage.dataset.ready = '1';
+})();
+</script>
+</body>
+</html>

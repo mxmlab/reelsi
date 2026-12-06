@@ -559,45 +559,26 @@ def test_draft_proxy_key_tracks_source_and_geometry(tmp_path):
 
 def test_asr_engines_contract(client):
     """Реестр движков — общий источник истины для селекторов UI. Ключи должны быть
-    у КАЖДОГО движка (фронт группирует по lang и фильтрует по selfcheck), а
+    у КАЖДОГО движка (фронт группирует по lang), а
     пользовательские CTC-модели из asr_engines.json — доезжать до списка."""
     d = client.get("/api/asr_engines").get_json()
     eng = d["engines"]
     assert {"whisper:large-v3", "gigaam", "omni"} <= {e["id"] for e in eng}
     for e in eng:
-        assert {"id", "label", "lang", "kind", "prob", "subs", "selfcheck"} <= set(e)
+        assert {"id", "label", "lang", "kind", "prob", "subs"} <= set(e)
     ctc = [e for e in eng if e["id"].startswith("ctc:")]
     assert ctc and all(e.get("model") for e in ctc)     # без model движок не запустить
-    omni = next(e for e in eng if e["id"] == "omni")
-    assert not omni["selfcheck"]                        # фразовые тайминги стыки не проверяют
-
-
-def test_selfcheck_engine_aliases_and_straddle():
-    """Старое значение селектора («large-v3») = размер Whisper, а не имя движка.
-    И: рез, проходящий ПОСЕРЕДИНЕ слова, обязан находиться по исходной
-    транскрипции — на этом держится самопроверка для CTC-движков."""
-    from core import selfcheck
-    assert selfcheck._norm_engine("large-v3") == "whisper:large-v3"
-    assert selfcheck._norm_engine(None) == "whisper:large-v3"
-    assert selfcheck._norm_engine("ctc:en") == "ctc:en"
-    ref = [{"w": "раз", "start": 0.0, "end": 0.5},
-           {"w": "купили", "start": 0.6, "end": 1.4},
-           {"w": "два", "start": 2.0, "end": 2.4}]
-    keep = [(0.0, 1.0), (2.0, 2.4)]                     # 1.0 — внутри «купили»
-    bad = selfcheck.analyze_straddle(ref, keep)
-    assert [(b["junction"], b["side"], b["w"]) for b in bad] == [(0, "end", "купили")]
-    assert not selfcheck.analyze_straddle(ref, [(0.0, 1.6), (2.0, 2.4)])   # рез в паузе
 
 
 def test_gigaam_heads_and_widen():
-    """Головы GigaAM: CTC-и — для нарезки/самопроверки, RNN-T — только субтитры
+    """Головы GigaAM: CTC-и — для нарезки, RNN-T — только субтитры
     (эмиссия токена ≠ границы звучания). И `_widen` растягивает 0.04с-слова
     RNN-T до читаемых, не наезжая на соседей."""
     from core import asr_backends as ab
     heads = {e["id"]: e for e in ab.engines() if e.get("gigaam")}
-    assert heads["gigaam"]["gigaam"] == "v3_ctc" and heads["gigaam"]["selfcheck"]
-    assert not heads["gigaam:v3_rnnt"]["selfcheck"]
-    assert not heads["gigaam:v3_e2e_rnnt"]["selfcheck"]
+    assert heads["gigaam"]["gigaam"] == "v3_ctc" and heads["gigaam"]["cut"]
+    assert not heads["gigaam:v3_rnnt"]["cut"]
+    assert not heads["gigaam:v3_e2e_rnnt"]["cut"]
     assert all(h["subs"] for h in heads.values())
     w = ab._widen([{"w": "если", "start": 6.72, "end": 6.76},
                    {"w": "вы", "start": 7.04, "end": 7.08},
@@ -607,13 +588,13 @@ def test_gigaam_heads_and_widen():
 
 
 def test_whisper_cpp_engines_contract():
-    """whisper.cpp-движки: без пословной вероятности — в самопроверку стыков не
-    пускать (как RNN-T-головы GigaAM), но в субтитры — да, и язык multi."""
+    """whisper.cpp-движки: без пословной вероятности — в нарезку не пускаем
+    (как RNN-T-головы GigaAM), но в субтитры — да, и язык multi."""
     from core import asr_backends as ab
     cpp = {e["id"]: e for e in ab.engines() if e["kind"] == "whisper_cpp"}
     assert {"whisper.cpp:large-v3", "whisper.cpp:medium",
             "whisper.cpp:small"} == set(cpp)
-    assert all(e["subs"] and not e["selfcheck"] and not e["prob"] for e in cpp.values())
+    assert all(e["subs"] and not e["cut"] and not e["prob"] for e in cpp.values())
     assert all(e["lang"] == "multi" for e in cpp.values())
 
 

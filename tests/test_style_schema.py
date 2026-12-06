@@ -303,8 +303,18 @@ def test_unique_ids_and_valid_convs():
         if c:
             assert c in VALID_CONVS, f"Недопустимый conv {c!r} у поля {node.get('key')}"
         if "show_if" in node:
-            skey = node["show_if"].get("key")
-            assert skey in styles.BASE, f"show_if.key={skey!r} поля {node.get('key')} отсутствует в BASE"
+            # show_if бывает составной (any/all, вложенные): каждый ключ в нём — из BASE
+            for skey in _show_if_keys(node["show_if"]):
+                assert skey in styles.BASE, f"show_if.key={skey!r} поля {node.get('key')} отсутствует в BASE"
+
+
+def _show_if_keys(cond):
+    """Все ключи условия показа, включая вложенные any/all."""
+    if "any" in cond or "all" in cond:
+        for sub in cond.get("any", []) + cond.get("all", []):
+            yield from _show_if_keys(sub)
+    elif "key" in cond:
+        yield cond["key"]
 
 
 def test_api_style_schema_matches_schema(client):

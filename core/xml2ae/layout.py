@@ -135,7 +135,8 @@ def _ins_card(media: str | None, style: str, mw: Any, mh: Any, sc: Any, comp_w: 
     card_h = (INS_CARD_H if style == "cam1" else INS_CARD_H_CAM2) * px_k
     s = min(card_w / vis_w, card_h / vis_h) * (float(sc or 100) / 100)
     vis_w = max(20, min(float(comp_w), vis_w * (float(mw or 100) / 100)))
-    vis_h = max(20, min(photo_h, float(comp_h), vis_h * (float(mh or 100) / 100)))
+    # потолок — край фото, кадр не режет: прекомп в .jsx высотой с фото (PH), маска до его края
+    vis_h = max(20, min(photo_h, vis_h * (float(mh or 100) / 100)))
     return {"w": _r(vis_w * s, 2), "h": _r(vis_h * s, 2),
             "pw": _r(comp_w * s, 2), "ph": _r(photo_h * s, 2)}
 
@@ -285,6 +286,24 @@ def css_blur_px(amt: Any) -> float:
         return round(float(amt) / AE_BLUR_PER_SIGMA, 2)
     except (TypeError, ValueError):
         return 0.0
+
+
+def box_blur_css_px(radius: Any, iterations: Any = 3) -> float:
+    """Box Blur AE -> сигма CSS ``blur()``: σ = sqrt(iterations·r·(r+1)/3).
+
+    Box Blur — не гаусс: AE повторяет прямоугольное размытие ``iterations`` раз, и
+    сигма такой свёртки считается по формуле выше (а не делением на 4.2, как у Gaussian
+    Blur). Итерации в .jsx не задаются, поэтому по умолчанию — значение AE 3 [КАЛИБРОВКА: подтвердить рендером AE].
+    План отдаёт число готовым, превью умножает его на k кадра. Ноль и мусор — 0.0.
+    """
+    try:
+        r = float(radius)
+        n = float(iterations)
+    except (TypeError, ValueError):
+        return 0.0
+    if r <= 0 or n <= 0:
+        return 0.0
+    return round(math.sqrt(n * r * (r + 1) / 3.0), 2)
 
 
 # ---- Кегль жёлтого слова: множитель относительно базового (ручка hl_size_k) ------

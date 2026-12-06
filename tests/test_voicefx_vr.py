@@ -95,7 +95,8 @@ def _fake_subprocess(calls, src_seconds=1.0, dn_seconds=0.97):
         calls.append(cmd)
         program = os.path.basename(cmd[0]).lower()
         if "ffmpeg" in program:
-            _write_wav(cmd[-1], src_seconds)
+            if cmd[-1] != "-":             # «-» — вывод в никуда (замер громкости), файла нет
+                _write_wav(cmd[-1], src_seconds)
         elif "deep-filter" in program:
             out_dir = cmd[cmd.index("-o") + 1]
             os.makedirs(out_dir, exist_ok=True)
@@ -565,7 +566,7 @@ def test_render_cached_no_vst_returns_denoise_track(tmp_path, monkeypatch, cam1)
     monkeypatch.setenv("REELSI_DEEP_FILTER", str(denoiser))
 
     fx = {"denoise": {"on": True, "engine": "deepfilter", "atten_db": 40},
-          "vst": [{"path": "C:/p.vst3", "on": False}]}
+          "vst": [{"path": "C:/p.vst3", "on": False}], "auto": False}
     result = voicefx.render_cached(cam1, fx)
 
     norm = voicefx.normalize_fx(fx)

@@ -20,7 +20,7 @@ import pytest
 from flask import Flask
 
 import api
-from core import aicut, insertlib, model_service, ort_gpu, rembg_run
+from core import aicut, model_service, ort_gpu, rembg_run
 from core.umsg import ReelsiError, umsg
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -138,7 +138,7 @@ class _Finder:
 
 
 def _no_service_remove(img, model):
-    """Заглушка сервиса моделей: его нет — `insertlib.remove_bg` снимает фон сам."""
+    """Заглушка сервиса моделей: его нет — `insertlib.remove_bg` отдаёт `ReelsiError`, модель здесь не грузится."""
     raise model_service.ServiceUnavailable("тест: сервиса моделей нет")
 
 
@@ -150,10 +150,6 @@ def traced(monkeypatch):
     for n in names:
         monkeypatch.delitem(sys.modules, n, raising=False)
     monkeypatch.setattr(sys, "meta_path", [_Finder(events)] + sys.meta_path)
-    monkeypatch.setattr(insertlib, "_RB_SESSION", None)
-    monkeypatch.setattr(insertlib, "_RB_SESSION_NAME", None)
-    monkeypatch.setattr(insertlib, "_RB_SESSION_GPU", False)
-    monkeypatch.setattr(insertlib, "_RB_IDLE_TIMER", None)
     monkeypatch.setattr(rembg_run, "_CUDA_DLLS_DONE", True)
     # Устройство — процессор: VRAM не меряем, onnxruntime тянем только там, где он нужен.
     monkeypatch.setenv("REELSI_MODEL_SERVICE_DEVICE", "cpu")
@@ -350,21 +346,13 @@ def test_start_runs_in_background_and_logs_pip_output(ort, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# 4. insertlib: путь ставится до импорта onnxruntime и rembg
+# 4. onnxruntime: путь ставится до импорта (rembg здесь не грузится: фон снимает сервис)
 # --------------------------------------------------------------------------- #
 def test_providers_activate_before_onnxruntime_import(traced, monkeypatch):
     monkeypatch.setattr(ort_gpu, "activate", lambda: traced.append("activate") or False)
     with pytest.raises(ReelsiError):              # rembg-заглушка сессию не открывает: важен только порядок
         rembg_run.open_session("u2net", True, None)
     assert traced[:2] == ["activate", "onnxruntime"]
-
-
-def test_remove_bg_activate_before_rembg_import(traced, monkeypatch):
-    monkeypatch.setattr(ort_gpu, "activate", lambda: traced.append("activate") or False)
-    with pytest.raises(ReelsiError):
-        insertlib.remove_bg(b"\x89PNG-not-really", trim=False, emit=lambda *a, **k: None)
-    # rembg сам тянет onnxruntime: путь должен встать раньше обоих импортов
-    assert traced[:2] == ["activate", "rembg"]
 
 
 # --------------------------------------------------------------------------- #

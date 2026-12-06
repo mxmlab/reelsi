@@ -171,17 +171,26 @@ def test_mask_key_follows_source_mtime(tmp_path):
 # очистка _tmp: превью-прокси — кэш, а не мусор
 # --------------------------------------------------------------------------- #
 def _mk_tmp(root):
-    """<root>/_tmp с прокси и обычным хламом черновика."""
+    """<root>/_tmp с прокси (с паспортами — живые, как их собирает сборщик) и обычным хламом черновика."""
     from core import draftrender
     t = draftrender.tmp_dir(str(root))
+    src = os.path.join(str(root), "cam.mp4")
+    with open(src, "wb") as f:
+        f.write(b"\0" * 1024)
     for name, size in (("pv_abc123.mp4", 3000), ("pv_def456.mp4", 2000),
                        ("01.draft_filters.txt", 100), ("01.draft.ass", 50)):
         with open(os.path.join(t, name), "wb") as f:
             f.write(b"\0" * size)
+        if name.startswith("pv_"):
+            draftrender._write_passport(os.path.join(t, name), src)
     os.makedirs(os.path.join(t, "sub"), exist_ok=True)
     with open(os.path.join(t, "sub", "junk.bin"), "wb") as f:
         f.write(b"\0" * 10)
     return t
+
+
+def _passports_bytes(t):
+    return sum(os.path.getsize(os.path.join(t, f)) for f in os.listdir(t) if f.endswith(".src.json"))
 
 
 def test_clean_tmp_keeps_preview_proxies_by_default(tmp_path):
@@ -206,16 +215,21 @@ def test_clean_tmp_drops_proxies_when_asked(tmp_path):
     """Явная уборка кнопкой сносит и прокси — место бывает нужно прямо сейчас."""
     from core import draftrender
     t = _mk_tmp(tmp_path)
+    pp = _passports_bytes(t)
     freed = draftrender.clean_tmp(str(tmp_path), emit=lambda *a: None, proxies=True)
     assert not os.path.exists(t), "_tmp должен уйти целиком"
-    assert freed == 5160
+    assert freed == 5160 + pp, "паспорта прокси тоже входят в освобождённое"
 
 
-def test_proxy_size_counts_only_proxies(tmp_path):
-    """Размер прокси считается отдельно — кнопка очистки показывает цену вопроса."""
+def test_classify_живые_прокси_считаются_отдельно(tmp_path):
+    """Живые прокси — отдельная группа: кнопка показывает, сколько места займёт явная уборка."""
     from core import draftrender
-    _mk_tmp(tmp_path)
-    assert draftrender.proxy_size(str(tmp_path)) == 5000
+    t = _mk_tmp(tmp_path)
+    pp = _passports_bytes(t)
+    cls = draftrender.classify_tmp(str(tmp_path))
+    assert cls["live"]["bytes"] == 5000 + pp
+    assert cls["orphan"]["bytes"] == 0
+    assert cls["other"]["bytes"] == 160
 
 
 # --------------------------------------------------------------------------- #
@@ -282,30 +296,3 @@ def test_display_dims_is_cached(tmp_path, monkeypatch):
     assert draftrender._display_dims(src) == (2160, 3840, True)
     assert draftrender._display_dims(src) == (2160, 3840, True)
     assert len(calls) == 1, "ffprobe вызван повторно — кэш не работает"
-
-def test_omni_cache_requires_matching_intervals(tmp_path):
-    """.omni.json переиспользуется ТОЛЬКО когда совпадает с роликом: та же длина И те
-    же интервалы. Битый JSON, чужой файл с тем же числом интервалов и другой сдвиг
-    не должны подставиться молча (аудит 2026-08-13: чужой транскрипт после VAD)."""
-    import json
-    from core import omni_cut
-    omf = str(tmp_path / "cut.omni.json")
-    intervals = [(1.0, 3.0), (4.0, 7.0)]
-    good = [{"start": 1.0, "end": 3.0, "text": "один"},
-            {"start": 4.0, "end": 7.0, "text": "два"}]
-    json.dump(good, open(omf, "w", encoding="utf-8"))
-    assert omni_cut._load_omni_cache(omf, intervals) == good
-
-    # битый JSON — как после краха в момент записи: читаемо? нет, перегенерируем
-    open(omf, "w", encoding="utf-8").write("{битый")
-    assert omni_cut._load_omni_cache(omf, intervals) is None
-
-    # чужой ролик с тем же ЧИСЛОМ интервалов, но другим таймингом — не берём
-    json.dump([{"start": 100.0, "end": 102.0, "text": "чуж"},
-               {"start": 103.0, "end": 106.0, "text": "ой"}],
-              open(omf, "w", encoding="utf-8"))
-    assert omni_cut._load_omni_cache(omf, intervals) is None
-
-    # другой длины — тоже мимо
-    json.dump([good[0]], open(omf, "w", encoding="utf-8"))
-    assert omni_cut._load_omni_cache(omf, intervals) is None

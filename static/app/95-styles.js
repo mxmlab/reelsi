@@ -464,8 +464,10 @@ function vstTitle(p){return (p&&(p.title||p.name))||((p&&p.path||'').replace(/^.
 // (voiceFxLive) и на разметку (voiceFxOn); второй копии быть не должно.
 function voiceFxLive(fx){
   const f=(fx&&typeof fx==='object')?fx:{},dn=(f.denoise&&typeof f.denoise==='object')?f.denoise:{};
-  return !!(dn.on||(Array.isArray(f.vst)&&f.vst.some(v=>v&&v.on!==false)));}
+  // Автозвук включён по умолчанию у всех: поля нет — включён; выключен только явным false.
+  return !!(f.auto!==false||dn.on||(Array.isArray(f.vst)&&f.vst.some(v=>v&&v.on!==false)));}
 function voiceFxOn(host){
+  const au=vfxEl(host,'auto');if(au&&au.checked)return true;
   const dn=vfxEl(host,'dn_on');if(dn&&dn.checked)return true;
   return Array.from(host.querySelectorAll('[data-vfx="vst_on"]')).some(c=>c.checked);}
 // ЖИВОЙ ХОСТ клипа — этим живёт звук превью, и только пока открыто окно плагина. Окно
@@ -568,7 +570,12 @@ function voiceFxRender(host,fx,opts){
   // включённая обработка работает везде и весь, и второго решения у неё нет.
   // Списки (движок, плагины, «куда играть») — по ширине содержимого, а не на всю
   // панель: растянутый на полэкрана выпадающий список читается хуже строки под ним.
-  let h='<div class="setrow" style="margin-bottom:10px">'
+  // Автозвук — первой строкой: проверяет звук клипа и лечит брак (Sidon), паузы и громкость — всегда.
+  let h='<div class="setrow" style="margin-bottom:8px">'
+    +'<label class="chk" style="flex:0 0 auto" data-t="'
+    +esc(t('Сначала проверяет звук клипа. Брак (запись перегружена, звук плохой) — восстанавливает голос моделью Sidon; в любом случае приглушает шум в паузах и выравнивает громкость. Хороший звук не портит: только громкость. Модели работают в сервисе моделей на видеокарте. Включено у всех по умолчанию; снимай, только если обработка мешает.'))+'">'
+    +'<input type="checkbox" data-vfx="auto"'+(f.auto!==false?' checked':'')+' onchange="pvVoiceTune(voiceFxHost(this))"> '+t('Улучшать звук (авто)')+'</label></div>'
+    +'<div class="setrow" style="margin-bottom:10px">'
     +'<label data-t="'+esc(t('Громкость голоса спикера'))+'">'+t('Громкость')+'</label>'
     +'<span style="display:flex;gap:12px;align-items:center;flex:1;min-width:0">'
     // Ни id, ни «спикер открытого клипа»: ползунок знает своего спикера через панель
@@ -636,17 +643,20 @@ function voiceFxRender(host,fx,opts){
 function voiceFxRead(host){
   if(!host||host.dataset.vfxmode!=='panel')return null;
   const on=!!(vfxEl(host,'dn_on')||{}).checked;
+  const auto=!!(vfxEl(host,'auto')||{}).checked;
   const vst=Array.from(host.querySelectorAll('[data-vst]')).filter(r=>r.dataset.path).map(r=>({
     path:r.dataset.path,name:r.dataset.name||'',state:r.dataset.state||'',
     on:!!(r.querySelector('[data-vfx="vst_on"]')||{}).checked}));
-  if(!on&&!vst.length)return null;
+  // Автозвук по умолчанию включён: «ничего не настроено» — галка стоит и больше нет ничего.
+  // Снятую галку пишем явно (auto:false), иначе она вернулась бы при следующем чтении.
+  if(!on&&!vst.length&&auto)return null;
   const eng=vfxEngineSel(host);
   const strength=voiceFxStrength(host);
   const other=voiceFxOther(host,eng);
   return {denoise:{on:on,engine:eng,
       atten_db:(eng==='deepfilter'?strength:other),
       mix:(eng==='deepfilter'?other:strength)},
-    vst:vst};}
+    vst:vst,...(auto?{}:{auto:false})};}
 // Число ползунка силы (0..100; мусор — 0: «силы нет» переживается, а NaN уехал бы
 // в профиль и зажался бы там дефолтом уже без объяснения откуда).
 function voiceFxStrength(host){
@@ -1180,11 +1190,14 @@ async function vstFxEdit(el){
 // Панель «Голос» превью нарезки: единственное место, где обработка голоса
 // настраивается. Спикер — ТЕГ КЛИПА (job.speaker), как у LUT и рамки: у клипа без
 // тега профиля нет, и крутить нечего (значения живут только в профиле).
-function pvVoicePanel(){
+async function pvVoicePanel(){
   const host=$('pvvoice');if(!host)return;
   const c=(typeof ED!=='undefined'&&ED.xml&&typeof clipByXml==='function')?clipByXml(ED.xml):null;
   const key=clipSpeaker(c);
   VOICEFXSPK=key;
+  // Профиль берём С ДИСКА: копия страницы могла отстать — автозвук при нарезке выключает
+  // шумодав в профиле сам, и панель со старой копией снова включила бы его при правке.
+  if(key){await speakerRefresh(key);if(VOICEFXSPK!==key)return;}
   const prof=key?(SPEAKERS[key]||null):null;
   const lbl=$('pvvoicespk');if(lbl)lbl.textContent=prof?(prof.label||key):'';
   vtStop(ED);   // новый клип — прежняя дорожка обработанного голоса не наша

@@ -156,33 +156,114 @@ async function setStepReasoning(sel){
   AICFG.reasoning_effective=d.reasoning_effective||AICFG.reasoning_effective;
   fillStepReasoning();cutSummary();markupSummary();
   toast(t('ум · ')+(step==='cut'?t('нарезка'):step)+': '+level);}
-// «Модель» шага: селекты <select data-prof="cut|yellow|inserts|intro">. Профиль
-// (какая МОДЕЛЬ думает) выбирается ОТДЕЛЬНО на каждый шаг — сервер хранит в
-// ai_config.step_profiles, пусто = общий active (см. aicut.step_profile).
-function fillStepProfiles(){if(!AICFG)return;
-  const sp=AICFG.step_profiles||{}, names=Object.keys(AICFG.profiles||{});
-  document.querySelectorAll('[data-prof]').forEach(sel=>{
-    const step=sel.dataset.prof, cur=sp[step]||AICFG.active;
-    sel.innerHTML=names.map(n=>'<option'+(n===cur?' selected':'')+'>'+esc(n)+'</option>').join('');
-    sel.value=cur;});}
-async function setStepProfile(sel){
-  const step=sel.dataset.prof, name=sel.value;
-  // Сервер недоступен — молча терять смену модели шага нельзя (селект показал бы
-  // новое, сервер хранил бы старое): тост и возврат контрола к сохранённому.
+// «Модель» шага: пара контролов <select data-conn="STEP"> (подключение) + <input
+// data-model="STEP"> с <datalist> (модель из списка провайдера). Сервер отдаёт
+// step_models — подключение и модель профиля шага; выбор пары заводит профиль сам
+// (действие set_step_model), чужие профили он не трогает.
+const STEP_MODEL_CACHE={};   // подключение -> [модели] после ответа провайдера (кэш на сессию)
+const STEP_MODEL_PENDING={}; // подключение -> промис, пока список едет
+function fillStepModels(){if(!AICFG)return;
+  document.querySelectorAll('[data-conn]').forEach(sel=>stepModelRow(sel.dataset.conn));}
+// Одна функция на все шаги: подключение, модель и подпись под строкой — из AICFG.
+// Список моделей здесь НЕ грузим: он грузится при фокусе поля модели (stepModelFocus).
+function stepModelRow(step){if(!AICFG)return;
+  const sm=(AICFG.step_models||{})[step]||{connection:null,model:''};
+  const cs=document.querySelector('[data-conn="'+step+'"]');
+  const ms=document.querySelector('[data-model="'+step+'"]');
+  if(cs){
+    const names=Object.keys(connsOf()), cur=sm.connection||'';
+    let html=cur?'':'<option value="">'+esc(t('— выбери подключение —'))+'</option>';
+    // подключение профиля удалено/переименовано: показываем имя как есть, без тихой подмены
+    if(cur&&names.indexOf(cur)<0)html+='<option value="'+esc(cur)+'">'+esc(cur)+'</option>';
+    html+=names.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join('');
+    cs.innerHTML=html;cs.value=cur;}
+  // поле модели не перетираем, пока в него печатают
+  if(ms&&document.activeElement!==ms)ms.value=sm.model||'';
+  stepModelDatalist(step);
+  stepModelHint(step);}
+// Подсказки поля модели — из кэша подключения. Звук-шаг: только модели с аудиовходом
+// (audio_in !== false: про неизвестное каталог молчит, его не скрываем).
+function stepModelDatalist(step){
+  const cs=document.querySelector('[data-conn="'+step+'"]'), dl=$('dl_model_'+step);
+  if(!dl)return;
+  const models=STEP_MODEL_CACHE[cs?cs.value:'']||[];
+  dl.innerHTML=models.filter(m=>step!=='cut_audio'||((MODEL_CAPS[m.toLowerCase()]||{}).audio_in!==false))
+    .map(m=>'<option value="'+esc(m)+'"></option>').join('');}
+// Подпись под моделью: цена, звук, размышления — по каталогу. Нет данных — подписи нет.
+function stepModelHint(step){
+  const el=$('model_hint_'+step), ms=document.querySelector('[data-model="'+step+'"]');
+  if(!el||!ms)return;
+  const m=(ms.value||'').trim(), cap=MODEL_CAPS[m.toLowerCase()]||{}, parts=[];
+  if(m&&cap.cost&&cap.cost.input!=null)
+    parts.push(t('вход {i} / выход {o} за 1M',{i:'$'+cap.cost.input,o:'$'+(cap.cost.output!=null?cap.cost.output:'?')}));
+  if(m&&cap.audio_in===true)parts.push(t('слышит звук'));
+  if(m&&cap.reasoning===true)parts.push(t('умеет думать'));
+  if(m&&step==='cut_audio'&&cap.audio_in===false)parts.push(t('эта модель не слышит звук — для пути «звук» не подойдёт'));
+  el.textContent=parts.join(' · ');el.style.display=parts.length?'':'none';}
+// Список моделей подключения: один запрос на подключение за сессию страницы.
+// step (необязательно) — поле модели этого шага: пока список едет, в нём placeholder
+// «загрузка списка…», иначе выглядит как поломка (запрос занимает секунды).
+// quick: каталог из кэша, без обхода картинок и видео — шаговый выбор не ждёт их.
+async function stepModelLoad(conn,step){
+  if(!conn)return [];
+  if(STEP_MODEL_CACHE[conn])return STEP_MODEL_CACHE[conn];
+  const ms=step?document.querySelector('[data-model="'+step+'"]'):null;
+  if(ms)ms.placeholder=t('загрузка списка…');
+  if(!STEP_MODEL_PENDING[conn])STEP_MODEL_PENDING[conn]=(async()=>{
+    try{
+      const d=await (await fetch('/api/ai_models',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({connection:conn,quick:true})})).json();
+      if(d.error){toast('⚠ '+errText(d));return null;}
+      MODEL_CAPS=Object.assign(MODEL_CAPS||{},d.caps||{});
+      MODEL_EFFORTS=Object.assign(MODEL_EFFORTS||{},d.efforts||{});
+      MODEL_DEFAULTS=Object.assign(MODEL_DEFAULTS||{},d.default_enabled||{});
+      STEP_MODEL_CACHE[conn]=(d.models||[]).slice();
+      return STEP_MODEL_CACHE[conn];
+    }catch(e){toast(t('Сервер не ответил: ')+e);return null;}
+    finally{delete STEP_MODEL_PENDING[conn];}
+  })();
+  try{return (await STEP_MODEL_PENDING[conn])||[];}
+  finally{if(ms)ms.placeholder='';}}
+async function stepModelFocus(inp){
+  const step=inp.dataset.model, cs=document.querySelector('[data-conn="'+step+'"]');
+  const conn=cs?cs.value:'';
+  if(conn&&!STEP_MODEL_CACHE[conn])await stepModelLoad(conn,step);
+  stepModelDatalist(step);stepModelHint(step);}
+// Смена подключения: список нового подключения; если модель уже выбрана — сохраняем пару.
+// Без модели только показываем список: сохранится, когда выберут модель.
+async function stepConnChange(sel){
+  const step=sel.dataset.conn, conn=sel.value;
+  const ms=document.querySelector('[data-model="'+step+'"]');
+  const model=((ms&&ms.value)||'').trim();
+  if(!conn){stepModelRow(step);return;}
+  await stepModelLoad(conn,step);
+  if(model)await stepModelSave(step,conn,model);
+  else stepModelRow(step);}
+// Выбор модели (из списка или Enter): пара подключение + модель уходит на сервер.
+async function stepModelChange(inp){
+  const step=inp.dataset.model, model=(inp.value||'').trim();
+  const cs=document.querySelector('[data-conn="'+step+'"]'), conn=cs?cs.value:'';
+  if(!conn){toast(t('Сначала выбери подключение'));stepModelRow(step);return;}
+  if(!model){stepModelRow(step);return;}
+  await stepModelSave(step,conn,model);}
+async function stepModelSave(step,conn,model){
+  // Сервер недоступен — молча терять выбор модели нельзя: тост и возврат к сохранённому.
   let d;
   try{d=await (await fetch('/api/ai_config',{method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({action:'set_step_profile',step,name})})).json();}
-  catch(e){toast(t('Сервер не ответил: ')+e);fillStepProfiles();fillStepReasoning();return;}
-  if(d.error){toast('⚠ '+errText(d));fillStepProfiles();fillStepReasoning();return;}
+    body:JSON.stringify({action:'set_step_model',step,connection:conn,model})})).json();}
+  catch(e){toast(t('Сервер не ответил: ')+e);stepModelRow(step);return;}
+  if(d.error){toast('⚠ '+errText(d));stepModelRow(step);return;}
+  applyAICfg(d);
   AICFG.step_profiles=d.step_profiles||AICFG.step_profiles;
+  AICFG.step_models=d.step_models||AICFG.step_models;
   AICFG.reasoning_effective=d.reasoning_effective||AICFG.reasoning_effective;
-  // Уровни «Ум» строятся по модели НОВОГО профиля шага — без перерисовки селект
-  // показывал уровни прежней модели (у неё их могло не быть вовсе, и он был бы
-  // disabled), пока не закроешь и не откроешь настройки заново. Соседняя
-  // setStepReasoning делает так же — здесь вызов был пропущен.
-  fillStepProfiles();fillStepReasoning();cutSummary();markupSummary();
-  toast(t('модель · ')+(step==='cut'?t('нарезка'):step)+': '+name);}
+  // Уровни «Ум» строятся по модели НОВОГО профиля шага (иначе селект показывал бы
+  // уровни прежней модели до переоткрытия настроек).
+  // Смена модели шага (особенно cut_audio) меняет эффективный путь нарезки: applyAICfg его
+  // уже взял из ответа, строки пути перерисовываем.
+  stepModelRow(step);fillCutPath();fillStepReasoning();cutSummary();markupSummary();
+  toast(t('модель · ')+(step==='cut'?t('нарезка'):step)+': '+model);}
 // «Роликов одновременно»: поля на вкладках «Нарезка» (conc_cut) и «Разметка»
 // (conc_markup). В поле — ТОЛЬКО своё переопределение шага: пусто = «как в профиле
 // модели» (умолчание), а placeholder — итоговое число из AICFG.step_concurrency,
@@ -207,7 +288,33 @@ function fillModelDevice(){if(!AICFG)return;
   fillModelSlots();}
 function fillModelSlots(){const el=$('modelslots');if(!el)return;
   el.textContent=(MODELCAP&&MODELCAP.slots)?t('на этой машине модели: ')+modelDeviceLabel(MODELCAP.device)
-    +t(', слотов ')+MODELCAP.slots:'';}
+    +t(', слотов ')+MODELCAP.slots:'';
+  // Замеры потребителей — в «!»-тултипе подписи, а не в видимом тексте (правило №2 DESIGN.md).
+  const ti=$('modelslotsi');
+  if(ti){ti.dataset.t=MODELCAP?modelCapTip():'';ti.style.display=MODELCAP?'':'none';}}
+// Имена потребителей сервиса для строк замеров (ключи — как в `resources`/`model_service`).
+// Прочие ключи (например, `vad`, `squim`) показываем как есть.
+const MODEL_CONSUMER_NAMES={rvm:'рото (RVM)',rvm_head:'трек головы',emo:'эмоции',ced:'вздохи',
+  sidon:'восстановление голоса',embed:'база вставок',falign:'выравнивание',ae_build:'сборка After Effects',
+  ae_render:'рендер After Effects',roformer:'шумодав RoFormer',omni:'Omni',whisper_cpp:'whisper.cpp'};
+const MODEL_CONSUMER_PREFIXES=[['asr:','распознавание (GigaAM)'],['rembg:','снятие фона'],['whisper:','Whisper'],
+  ['ctc:','CTC'],['gigaam_subs:','субтитры GigaAM']];
+function modelConsumerName(k){
+  if(MODEL_CONSUMER_NAMES[k])return t(MODEL_CONSUMER_NAMES[k]);
+  for(const [p,n] of MODEL_CONSUMER_PREFIXES)if(k.startsWith(p))return t(n);
+  return k;}
+// Строки «!»-тултипа: по строке на потребителя (поток, память и видеопамять — округлены до 10 МБ),
+// без замера — «ещё не замерено»; последняя строка — откуда цифры и что они обновляются.
+function modelCapTip(){
+  const cons=(MODELCAP&&MODELCAP.consumers)||{};
+  const mb=v=>Math.round((v||0)/10)*10;
+  const lines=Object.keys(cons).map(k=>{
+    const c=cons[k]||{}, name=modelConsumerName(k);
+    if(!c.n)return name+': '+t('ещё не замерено');
+    return name+': '+t('потоков ')+c.limit+t(', память ~')+mb(c.cost_ram)+t(' МБ, видеопамять ~')+mb(c.cost_vram)+t(' МБ');
+  });
+  lines.push(t('Замерено на этой машине; обновляется с каждым запуском'));
+  return lines.join('\n');}
 async function loadModelCap(){try{
     const d=await (await fetch('/api/model_cap')).json();
     MODELCAP=d&&d.ok?d:null;
@@ -226,6 +333,59 @@ async function setModelDevice(value){
   // число, то есть врала бы ровно в тот момент, когда на неё и смотрят.
   await loadModelCap();
   toast(t('модели: ')+modelDeviceLabel(value));}
+// «Прогонов решения» (⚙ → «Нарезка»): сколько прогонов решения голосуют большинством.
+// Машинная настройка, как «Где считать модели»: пишется в ai_config через set_cut_votes.
+// Выбор «Кастома» (строка под «Ступенями нарезки») показывает то же число в пункте «как в настройках».
+function fillCutVotes(){if(!AICFG)return;
+  const v=(AICFG.cut_votes===2||AICFG.cut_votes===3)?AICFG.cut_votes:1;   // битое/чужое — один прогон
+  const sel=$('cut_votes');if(sel)sel.value=String(v);
+  const cus=$('cut_votes_custom');
+  if(cus&&cus.options.length)cus.options[0].text=t('как в настройках')+' ('+v+')';}
+async function setCutVotes(value){
+  let d;
+  try{d=await (await fetch('/api/ai_config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action:'set_cut_votes',value})})).json();}
+  catch(e){toast(t('Сервер не ответил: ')+e);fillCutVotes();return;}
+  if(d.error){toast('⚠ '+errText(d));fillCutVotes();return;}
+  AICFG.cut_votes=(d.cut_votes!=null)?d.cut_votes:(Number(value)||1);
+  fillCutVotes();
+  toast(t('прогонов решения: ')+AICFG.cut_votes);}
+// «Слушать звук при решении» (⚙ → «Нарезка»): метки звука к фразам для решения модели.
+// Машинная настройка, как «Прогонов решения»: пишется в ai_config через set_cut_audio_tags.
+function fillCutAudioTags(){if(!AICFG)return;
+  const cb=$('cut_audio_tags');if(cb)cb.checked=(AICFG.cut_audio_tags!==false);}
+async function setCutAudioTags(on){
+  let d;
+  try{d=await (await fetch('/api/ai_config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action:'set_cut_audio_tags',value:!!on})})).json();}
+  catch(e){toast(t('Сервер не ответил: ')+e);fillCutAudioTags();return;}
+  if(d.error){toast('⚠ '+errText(d));fillCutAudioTags();return;}
+  AICFG.cut_audio_tags=(d.cut_audio_tags!=null)?d.cut_audio_tags:!!on;
+  fillCutAudioTags();
+  toast(AICFG.cut_audio_tags?t('звук при решении: вкл'):t('звук при решении: выкл'));}
+// Путь решения нарезки («text» | «audio»). Пишется в ai_config через set_cut_path. Селект —
+// НАСТРОЕННЫЙ путь (умолчание сервера — «звук»), строки текстового пути и метки звука — по
+// ЭФФЕКТИВНОМУ: «звук» по умолчанию с неслышащей моделью идёт текстом, и тогда видны оба
+// набора — где выбрать слышащую модель и чем нарезка идёт сейчас.
+function fillCutPath(){if(!AICFG)return;
+  const audio=(AICFG.cut_path!=='text');
+  const eff=AICFG.cut_path_effective||(audio?'audio':'text');
+  const sel=$('cut_path');if(sel)sel.value=audio?'audio':'text';
+  const show=(id,on)=>{const el=$(id);if(el)el.style.display=on?'':'none';};
+  const textEff=(eff==='text');
+  show('cut_row_text_prof',textEff);show('cut_row_text_reas',textEff);show('cut_row_tags',textEff);
+  show('cut_row_audio_prof',audio);show('cut_row_audio_reas',audio);}
+async function setCutPath(val){
+  let d;
+  try{d=await (await fetch('/api/ai_config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action:'set_cut_path',value:val})})).json();}
+  catch(e){toast(t('Сервер не ответил: ')+e);fillCutPath();return;}
+  if(d.error){toast('⚠ '+errText(d));fillCutPath();return;}
+  AICFG.cut_path=(d.cut_path!=null)?d.cut_path:val;
+  // Эффективный путь — от сервера: явный выбор меняет и его (явный «звук» идёт звуком всегда).
+  AICFG.cut_path_effective=(d.cut_path_effective!=null)?d.cut_path_effective:AICFG.cut_path;
+  fillCutPath();fillStepReasoning();cutSummary();
+  toast(AICFG.cut_path==='audio'?t('путь решения: звук'):t('путь решения: текст'));}
 // Сколько роликов шаг гонит СРАЗУ (сохраняется в ai_config.step_concurrency_override).
 // Разметка — это ТРИ шага (жёлтые, вставки и ИИ-интро): одно число пишем в каждый, иначе
 // половина разметки шла бы по своему числу, а половина — по профилю. Пусто — снять своё число.
@@ -343,9 +503,7 @@ function fillPodcastLang(){
 // Своей копии списка ступеней в JS нет — единственный источник правды cutstages.py.
 let CUT_STAGES_META=null;
 let CUT_DEFAULTS={};
-let CUT_THRESH_DEFAULTS={};
 let CUT_STAGES={};
-let CUT_THRESHOLDS={};
 let ASR_HOLD_TIMER=null;
 
 async function loadCutStages(){
@@ -355,12 +513,8 @@ async function loadCutStages(){
     if(d&&d.stages){
       CUT_STAGES_META=d.stages;
       CUT_DEFAULTS=d.defaults||{};
-      CUT_THRESH_DEFAULTS=d.threshold_defaults||d.thresholds||{};
       if(!Object.keys(CUT_STAGES).length){
         CUT_STAGES=Object.assign({},CUT_DEFAULTS);
-      }
-      if(!Object.keys(CUT_THRESHOLDS).length){
-        CUT_THRESHOLDS=Object.assign({},CUT_THRESH_DEFAULTS);
       }
       renderCutStagesUI();
       cutSummary();
@@ -374,11 +528,12 @@ function renderCutStagesUI(){
   const listEl=$('cut_stages_list');
   if(!listEl||!CUT_STAGES_META)return;
 
+  // Старое сохранённое «loud» (пауза по громкости, ветку убрали) показываем как «speech» —
+  // тот же перевод, что в cutstages.normalize. Иначе ни один переключатель паузы не выбран.
+  if(CUT_STAGES&&CUT_STAGES.pauses==='loud')CUT_STAGES.pauses='speech';
   const pausesVal=(CUT_STAGES&&CUT_STAGES.pauses)||(CUT_DEFAULTS&&CUT_DEFAULTS.pauses)||'speech';
-  const branch=(pausesVal==='loud')?'vad':'gigaam';
 
-  const needsAsr=CUT_STAGES_META.some(s=>s.key!=='asr'&&s.needs&&s.needs.includes('asr')
-    &&s.branches&&s.branches.includes(branch)&&CUT_STAGES[s.key]);
+  const needsAsr=CUT_STAGES_META.some(s=>s.key!=='asr'&&s.needs&&s.needs.includes('asr')&&CUT_STAGES[s.key]);
   const asrVal=(pausesVal==='speech')||needsAsr;
 
   if(!listEl.children.length){
@@ -398,7 +553,6 @@ function renderCutStagesUI(){
           +'<div class="seg" id="stage_seg_pauses">'
           +'<label><input type="radio" name="stage_pauses" value="off" onchange="setStagePauses(this.value)"> '+t('не резать')+'</label>'
           +'<label><input type="radio" name="stage_pauses" value="speech" onchange="setStagePauses(this.value)"> '+t('по речи')+'</label>'
-          +'<label><input type="radio" name="stage_pauses" value="loud" onchange="setStagePauses(this.value)"> '+t('по громкости')+'</label>'
           +'</div>';
       }else if(k==='asr'){
         row.innerHTML='<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">'
@@ -420,7 +574,6 @@ function renderCutStagesUI(){
   CUT_STAGES_META.forEach(s=>{
     if(s.panel===false)return;
     const k=s.key;
-    const inBranch=s.branches&&s.branches.includes(branch);
     const row=$('stage_row_'+k);
 
     if(k==='pauses'){
@@ -432,34 +585,34 @@ function renderCutStagesUI(){
       const chk=$('stage_chk_asr');
       if(chk){
         chk.checked=asrVal;
-        chk.disabled=!inBranch;
         chk.onclick=onAsrClick;
       }
     }else{
       const chk=$('stage_chk_'+k);
       if(chk){
-        chk.disabled=!inBranch;
         const curVal=(CUT_STAGES[k]!==undefined)?CUT_STAGES[k]:s.default;
-        chk.checked=!!curVal;
+        // Заменённая ступень: галка снята и неактивна, «!» говорит, кем заменена. Сохранённое значение
+        // не трогаем: выключил заменяющую — галка снова покажет прежнее.
+        const by=replacedBy(k);
+        chk.checked=by?false:!!curVal;
+        chk.disabled=!!by;
+        const info=row&&row.querySelector('.i');
+        if(info)info.dataset.t=by?t('заменена ступенью «{name}»',{name:t(by.label)}):t(s.hint);
       }
     }
-    if(row)row.style.opacity=inBranch?'1':'0.4';
   });
+}
 
-  const vadBox=$('vad_thresholds_box');
-  if(vadBox){
-    vadBox.style.display=(branch==='vad')?'flex':'none';
-    const vt=$('vad_thresh'),vms=$('vad_min_silence'),vp=$('vad_pad');
-    const th=Object.assign({},CUT_THRESH_DEFAULTS,CUT_THRESHOLDS);
-    if(vt&&th.vad_thresh!==undefined)vt.value=th.vad_thresh;
-    if(vms&&th.min_silence!==undefined)vms.value=th.min_silence;
-    if(vp&&th.pad!==undefined)vp.value=th.pad;
-  }
+// Ступень, которая заменяет `k` (поле replaces в данных /api/cutstages), если она включена. Правило —
+// из данных сервера, своей копии в JS нет.
+function replacedBy(k){
+  if(!CUT_STAGES_META)return null;
+  return CUT_STAGES_META.find(m=>m.replaces&&m.replaces.includes(k)&&
+    ((CUT_STAGES[m.key]!==undefined)?CUT_STAGES[m.key]:m.default))||null;
 }
 
 function onAsrClick(e){
   const pausesVal=(CUT_STAGES&&CUT_STAGES.pauses)||(CUT_DEFAULTS&&CUT_DEFAULTS.pauses)||'speech';
-  const branch=(pausesVal==='loud')?'vad':'gigaam';
 
   const holders=[];
   if(pausesVal==='speech'){
@@ -467,7 +620,7 @@ function onAsrClick(e){
   }
   if(CUT_STAGES_META){
     CUT_STAGES_META.forEach(s=>{
-      if(s.key!=='asr'&&s.needs&&s.needs.includes('asr')&&s.branches&&s.branches.includes(branch)&&CUT_STAGES[s.key]){
+      if(s.key!=='asr'&&s.needs&&s.needs.includes('asr')&&CUT_STAGES[s.key]){
         holders.push({key:s.key,label:t(s.label).toLowerCase()});
       }
     });
@@ -535,13 +688,6 @@ function setStageValue(key,val){
   cutSummary();
 }
 
-function setVadThreshold(key,val){
-  const num=parseFloat(val);
-  if(!isNaN(num)){
-    CUT_THRESHOLDS[key]=num;
-    saveState();
-  }
-}
 // ================= блоки страницы нарезки (⚙ → «Нарезка» → «Страница нарезки») =================
 // Вид страницы, а не настройка машины: живёт в stateObj (ключ page), не в ai_config.
 // Отсутствующее поле = блок показан: старое состояние не должно прятать гугл-диск и подкаст.
@@ -565,7 +711,7 @@ function setPageBlock(key,on){
   saveState();
 }
 function fillAIProfileSelects(){if(!AICFG)return;
-  fillStepReasoning();fillStepProfiles();fillStepConcurrency();fillModelDevice();fillCutAsr();fillCutTextAsr();
+  fillStepReasoning();fillStepModels();fillStepConcurrency();fillModelDevice();fillCutVotes();fillCutAudioTags();fillCutPath();fillCutAsr();fillCutTextAsr();
   fillPodcastAsr();fillPodcastLang();
   const om=$('omniprofile');
   if(om){const cur=AICFG.active_omni||'__local__';
@@ -726,17 +872,24 @@ function aiSetTab(tab){
   // загрузку настроек: проба кодеков это микро-энкод, и платить за неё должен только
   // тот, кто открыл вкладку с этим выбором.
   if(tab==='tools')loadVideoEncoders();
-  // Сводка корзины (⚙ → «Нарезка») — сухой прогон на каждом заходе, чтобы цифра не врала
-  if(tab==='cut')trashCountLoad();
+  // Сводка корзины (⚙ → «Инструменты») — сухой прогон на каждом заходе, чтобы цифра не врала.
+  // Корзина переехала из «Нарезки» сюда вместе с очисткой.
+  if(tab==='tools')trashCountLoad();
 }
 // Короткая сводка «что сейчас выбрано» прямо на странице — настройки уехали в ⚙,
 // и без неё было не видно, какой моделью считается нарезка/разметка.
 function stepProf(step){return ((AICFG&&AICFG.step_profiles)||{})[step]||(AICFG&&AICFG.active)||'—';}
-function cutSummary(){const el=$('cutsum');if(!el||!AICFG)return;
+// Сводка уехала из строки под полями в подсказку кнопки «ИИ-нарезка» (data-t): строки на
+// шаге 1 не видно, а «что выбрано» нужно при наведении на запуск.
+function cutSummary(){const el=$('runai');if(!el||!AICFG)return;
   // Тот же эффективный уровень, что и в селекте «Ум»: сервер понижает невалидный
   // для модели (medium -> low у deepseek-v4-flash), и сводка обязана показывать
   // именно итог, а не хранимое — иначе снова «показываем одно, шлём другое».
-  const lv=((AICFG.reasoning_effective||{}).cut)||((AICFG.reasoning_steps||{}).cut)||'off';
+  // Путь «звук» — сводка про модель и ум шага cut_audio (тот, что реально решает нарезку).
+  // Путь — ЭФФЕКТИВНЫЙ: «звук» по умолчанию с неслышащей моделью идёт текстом (показываем то, что шлём).
+  const audioPath=(AICFG.cut_path_effective==='audio');
+  const cs=audioPath?'cut_audio':'cut';
+  const lv=((AICFG.reasoning_effective||{})[cs])||((AICFG.reasoning_steps||{})[cs])||'off';
   const cutAsr=(AICFG&&AICFG.active_cut_asr)||'gigaam';
   const cutL=engLabel(cutAsr);
   const txt=(AICFG&&AICFG.active_cut_text_asr)||'';
@@ -747,24 +900,18 @@ function cutSummary(){const el=$('cutsum');if(!el||!AICFG)return;
   let offStr='';
   if(CUT_STAGES_META){
     const pausesVal=(CUT_STAGES&&CUT_STAGES.pauses)||(CUT_DEFAULTS&&CUT_DEFAULTS.pauses)||'speech';
-    const branch=(pausesVal==='loud')?'vad':'gigaam';
     const offList=[];
     if(pausesVal==='off')offList.push(t('паузы'));
     CUT_STAGES_META.forEach(s=>{
-      if(s.key!=='pauses'&&s.key!=='asr'&&s.key!=='draft'&&s.branches&&s.branches.includes(branch)){
+      if(s.key!=='pauses'&&s.key!=='asr'&&s.key!=='draft'){
         const v=(CUT_STAGES[s.key]!==undefined)?CUT_STAGES[s.key]:s.default;
         if(!v)offList.push(t(s.label).toLowerCase());
       }
     });
-    if(branch==='vad'){
-      offStr=t(' · VAD (по громкости)');
-      if(offList.length)offStr+=t(' · выкл: ')+offList.join(', ');
-    }else if(offList.length){
-      offStr+=t(' · выкл: ')+offList.join(', ');
-    }
+    if(offList.length)offStr+=t(' · выкл: ')+offList.join(', ');
   }
 
-  el.textContent=t('ИИ: ')+stepProf('cut')+t(' · ум: ')+lv+t(' · движок: ')+cutL
+  el.dataset.t=t('ИИ: ')+stepProf(cs)+t(' · ум: ')+lv+(audioPath?t(' · звук'):'')+t(' · движок: ')+cutL
     +(txt?t(' + текст: ')+engLabel(txt):'')
     +offStr
     +(sp?(t(' · спикер: ')+(sp.label||'')
@@ -1160,6 +1307,9 @@ async function openAISettings(tab){
   if(!AICFG){toast(t('Сервер не ответил — /api/ai_config'));return;}
   loadCutStages();
   renderCutStagesUI();
+  // сверху — первое подключение (или новое, если их ещё нет), снизу — активный профиль
+  const firstConn=Object.keys(connsOf())[0];
+  if(firstConn)connPick(firstConn);else connNew();
   aiSetPick(AICFG.active in AICFG.profiles?AICFG.active:Object.keys(AICFG.profiles)[0]);
   aiSetTab(tab||'models');   // со страницы приходим сразу на её вкладку
   loadTerms();               // словарь и списки цензуры живут на сервере (файлами рядом
@@ -1195,22 +1345,122 @@ function aiSetList(){AISNAMES=Object.keys(AICFG.profiles);
       +(n===AICFG.active?'<span class="dot">●</span>':'')+'<span class="nm">'+esc(n)+'</span></div>').join('')
     +'<div class="aisItem" style="color:var(--mut)" tabindex="0" role="button" onclick="aiSetNew()">'
       +'<span class="nm">'+esc(t('＋ Новый профиль'))+'</span></div>';}
-function aiSyncKeyType(val){
-  const el=$('ais_key');
-  if(!el)return;
-  el.type=(typeof val==='string'&&val.startsWith('env:'))?'text':'password';
-}
-// ---- «Подключения»: снимок полей формы -------------------------------------------
-// Подвал показывает, есть ли несохранённые правки, а «Отмена» возвращает поля к
-// СОХРАНЁННОМУ профилю. Снимок берётся там же, где поля заполняются из профиля
-// (aiSetPick/aiSetNew) и после успешного сохранения. Сравнивать с AICFG нельзя:
-// сервер отдаёт ключ маской, и «поле не трогали» обязано считаться «не менял».
-let CONNSNAP=null;
-function connForm(){return {name:val('ais_name').trim(),provider:$('ais_provider').value,
-  base_url:val('ais_url').trim(),api_key:$('ais_key').value,headers_text:val('ais_headers'),
+// ---- Подключения (ключ один раз) и профили (модель) ------------------------------
+// Слева два списка: подключения (провайдер, адрес, ключ) и профили (подключение + модель).
+// Справа две формы: СВЕРХУ подключение (старые поля provider/url/key/headers — их ids
+// и функции прежние), ниже профиль (подключение из списка + модель). У каждой формы свой
+// снимок полей и свой признак несохранённых правок: правка одной не мажет другую.
+let CONNSEL=null;   // имя выбранного подключения (null — новое)
+let CONNNAMES=[];   // порядок имён подключений для onclick по индексу
+let CONNSNAP=null;  // снимок полей формы подключения (см. connSnap)
+let CONNPROF_SNAP=null; // снимок полей формы профиля
+function connsOf(){return (AICFG&&AICFG.connections)||{};}
+// Ответ действия /api/ai_config -> состояние страницы. Одно место вместо копий по функциям.
+function applyAICfg(d){
+  AICFG.active=d.active;AICFG.profiles=d.profiles;AICFG.connections=d.connections||AICFG.connections;
+  // step_models — подключение и модель каждого шага: переименование подключения и
+  // смена профиля меняют их, без этого строки шагов показывали бы старое имя.
+  AICFG.step_models=d.step_models||AICFG.step_models;
+  AICFG.active_omni=d.active_omni;AICFG.active_image=d.active_image;AICFG.image_rembg=d.image_rembg;
+  AICFG.rembg_model=d.rembg_model;AICFG.glitch_glow=d.glitch_glow;AICFG.ae_build_workers=d.ae_build_workers;
+  // Эффективный путь нарезки зависит от модели шага cut_audio: смена профиля или подключения
+  // может его переключить, поэтому берём из каждого ответа сервера.
+  if(d.cut_path_effective!=null)AICFG.cut_path_effective=d.cut_path_effective;}
+// Провайдер профиля — от его подключения: адреса и ключа сам профиль не несёт.
+function profProv(){const c=connsOf()[val('ais_conn')];return (c&&c.provider)||'lmstudio';}
+function connStatus(msg,cls){const el=$('conn_status');if(!el)return;el.className=cls||'muted';el.textContent=msg||'';}
+function connListRender(){
+  const conns=connsOf();CONNNAMES=Object.keys(conns);
+  $('connList').innerHTML=CONNNAMES.map((n,i)=>{
+    const c=conns[n]||{};
+    const pl=((AICFG.presets||{})[c.provider]||{}).label||c.provider||'';
+    return '<div class="aisItem'+(n===CONNSEL?' on':'')+'" tabindex="0" role="button" onclick="connPick(CONNNAMES['+i+'])" data-t="'+esc(n)+'" title="'+esc(n)+'">'
+      +'<span class="nm">'+esc(n)+'</span><span class="muted connsub">'+esc(pl)+(c.api_key?' · '+esc(c.api_key):'')+'</span></div>';}).join('')
+    +'<div class="aisItem" style="color:var(--mut)" tabindex="0" role="button" onclick="connNew()">'
+      +'<span class="nm">'+esc(t('＋ Новое подключение'))+'</span></div>';}
+// Выбор в списке подключений: поля формы подключения — из сохранённого
+function connPick(name){CONNSEL=name;const c=connsOf()[name]||{};
+  $('conn_name').value=name||'';
+  $('ais_provider').value=c.provider||'lmstudio';
+  $('ais_url').value=c.base_url||'';
+  $('ais_key').value=c.api_key||'';       // сервер отдаёт маску •••…; не тронешь — не изменится
+  aiSyncKeyType(c.api_key);
+  const hdrs=c.headers||{};
+  $('ais_headers').value=(typeof hdrs==='object'&&!Array.isArray(hdrs))
+    ?Object.entries(hdrs).map(([k,v])=>k+': '+v).join('\n'):'';
+  $('conn_del').style.display='';
+  const kw=$('ais_key_warn');
+  if(kw){
+    if(c.key_env_ok===false){
+      kw.textContent=t('переменная окружения {n} не задана',{n:(c.api_key||'').replace(/^env:/,'').trim()});
+      kw.style.display='';
+    }else{kw.textContent='';kw.style.display='none';}
+  }
+  aiSetUrlRow();connStatus('');connSecTestClear();connSnap();connListRender();}
+function connNew(){CONNSEL=null;
+  $('conn_name').value='';$('ais_provider').value='lmstudio';
+  $('ais_url').value=((AICFG.presets||{}).lmstudio||{}).base_url||'';
+  $('ais_key').value='';aiSyncKeyType('');
+  $('ais_headers').value='';
+  const kw=$('ais_key_warn');if(kw){kw.textContent='';kw.style.display='none';}
+  $('conn_del').style.display='none';
+  aiSetUrlRow();connStatus('');connSecTestClear();connSnap();connListRender();}
+// Поля формы подключения в том виде, в каком их принимает save_connection
+function connBody(){return {provider:$('ais_provider').value,base_url:val('ais_url').trim(),
+  api_key:$('ais_key').value,headers_text:val('ais_headers')};}
+function connSecForm(){return Object.assign({name:val('conn_name').trim()},connBody());}
+function connSnap(){CONNSNAP=JSON.stringify(connSecForm());connSnapDirtyUI();}
+function connSecDirty(){return CONNSNAP!=null&&JSON.stringify(connSecForm())!==CONNSNAP;}
+function connSnapDirtyUI(){const el=$('conn_dirty');if(!el)return;
+  el.textContent=connSecDirty()?t('есть несохранённые правки'):'';}
+// Результат «Проверить» у подключения гаснет, как только тронули поля
+function connSecTestClear(){const el=$('conn_res');if(el){el.textContent='';el.className='muted';}}
+function connSecTestShow(msg,cls){const el=$('conn_res');if(!el)return;el.className=cls||'muted';el.textContent=msg||'';}
+async function connSave(){
+  const name=val('conn_name').trim();if(!name){connStatus(t('⚠ дай имя подключению'),'err');return;}
+  const d=await (await fetch('/api/ai_config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action:'save_connection',name,old_name:CONNSEL,connection:connBody()})})).json();
+  if(d.error){connStatus('⚠ '+errText(d),'err');return;}
+  applyAICfg(d);fillProfConn();
+  connPick(name);connStatus(t('сохранено'),'ok');}
+async function connDelete(){if(!CONNSEL)return;
+  if(!await askConfirm(t('Удалить подключение «{n}»?',{n:CONNSEL})))return;
+  const d=await (await fetch('/api/ai_config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action:'delete_connection',name:CONNSEL})})).json();
+  if(d.error){connStatus('⚠ '+errText(d),'err');return;}
+  applyAICfg(d);fillProfConn();
+  const next=Object.keys(connsOf())[0];
+  if(next)connPick(next);else connNew();
+  connStatus(t('подключение удалено'),'ok');}
+function connCancel(){if(CONNSEL)connPick(CONNSEL);else connNew();connStatus(t('правки отменены'));}
+// «Проверить» подключения: список моделей по СОХРАНЁННОМУ подключению. Несохранённые
+// правки не проверяем — иначе ответ был бы про другие ключ и адрес.
+async function connCheck(){
+  if(!CONNSEL||connSecDirty()){connSecTestShow(t('сначала сохрани подключение'),'err');return;}
+  connSecTestShow(t('проверяю…'),'muted');
+  try{const d=await (await fetch('/api/ai_models',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({connection:CONNSEL})})).json();
+    if(d.error){connSecTestShow('✗ '+errText(d),'err');return;}
+    REASONING_IDS=new Set((d.reasoning_models||[]).map(x=>x.toLowerCase()));
+    MODEL_EFFORTS=d.efforts||{};
+    MODEL_DEFAULTS=d.default_enabled||{};
+    MODEL_CAPS=Object.assign(MODEL_CAPS||{},d.caps||{});
+    aiSetHints(d.models);aiSetModelInput();
+    connSecTestShow(t('ок, моделей {n}',{n:d.models.length}),'ok');}
+  catch(e){connSecTestShow('✗ '+e,'err');}}
+// ---- Профиль: подключение из списка + модель ------------------------------------
+// Селект подключения в профиле. Текущий выбор сохраняем, если такое подключение ещё есть.
+function fillProfConn(){const sel=$('ais_conn');if(!sel)return;
+  const cur=sel.value,names=Object.keys(connsOf());
+  sel.innerHTML='<option value="">'+esc(t('— выбери подключение —'))+'</option>'
+    +names.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join('');
+  sel.value=names.indexOf(cur)>=0?cur:'';}
+function aiSetConnChange(){aiSetHints();aiSetModelInput();}
+// Поля профиля для сравнения со снимком (ключ и адрес сюда не входят — они у подключения)
+function profFormSnap(){return {name:val('ais_name').trim(),connection:val('ais_conn'),
   model:val('ais_model').trim(),concurrency:val('ais_concurrency').trim()};}
-function connSnap(){CONNSNAP=JSON.stringify(connForm());connDirtyUI();}
-function connDirty(){return CONNSNAP!=null&&JSON.stringify(connForm())!==CONNSNAP;}
+function connDirty(){return CONNPROF_SNAP!=null&&JSON.stringify(profFormSnap())!==CONNPROF_SNAP;}
+function connSnapProf(){CONNPROF_SNAP=JSON.stringify(profFormSnap());connDirtyUI();}
 function connDirtyUI(){const el=$('connDirty');if(!el)return;
   el.textContent=connDirty()?t('есть несохранённые правки'):'';}
 // Результат «Проверить» гаснет, как только тронули поля: он про ту конфигурацию,
@@ -1218,17 +1468,18 @@ function connDirtyUI(){const el=$('connDirty');if(!el)return;
 function connTestClear(){const el=$('connTestRes');if(el){el.textContent='';el.className='muted';}}
 function connTestShow(msg,cls){const el=$('connTestRes');if(!el)return;
   el.className=cls||'muted';el.textContent=msg||'';}
-// Адрес спрашиваем только у «своего URL»: у остальных провайдеров он известен и
-// подставляется из пресета — на виду он только сбивал с толку.
-function aiSetUrlRow(){
-  const row=$('conn_url_row'),p=$('ais_provider');
-  if(row)row.style.display=(p&&p.value==='openai')?'':'none';}
 function _bindConnForm(){
   const box=$('connBody');
   if(!box||!box.addEventListener)return;
   const touched=()=>{connTestClear();connDirtyUI();};
   box.addEventListener('input',touched);
   box.addEventListener('change',touched);
+  const sec=$('connSec');
+  if(sec&&sec.addEventListener){
+    const secTouched=()=>{connSecTestClear();connSnapDirtyUI();};
+    sec.addEventListener('input',secTouched);
+    sec.addEventListener('change',secTouched);
+  }
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',_bindConnForm);
 else _bindConnForm();
@@ -1236,43 +1487,34 @@ function aiSetCancel(){if(AIEDIT)aiSetPick(AIEDIT);else aiSetNew();
   aiSetStatus(t('правки отменены'));}
 function aiSetPick(name){AIEDIT=name;const p=AICFG.profiles[name]||{};
   $('ais_name').value=name||'';
-  $('ais_provider').value=p.provider||'lmstudio';
-  $('ais_url').value=p.base_url||'';
-  $('ais_key').value=p.api_key||'';       // сервер отдаёт маску •••…; не тронешь — не изменится
-  aiSyncKeyType(p.api_key);
-  const hdrs=p.headers||{};
-  $('ais_headers').value=(typeof hdrs==='object'&&!Array.isArray(hdrs))
-    ?Object.entries(hdrs).map(([k,v])=>k+': '+v).join('\n')
-    :'';
+  fillProfConn();
+  $('ais_conn').value=p.connection||'';
   $('ais_model').value=p.model||'';
   $('ais_concurrency').value=p.concurrency!=null?p.concurrency:'';
   $('aisDel').style.display='';
   const cl=$('aisClone');if(cl)cl.style.display='';
   const ab=$('aisActive');if(ab)ab.style.display=(name&&AICFG&&name===AICFG.active)?'none':'';
-  const kw=$('ais_key_warn');
-  if(kw){
-    if(p.key_env_ok===false){
-      const envName=(p.api_key||'').replace(/^env:/,'').trim();
-      kw.textContent=t('переменная окружения {n} не задана',{n:envName});
-      kw.style.display='';
-    }else{
-      kw.textContent='';kw.style.display='none';
-    }
-  }
-  aiSetHints();aiSetModelInput();aiSetStatus('');aiSetList();aiSetUrlRow();connTestClear();connSnap();}
+  // Профиль старого формата: ключ и адрес у него свои, подключения нет — выбрать его надо
+  aiSetStatus(p.connection?'':t('старый формат — выбери подключение'),p.connection?'':'muted');
+  aiSetHints();aiSetModelInput();aiSetList();connListRender();connTestClear();connSnapProf();}
 function aiSetNew(){AIEDIT=null;
-  $('ais_name').value='';$('ais_provider').value='lmstudio';
-  $('ais_url').value=((AICFG.presets||{}).lmstudio||{}).base_url||'';
-  $('ais_key').value='';
-  aiSyncKeyType('');
-  $('ais_headers').value='';
+  $('ais_name').value='';
+  fillProfConn();
+  $('ais_conn').value=Object.keys(connsOf())[0]||'';
   $('ais_model').value='';
   $('ais_concurrency').value='';
-  const kw=$('ais_key_warn');if(kw){kw.textContent='';kw.style.display='none';}
   $('aisDel').style.display='none';
   const cl=$('aisClone');if(cl)cl.style.display='none';
   const ab=$('aisActive');if(ab)ab.style.display='none';
-  aiSetHints();aiSetModelInput();aiSetStatus('');aiSetList();aiSetUrlRow();connTestClear();connSnap();}
+  aiSetHints();aiSetModelInput();aiSetStatus('');aiSetList();connTestClear();connSnapProf();}
+function aiSetUrlRow(){
+  const row=$('conn_url_row'),p=$('ais_provider');
+  if(row)row.style.display=(p&&p.value==='openai')?'':'none';}
+function aiSyncKeyType(val){
+  const el=$('ais_key');
+  if(!el)return;
+  el.type=(typeof val==='string'&&val.startsWith('env:'))?'text':'password';
+}
 function aiClearMaskKeyOnUrlChange(){
   const k=$('ais_key');
   if(k&&(k.value||'').trim().startsWith('•••')){
@@ -1285,12 +1527,12 @@ function aiSetProv(){const pre=(AICFG.presets||{})[$('ais_provider').value]||{};
   $('ais_url').value=pre.base_url||'';    // автозаполнение по провайдеру, поле редактируемое
   aiClearMaskKeyOnUrlChange();
   aiSetUrlRow();
-  $('ais_model').value='';aiSetHints();aiSetModelInput();connDirtyUI();}
-function aiSetHints(models){const pre=(AICFG.presets||{})[$('ais_provider').value]||{};
+  connSnapDirtyUI();}
+function aiSetHints(models){const pre=(AICFG.presets||{})[profProv()]||{};
   let ms=models||pre.models||[];
   // OpenRouter без подтянутого списка: сразу покажем известные reasoning-модели,
   // чтобы юзер видел, какие модели умеют extended thinking, ещё до «Обновить список».
-  if(!ms.length && $('ais_provider').value==='openrouter' && AICFG.reasoning_examples){
+  if(!ms.length && profProv()==='openrouter' && AICFG.reasoning_examples){
     ms=AICFG.reasoning_examples.slice();
   }
   // Рядом с моделью — контекст, потолок вывода и цена: каталог
@@ -1312,21 +1554,21 @@ function aiSetHints(models){const pre=(AICFG.presets||{})[$('ais_provider').valu
     o.textContent=m+tag+(o.dataset.t?o.dataset.t:'');}
 }
 function aiSetStatus(msg,cls){const el=$('aisStatus');el.className=cls||'muted';el.textContent=msg||'';}
-function aiSetForm(){return {provider:$('ais_provider').value,base_url:val('ais_url').trim(),
-  api_key:$('ais_key').value,headers_text:val('ais_headers'),model:val('ais_model').trim(),
+function aiSetForm(){return {connection:val('ais_conn'),model:val('ais_model').trim(),
   concurrency:val('ais_concurrency').trim()};}
 async function aiSetSave(){
   const name=val('ais_name').trim();if(!name){aiSetStatus(t('⚠ дай имя профилю'),'err');return;}
+  if(!val('ais_conn')){aiSetStatus(t('⚠ выбери подключение'),'err');return;}
   const d=await (await fetch('/api/ai_config',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action:'save_profile',name,old_name:AIEDIT,profile:aiSetForm()})})).json();
   if(d.error){aiSetStatus('⚠ '+errText(d),'err');return;}
-  AICFG.active=d.active;AICFG.profiles=d.profiles;AICFG.active_omni=d.active_omni;AICFG.active_image=d.active_image;AICFG.image_rembg=d.image_rembg;AICFG.rembg_model=d.rembg_model;AICFG.glitch_glow=d.glitch_glow;AICFG.ae_build_workers=d.ae_build_workers;
+  applyAICfg(d);
   fillAIProfileSelects();aiSetPick(name);aiSetStatus(t('сохранено'),'ok');}
 async function aiSetMakeActive(){if(!AIEDIT)return;
   const d=await (await fetch('/api/ai_config',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action:'set_active',name:AIEDIT})})).json();
   if(d.error){aiSetStatus('⚠ '+errText(d),'err');return;}
-  AICFG.active=d.active;AICFG.profiles=d.profiles;AICFG.active_omni=d.active_omni;AICFG.active_image=d.active_image;AICFG.image_rembg=d.image_rembg;AICFG.rembg_model=d.rembg_model;AICFG.glitch_glow=d.glitch_glow;AICFG.ae_build_workers=d.ae_build_workers;
+  applyAICfg(d);
   fillAIProfileSelects();aiSetPick(AIEDIT);aiSetStatus(t('активный профиль: {n}',{n:AIEDIT}),'ok');}
 async function aiSetClone(){if(!AIEDIT)return;
   const baseName=AIEDIT;
@@ -1342,43 +1584,42 @@ async function aiSetClone(){if(!AIEDIT)return;
   const d=await (await fetch('/api/ai_config',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action:'clone_profile',name:baseName,new_name:newName})})).json();
   if(d.error){aiSetStatus('⚠ '+errText(d),'err');return;}
-  AICFG.active=d.active;AICFG.profiles=d.profiles;AICFG.active_omni=d.active_omni;AICFG.active_image=d.active_image;AICFG.image_rembg=d.image_rembg;AICFG.rembg_model=d.rembg_model;AICFG.glitch_glow=d.glitch_glow;AICFG.ae_build_workers=d.ae_build_workers;
+  applyAICfg(d);
   fillAIProfileSelects();aiSetPick(newName);aiSetStatus(t('профиль продублирован'),'ok');}
 async function aiSetDelete(){if(!AIEDIT)return;
   if(!await askConfirm(t('Удалить профиль «{n}»?',{n:AIEDIT})))return;
   const d=await (await fetch('/api/ai_config',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action:'delete_profile',name:AIEDIT})})).json();
   if(d.error){aiSetStatus('⚠ '+errText(d),'err');return;}
-  AICFG.active=d.active;AICFG.profiles=d.profiles;AICFG.active_omni=d.active_omni;AICFG.active_image=d.active_image;AICFG.image_rembg=d.image_rembg;AICFG.rembg_model=d.rembg_model;AICFG.glitch_glow=d.glitch_glow;AICFG.ae_build_workers=d.ae_build_workers;
+  applyAICfg(d);
   fillAIProfileSelects();aiSetPick(d.active);}
 // Результат проверки — РЯДОМ с кнопкой (#connTestRes), а не в подвале и не тостом:
-// он относится к кнопке, которую нажали, и читается там же. Живёт до первой правки
-// полей (см. _bindConnForm).
-async function aiSetTest(){connTestShow(t('проверяю…'),'muted');
+// он относится к кнопке, которую нажали, и читается там же. Проверяем профиль по его
+// подключению: ключ и адрес — сохранённые у подключения, модель — из формы.
+async function aiSetTest(){
+  if(!val('ais_conn')){connTestShow(t('⚠ выбери подключение'),'err');return;}
+  connTestShow(t('проверяю…'),'muted');
   try{const d=await (await fetch('/api/ai_test',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({name:AIEDIT,profile:aiSetForm()})})).json();
+      body:JSON.stringify({name:AIEDIT,connection:val('ais_conn'),model:val('ais_model').trim()})})).json();
     if(d.error)connTestShow('✗ '+errText(d),'err');
     else connTestShow(t('✓ работает · {ms} мс',{ms:d.ms}),'ok');}
   catch(e){connTestShow(t('✗ сервер не ответил: ')+e,'err');}}
-async function aiSetModels(){aiSetStatus(t('запрашиваю список моделей…'));
+// «Обновить список» профиля: модели того подключения, которое выбрано в профиле.
+async function aiSetModels(){
+  if(!val('ais_conn')){aiSetStatus(t('⚠ выбери подключение'),'err');return;}
+  aiSetStatus(t('запрашиваю список моделей…'));
   try{const d=await (await fetch('/api/ai_models',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({name:AIEDIT,profile:aiSetForm()})})).json();
+      body:JSON.stringify({connection:val('ais_conn')})})).json();
     if(d.error){aiSetStatus('✗ '+errText(d),'err');return;}
     REASONING_IDS=new Set((d.reasoning_models||[]).map(x=>x.toLowerCase()));
     MODEL_EFFORTS=d.efforts||{};
     MODEL_DEFAULTS=d.default_enabled||{};
     MODEL_CAPS=Object.assign(MODEL_CAPS||{},d.caps||{});
-    let urlNote='';
-    const curUrl=val('ais_url').trim();
-    if(d.base_url&&d.base_url!==curUrl){
-      $('ais_url').value=d.base_url;
-      urlNote=t(' · Base URL обновлён на {u}',{u:d.base_url});
-      connDirtyUI();               // адрес приехал из провайдера — правка формы видна сразу
-    }
     aiSetHints(d.models);
-    aiSetModelInput();   // пересчитать доступность reasoning под уже введённую модель
+    aiSetModelInput(); // пересчитать доступность reasoning под уже введённую модель
     fillStepReasoning(); // селекты «Ум» на страницах — под уровни выбранных моделей
-    aiSetStatus(t('моделей: {n}',{n:d.models.length})+urlNote+(REASONING_IDS.size?t(' · reasoning: {n}',{n:REASONING_IDS.size}):'')
+    aiSetStatus(t('моделей: {n}',{n:d.models.length})
+      +(REASONING_IDS.size?t(' · reasoning: {n}',{n:REASONING_IDS.size}):'')
       +((d.image_models||[]).length?t(' · картинки: {n}',{n:d.image_models.length}):'')
       +t(' — открой подсказки в поле «Модель»'),'ok');}
   catch(e){aiSetStatus('✗ '+e,'err');}}
@@ -1389,4 +1630,3 @@ function _bindAisUrl(){
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',_bindAisUrl);
 else _bindAisUrl();
-

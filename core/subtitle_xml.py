@@ -16,7 +16,7 @@ from core import xmlbuild
 from core.fileio import atomic_text_write
 from core.xml2ae import parse_full
 from core.app_meta import console_emit, wrap_emit
-from core.umsg import ReelsiError, cli_error
+from core.umsg import ReelsiError, cli_error, umsg
 
 
 FPS = 60
@@ -92,7 +92,16 @@ def add_subtitles(xml_path: str, out_xml: str | None = None, model: str | None =
         try:
             wav = os.path.join(work, "a.wav")
             sync.extract_audio(src, wav)
-            words = transcribe.transcribe(wav, model=model)
+            # Распознавание — в сервисе моделей (веса Whisper там, запасного пути нет, 30.10).
+            # `model` — размер модели (строка), как у сервиса; в `transcribe.transcribe` под `model=`
+            # идёт готовый объект модели, поэтому имя модели туда не передаём.
+            from core import model_service
+            try:
+                words = model_service.asr_words(wav, "whisper", model or transcribe.DEFAULT_MODEL_SIZE, {})
+            except model_service.ServiceUnavailable as ex:
+                raise ReelsiError(umsg("subxml_no_service",
+                                       "сервис моделей не запустился: {why} — слова исходника не распознаны",
+                                       why=str(ex))) from ex
         finally:
             shutil.rmtree(work, ignore_errors=True)
         transcribe.save_words_cache(cache, words)

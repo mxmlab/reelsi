@@ -161,6 +161,20 @@ def test_chrome_subtitle_height_field_moves_the_preview_line_live(tmp_path):
 
 
 # ============== 5. ПАНЕЛЬ СТИЛЯ: ЧИСЛО, ГАЛКА, СПИСОК, ЦВЕТ ПИШУТ В СТИЛЬ ==============
+def _still_under_pointer(sel):
+    """JS-условие: элемент на месте два кадра подряд и сам лежит под своей серединой.
+
+    Так клик идёт только по неподвижному и не перекрытому элементу: иначе точку считают
+    в одном кадре, а нажатие приходит уже в другой.
+    """
+    return ("(async()=>{const g=()=>{const e=document.querySelector(%r);if(!e)return null;"
+            "const r=e.getBoundingClientRect();if(!r.width||!r.height)return null;"
+            "const x=r.left+r.width/2,y=r.top+r.height/2;"
+            "return [r.left,r.top,document.elementFromPoint(x,y)===e];};"
+            "const a=g();await new Promise(f=>requestAnimationFrame(()=>requestAnimationFrame(f)));"
+            "const b=g();return !!(a&&b&&a[0]===b[0]&&a[1]===b[1]&&b[2]);})()" % sel)
+
+
 def test_chrome_style_panel_controls_write_into_the_style(tmp_path):
     """Каждый тип контрола панели стиля записывает значение в текущий стиль (CURSTYLE).
 
@@ -173,7 +187,10 @@ def test_chrome_style_panel_controls_write_into_the_style(tmp_path):
         {"op": "eval", "js": "(()=>{CURSTYLE=CURSTYLE||{};return true;})()"},
         {"op": "mouse", "sel": '.stgroup[data-tw="subs.hl"]', "fx": 0.4, "fy": 0.5, "type": "mousePressed", "button": "left"},
         {"op": "mouse", "sel": '.stgroup[data-tw="subs.hl"]', "fx": 0.4, "fy": 0.5, "type": "mouseReleased", "button": "left"},
-        {"op": "wait", "ms": 100},
+        # Раскрытие группы плавно прокручивает панель к ней (stRevealRow), прокрутка идёт
+        # сотни миллисекунд. Пауза 100 мс иногда кончалась посреди неё: галка уезжала из-под
+        # точки нажатия или отпускания, клика не было, и тест падал без вины интерфейса.
+        {"op": "waitFor", "js": _still_under_pointer("#st_hl_bold")},
         {"op": "eval", "name": "boldBefore", "js": "!!CURSTYLE.hl_bold"},
         {"op": "mouse", "sel": "#st_hl_bold", "fx": 0.5, "fy": 0.5, "type": "mousePressed", "button": "left"},
         {"op": "mouse", "sel": "#st_hl_bold", "fx": 0.5, "fy": 0.5, "type": "mouseReleased", "button": "left"},

@@ -158,7 +158,8 @@ def test_ai_settings_has_seven_semantic_tabs_and_no_common(html, js):
 def test_settings_markup_generation_tools_diagnostics_and_words_contract(html, js, css):
     markup = html[html.index('id="aistab_markup"'):html.index('id="aistab_generation"')]
     assert all(x in markup for x in ('Задача', 'Модель', 'Ум', 'Жёлтые', 'Вставки', 'Интро'))
-    assert all(markup.count(f'data-prof="{x}"') == 1 for x in ('yellow', 'inserts', 'intro'))
+    assert all(markup.count(f'data-conn="{x}"') == 1 for x in ('yellow', 'inserts', 'intro'))
+    assert all(markup.count(f'data-model="{x}"') == 1 for x in ('yellow', 'inserts', 'intro'))
     assert all(markup.count(f'data-reas="{x}"') == 1 for x in ('yellow', 'inserts', 'intro'))
     assert markup.count('id="subengine"') == 1
     generation = html[html.index('id="aistab_generation"'):html.index('id="aistab_words"')]
@@ -537,15 +538,15 @@ def test_curae_never_points_past_clips(js):
 
 
 def test_step1_row_controls_order_and_dedupe_in_state(html, js):
-    """Порядок контролов в ряду шага 1 (ИИ-нарезка, Кастом, Omni-ревью):
-    галки dedupe и draft убраны со страницы, остались кнопки запуска и Omni-ревью;
-    ключ dedupe в состоянии UI сохраняется и восстанавливается при F5."""
+    """Порядок контролов в ряду шага 1 (ИИ-нарезка, Кастом): галки dedupe, draft и
+    Omni-ревью убраны со страницы; ключ dedupe в состоянии UI сохраняется и
+    восстанавливается при F5."""
     assert 'id="chk_dedupe"' not in html, "chk_dedupe должна быть убрана со страницы"
     assert 'id="chk_draft"' not in html, "chk_draft должна быть убрана со страницы"
+    assert 'id="chk_review"' not in html, "галка Omni-ревью должна быть убрана со страницы"
     pos_runai = html.index('id="runai"')
     pos_runclassic = html.index('id="runclassic"')
-    pos_review = html.index('id="chk_review"')
-    assert pos_runai < pos_runclassic < pos_review, "порядок контролов в ряду шага 1 нарушен"
+    assert pos_runai < pos_runclassic, "порядок контролов в ряду шага 1 нарушен"
     # состояние UI: пишется при сохранении и читается при восстановлении (F5)
     st = js[js.index("function stateObj()"):js.index("function saveState()")]
     assert "dedupe:" in st, "состояние не хранит dedupe"
@@ -2626,7 +2627,8 @@ def test_step2_phase_buttons_call_selclips_and_single_phase_fd(js):
 
     run = js[js.index("async function markupAllRun(subeng,list,phases"):js.index("// субтитры с нуля")]
     assert "const P=phases.length" in run, "прогресс не знает число выбранных фаз"
-    assert "(no-1)/P+i/N/P" in run, "прогресс делится не на число фаз"
+    assert "totalPairs=N*P" in run, "общее число пар (клипы × выбранные фазы) не посчитано"
+    assert "donePairs/totalPairs" in run, "процент разметки не делится на число пар клип×фаза"
     assert "has(c)" in run and "dep(c)" in run, "нет разделения «уже сделано» и «зависимость»"
     assert "!force&&has(c)" in run, "пропуск по «уже есть» не отключается силой (зависимость остаётся)"
     # фазы выбираются по списку, а не безусловно

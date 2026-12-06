@@ -235,6 +235,51 @@ def check_voice_sep() -> None:
         row(WARN, "RoFormer", t("проверка не удалась: {err}", err=type(e).__name__))
 
 
+def check_voice_auto() -> None:
+    """Модели автозвука (Silero, Squim, Sidon): лежат ли в кеше. Без скачивания и без загрузки.
+
+    Нет — WARN: автозвук не отключится (он работает и без них, как обработка клипа), но при
+    первом браке докачает ~2 ГБ посреди работы. Проверяем ФАЙЛЫ кеша, модели не грузим.
+    """
+    try:
+        from core import voice_auto
+        st = voice_auto.cached_status()
+        missing = [k for k, ok in st.items() if not ok]
+        if not missing:
+            row(OK, "автозвук", t("модели в кеше: {models}", models=", ".join(st)))
+        else:
+            row(WARN, "автозвук", t("нет моделей: {models} — скачаются при установке "
+                                    "(python -m core.voice_auto --prefetch) или в фоне при запуске сервера",
+                                    models=", ".join(missing)))
+    except ReelsiError: raise
+    # сбой проверки автозвука виден строкой WARN с типом ошибки; отчёт должен дойти до конца
+    except Exception as e:
+        row(WARN, "автозвук", t("проверка не удалась: {err}", err=type(e).__name__))
+
+
+def check_frvad() -> None:
+    """FireRedVAD (речь по кадрам, ступень «Голос»): есть ли onnxruntime и веса в кеше.
+
+    Без скачивания: проверяем пакет и файлы кеша с суммами. Нет весов — WARN: сервис скачает их
+    при первой нарезке, но без сети нарезка «Голос» упадёт с причиной.
+    """
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        row(WARN, "FireRedVAD (речь по кадрам)",
+            t("нет onnxruntime — pip install onnxruntime (подойдёт и onnxruntime-gpu)"))
+        return
+    try:
+        from core import frvad
+        if frvad.cached():
+            row(OK, "FireRedVAD (речь по кадрам)", t("веса в кеше"))
+        else:
+            row(WARN, "FireRedVAD (речь по кадрам)", t("нет весов в кеше — скачаются при первой нарезке "
+                                                       "(python -m core.frvad --prefetch)"))
+    except Exception as e:  # сбой проверки не должен срывать отчёт doctor: он виден строкой WARN с типом ошибки
+        row(WARN, "FireRedVAD (речь по кадрам)", t("проверка не удалась: {err}", err=type(e).__name__))
+
+
 # --------------------------------------------------------------------------- #
 # Опциональное: без чего отключается КОНКРЕТНАЯ функция
 # --------------------------------------------------------------------------- #
@@ -242,8 +287,8 @@ OPTIONAL = [
     ("faster_whisper", "субтитры движком по умолчанию (Whisper)"),
     ("transformers",   "Qwen2.5-Omni, CTC-движки, детектор вздохов"),
     ("silero_vad",     "детектор вздохов и «кхе»"),
-    ("gigaam",         "русский CTC-движок GigaAM (пословная нарезка)"),
-    ("librosa",        "поиск повторов (SSM)"),
+    ("gigaam",         "русский CTC-движок GigaAM; без него нарезка идёт на CTC-модели ctc:ru (wav2vec2)"),
+    ("librosa",        "тон слова для силы жёлтых, пересэмплинг звука для Whisper"),
     ("rembg",          "снятие фона у сгенерированных картинок"),
     ("sentence_transformers", "поиск вставок по смыслу (EmbeddingGemma 2); без него — по именам файлов"),
     ("PIL",            "работа с картинками-вставками"),
@@ -376,9 +421,8 @@ def check_assets() -> None:
 def check_workspace() -> None:
     try:
         from core.app_meta import env, out_dir
-        from core.cams import find_cam_dirs
-        import reelsi as cli
-        base = env("BASE") or cli.DEFAULT_BASE
+        from core.cams import DEFAULT_BASE, find_cam_dirs
+        base = env("BASE") or DEFAULT_BASE
     except ReelsiError: raise
     # рабочая папка не определилась: строка WARN и выход из этой проверки, отчёт продолжается
     except Exception as e:
@@ -493,6 +537,8 @@ def main() -> int:
     check_compute()
     check_whisper_cpp()
     check_voice_sep()
+    check_voice_auto()
+    check_frvad()
     check_assets()
     check_workspace()
     check_ae_tooling()

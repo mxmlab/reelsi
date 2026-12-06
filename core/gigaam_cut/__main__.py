@@ -26,6 +26,7 @@ if __name__ == "__main__":
         ap.add_argument("--no-sense", action="store_true", help="без ИИ-разметки смысловых кусков")
         ap.add_argument("--no-refine", action="store_true", help="без подгона резов")
         ap.add_argument("--no-breath", action="store_true", help="без вырезания вздохов")
+        ap.add_argument("--no-edges", action="store_true", help="без доводки краёв по звуку")
         ap.add_argument("--no-pauses", action="store_true", help="без вырезания пауз")
         ap.add_argument("--dedupe", dest="dedupe", action=argparse.BooleanOptionalAction,
                         default=None, help="чистка дублей")
@@ -43,6 +44,8 @@ if __name__ == "__main__":
             stages["refine"] = False
         if a.no_breath:
             stages["breath"] = False
+        if a.no_edges:
+            stages["edges"] = False
         if a.no_pauses:
             stages["pauses"] = "off"
         keep, cutlog, draft, info = run(

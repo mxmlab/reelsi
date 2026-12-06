@@ -8,9 +8,7 @@
 Пользователь видел это двумя путями:
 
 * редактор: убрал последний блок -> «Сохранить в XML» (keep=[]) -> камерные клипы
-  исчезли, а следующая строка роута падала на «Не нашёл видеодорожки с камерами»;
-* классическая нарезка: немой дубль/скринкаст (vad вернул []) -> пустой XML записан,
-  а клип помечен собранным («-> 01_….xml (0s, 0 сег., 0 суб.)», «Готово»).
+  исчезли, а следующая строка роута падала на «Не нашёл видеодорожки с камерами».
 
 Контракт: отказ поднимается ВНУТРИ `build` (вызывающих восемь, проверка нужна одна),
 до открытия целевого файла; вызывающие показывают это человеку, а не трейсбеком.
@@ -136,41 +134,6 @@ def test_роут_editor_save_с_пустым_keep_отказывает(client, 
     assert not os.path.exists(xml_subs + ".bak"), "отказ не должен трогать и копию оригинала"
 
 
-# --------------------------------------------------------------------------- #
-# 3. Классический путь нарезки: речи нет — файл не помечен готовым
-# --------------------------------------------------------------------------- #
-def test_нарезка_без_речи_не_перезаписывает_xml(tmp_path, monkeypatch, fake_probe):
-    """vad вернул [] (немой дубль/скринкаст): прошлый XML цел, «готово» не печатаем."""
-    import reelsi
-    from core import cutjob
-    from core import sync, vad
-
-    cam = _cam(tmp_path)
-    out = tmp_path / "01_cam1.xml"
-    out.write_bytes("<xmeml>прошлая нарезка</xmeml>".encode("utf-8"))
-    before = _state(out)
-    log = []
-
-    def emit(line="", **vars):
-        log.append(line.format(**vars) if vars else line)
-
-    # ffmpeg не гоняем: аудио «извлекается» пустым файлом, речи в нём нет по подмене
-    monkeypatch.setattr(sync, "extract_audio",
-                        lambda src, dst, *a, **k: open(str(dst), "wb").close())
-    monkeypatch.setattr(vad, "speech_intervals", lambda *a, **k: [])
-
-    args = reelsi.build_parser().parse_args(
-        ["--cam1", cam, "--single", "--no-subs", "--no-dedup"])
-
-    with pytest.raises(RuntimeError) as e:
-        cutjob.process_pair([cam], str(out), cutjob.CutOptions.from_namespace(args), emit=emit)
-
-    assert "Собирать нечего" in str(e.value), str(e.value)
-    assert _state(out) == before, "XML перезаписан пустым таймлайном"
-    assert any("XML не создан" in s and "Собирать нечего" in s for s in log), log
-    assert not any(s.lstrip().startswith("-> ") for s in log), \
-        f"клип помечен готовым, хотя собирать было нечего: {log}"
-    assert not os.path.exists(str(tmp_path / "01_cam1.srt"))
 
 
 # --------------------------------------------------------------------------- #

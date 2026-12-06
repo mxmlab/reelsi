@@ -4,7 +4,7 @@
 """Тесты параллельной сборки проектов After Effects (N воркеров + слияние).
 
 Проверяет:
-1) resolve_ae_build_workers и partition_clips (LPT-балансировка по длительности);
+1) resolve_ae_build_workers (число воркеров по настройке и свободной памяти);
 2) Выбор таймлайнов через REELSI_ONLY на стенде aesim.js;
 3) Параллельный запуск N=3 процессов на 7 клипах: одновременный старт воркеров,
    формирование частей в _parts/, слияние один раз через render_merge.jsx;
@@ -15,7 +15,6 @@
 import gzip
 import json
 import os
-import re
 import subprocess
 import sys
 import threading
@@ -28,11 +27,9 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 import api.render as render
+import ae_fake  # noqa: E402  (подставной AfterFX по тексту мастера)
 from core import render_job, xml2ae
-from core.render_job import (
-    partition_clips,
-    resolve_ae_build_workers,
-)
+from core.render_job import resolve_ae_build_workers
 
 
 def _fileurl(p):
@@ -90,26 +87,6 @@ def test_resolve_ae_build_workers(monkeypatch):
     assert resolve_ae_build_workers(7, "auto") == 1  # max(1, 4//10=0) -> 1
 
 
-def test_partition_clips_lpt():
-    """Проверка LPT-разбиения клипов по группам."""
-    durations = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0]
-    groups = partition_clips(durations, 3)
-
-    assert len(groups) == 3
-    # Все клипы распределены без дублей и пропусков
-    all_indices = sorted([idx for grp in groups for idx in grp])
-    assert all_indices == list(range(7))
-
-    # Проверка балансировки нагрузок
-    loads = [sum(durations[i] for i in grp) for grp in groups]
-    assert max(loads) - min(loads) <= 20.0  # нагрузки сбалансированы
-
-    # Граничные случаи
-    assert partition_clips([10.0, 20.0], 1) == [[0, 1]]
-    assert sorted(partition_clips([10.0, 20.0], 5)) == [[0], [1]]
-    assert partition_clips([], 3) == [[]]
-
-
 # ========================================================================= #
 # 2. Стендовая проверка REELSI_ONLY через aesim.js
 # ========================================================================= #
@@ -161,12 +138,14 @@ def test_aesim_stand_reelsi_only(sample_xml, tmp_path):
 # ========================================================================= #
 
 def test_parallel_render_n3_seven_clips(sample_xml, tmp_path, monkeypatch):
-    """Сквозной тест параллельной сборки: N=3 на 7 клипах.
-    Проверяет:
-    - запуск 3 параллельных процессов AfterFX с флагом -m;
-    - одновременную активность всех 3 процессов ДО завершения первого;
-    - один вызов слияния render_merge.jsx;
-    - передачу всех 7 композиций в aerender."""
+    """Сквозной тест конвейера на 7 роликах с потолком 3 (SV4).
+
+    Что поменялось и почему: раньше N=3 делил набор на три части заранее, и частей было
+    ровно три. Теперь части набирает конвейер по мере готовности роликов, поэтому число
+    частей зависит от того, как быстро собрались таймлайны. Проверяем то, что обещано:
+    каждый ролик — ровно в одной части, частей одновременно не больше потолка, слияние —
+    один запуск, все 7 роликов отрендерены, `_parts/` убрана.
+    """
     outdir = str(tmp_path / "jsx_out")
     render_dir = str(tmp_path / "exp")
     os.makedirs(outdir, exist_ok=True)
@@ -175,7 +154,6 @@ def test_parallel_render_n3_seven_clips(sample_xml, tmp_path, monkeypatch):
     clip_names = [f"CLIP_{i:02d}" for i in range(1, 8)]
     xml_paths = [sample_xml(name) for name in clip_names]
 
-    # Создаём фиктивные .mov в render_dir
     for name in clip_names:
         with open(os.path.join(render_dir, f"{name}.mov"), "wb") as f:
             f.write(b"video")
@@ -185,61 +163,36 @@ def test_parallel_render_n3_seven_clips(sample_xml, tmp_path, monkeypatch):
         render_job, "find_ae",
         lambda: ("fake_AfterFX.exe", "fake_aerender.exe", "Adobe After Effects 2026")
     )
-    monkeypatch.setattr(render_job, "ae_running", lambda: False)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: False)
 
-    started_afx_cmds = []
     part_cmds = []
     merge_cmds = []
-    alive_afx_count = 0
-    max_concurrent_afx = 0
-    afx_lock = threading.Lock()
+    part_scripts = []
+    alive = {"n": 0, "max": 0}
+    lock = threading.Lock()
 
     class ParallelFakePopen:
         def __init__(self, cmd, *args, **kwargs):
-            nonlocal alive_afx_count, max_concurrent_afx
             self.cmd = [str(c) for c in cmd]
-            self.pid = 10000 + len(started_afx_cmds)
             self.returncode = 0
             self.stdout = iter([])
             self.t_start = time.time()
             self.duration = 0.2
+            self._counted = False
+            self._done = False
             exe = str(self.cmd[0]).lower()
 
             if "afterfx" in exe:
-                with afx_lock:
-                    started_afx_cmds.append(self.cmd)
-                    alive_afx_count += 1
-                    if alive_afx_count > max_concurrent_afx:
-                        max_concurrent_afx = alive_afx_count
-
-                script_path = self.cmd[-1]
-                content = open(script_path, "r", encoding="utf-8-sig", errors="replace").read()
-
-                m_log = re.search(r'REELSI_MASTER_LOG\s*=\s*"([^"]+)"', content)
-                m_aep = re.search(r'new File\("([^"]+\.aep)"\)', content)
-                aelog_file = m_log.group(1) if m_log else None
-                aep_file = m_aep.group(1) if m_aep else None
-
-                if "REELSI-MERGE" in content:
+                with lock:
+                    alive["n"] += 1
+                    alive["max"] = max(alive["max"], alive["n"])
+                self._counted = True
+                content = ae_fake.respond(cmd, clip_names)
+                if ae_fake.is_merge(content):
                     merge_cmds.append(self.cmd)
-                    if aep_file:
-                        with open(aep_file, "wb") as f:
-                            f.write(b"merged_batch_aep")
-                    if aelog_file:
-                        with open(aelog_file, "w", encoding="utf-8") as f:
-                            f.write("REELSI-MASTER: начат\nREELSI-MERGE: начат\nsave#1: ok\nsave#2: ok\nREELSI-MERGE: готово\n")
                 else:
                     part_cmds.append(self.cmd)
-                    if aep_file:
-                        with open(aep_file, "wb") as f:
-                            f.write(b"part_aep")
-                    if aelog_file:
-                        with open(aelog_file, "w", encoding="utf-8") as f:
-                            f.write("REELSI-MASTER: начат\n")
-                            for name in clip_names:
-                                f.write(f"таймлайн ok: {name}\n")
-                            f.write("save#1: ok\nexists=true\nREELSI-MASTER: готово\n")
-
+                    part_scripts.append(content)
                 self.stdout = iter(["AfterFX finished"])
             elif "aerender" in exe:
                 lines = ["PROGRESS: Launching After Effects..."]
@@ -250,25 +203,23 @@ def test_parallel_render_n3_seven_clips(sample_xml, tmp_path, monkeypatch):
                     ])
                 self.stdout = iter(lines)
 
+        def _release(self):
+            with lock:
+                if self._counted and not self._done:
+                    self._done = True
+                    alive["n"] -= 1
+
         def poll(self):
             if time.time() - self.t_start < self.duration:
                 return None
-            with afx_lock:
-                if not getattr(self, "_decremented", False):
-                    self._decremented = True
-                    nonlocal alive_afx_count
-                    alive_afx_count -= 1
+            self._release()
             return 0
 
         def wait(self):
             rem = self.duration - (time.time() - self.t_start)
             if rem > 0:
                 time.sleep(rem)
-            with afx_lock:
-                if not getattr(self, "_decremented", False):
-                    self._decremented = True
-                    nonlocal alive_afx_count
-                    alive_afx_count -= 1
+            self._release()
             return 0
 
     monkeypatch.setattr(render_job.subprocess, "Popen", ParallelFakePopen)
@@ -287,27 +238,40 @@ def test_parallel_render_n3_seven_clips(sample_xml, tmp_path, monkeypatch):
     assert not render.RJOB["failed"], f"Рендер упал: {render.RJOB['failed']}"
     assert render.RJOB["done"] is True
 
-    # Проверяем флаг -m в командах AfterFX
-    assert len(part_cmds) == 3, f"Ожидалось 3 команды сборки частей, запущено: {len(part_cmds)}"
+    # Флаг -m в командах AfterFX: части и слияние запускаются параллельными процессами
+    assert part_cmds, "ни одна часть не запущена"
     for c in part_cmds:
         assert "-m" in c, f"Флаг -m отсутствует в команде запуска воркера: {c}"
-
     assert len(merge_cmds) == 1, f"Ожидался 1 вызов слияния, запущено: {len(merge_cmds)}"
     assert "-m" in merge_cmds[0], f"Флаг -m отсутствует в команде слияния: {merge_cmds[0]}"
 
-    # Проверяем, что воркеры запускались одновременно
-    assert max_concurrent_afx >= 2, f"Максимальное число одновременно живых воркеров: {max_concurrent_afx}"
+    # Каждый ролик — ровно в одной части
+    covered = []
+    for c in part_scripts:
+        covered.extend(ae_fake.only_indices(c) or [])
+    assert sorted(covered) == list(range(7)), f"части не покрывают набор по разу: {covered}"
 
-    # Проверяем, что временная папка _parts/ удалена после успешного слияния
+    # Потолок: одновременно живых частей не больше трёх
+    assert alive["max"] <= 3, f"частей одновременно больше потолка: {alive['max']}"
+    assert len(render.RJOB["result"]) == 7, render.RJOB["result"]
+
+    # Временная папка _parts/ удалена после успешного слияния
     assert not os.path.exists(os.path.join(outdir, "_parts"))
 
 
 # ========================================================================= #
-# 4. Частичный отказ воркера (часть 1 упала)
+# 4. Сбой части: её ролики — в failed, остальные части сливаются и рендерятся
 # ========================================================================= #
 
 def test_parallel_render_part_failure(sample_xml, tmp_path, monkeypatch):
-    """Сбой части 1: клипы части 1 помечаются failed, части 0 и 2 сливаются и рендерятся."""
+    """Сбой части: её ролики помечаются failed, остальные части сливаются и рендерятся.
+
+    Что поменялось (SV4): раньше падала «часть 1» по номеру, а номера частей задавал
+    заранее набор. Теперь части набирает конвейер, и номер не фиксирован. Поэтому падает
+    та часть, в которой находится ролик 0 (CLIP_01) — это видно по REELSI_ONLY её скрипта.
+    Проверяем: CLIP_01 в failed, в слияние не попала ни одна часть с ним, а остальные
+    ролики отрендерены.
+    """
     outdir = str(tmp_path / "jsx_out_fail")
     render_dir = str(tmp_path / "exp_fail")
     os.makedirs(outdir, exist_ok=True)
@@ -325,9 +289,11 @@ def test_parallel_render_part_failure(sample_xml, tmp_path, monkeypatch):
         render_job, "find_ae",
         lambda: ("fake_AfterFX.exe", "fake_aerender.exe", "Adobe After Effects 2026")
     )
-    monkeypatch.setattr(render_job, "ae_running", lambda: False)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: False)
 
-    merged_aeps_imported = []
+    merged = []
+    failing_aeps = []
+    failing_idx = []
 
     class FailPartPopen:
         def __init__(self, cmd, *args, **kwargs):
@@ -338,38 +304,19 @@ def test_parallel_render_part_failure(sample_xml, tmp_path, monkeypatch):
             exe = str(self.cmd[0]).lower()
 
             if "afterfx" in exe:
-                script_path = self.cmd[-1]
-                content = open(script_path, "r", encoding="utf-8-sig", errors="replace").read()
-
-                m_log = re.search(r'REELSI_MASTER_LOG\s*=\s*"([^"]+)"', content)
-                m_aep = re.search(r'new File\("([^"]+\.aep)"\)', content)
-                aelog_file = m_log.group(1) if m_log else None
-                aep_file = m_aep.group(1) if m_aep else None
-
-                if "REELSI-MERGE" in content:
-                    merged_aeps_imported.append(content)
-                    if aep_file:
-                        with open(aep_file, "wb") as f:
-                            f.write(b"merged_aep")
-                    if aelog_file:
-                        with open(aelog_file, "w", encoding="utf-8") as f:
-                            f.write("REELSI-MASTER: начат\nREELSI-MERGE: начат\nsave#1: ok\nREELSI-MERGE: готово\n")
+                content = ae_fake.master_script(cmd)
+                if ae_fake.is_merge(content):
+                    merged.append(content)
+                    ae_fake.respond(cmd, clip_names)
                     self.stdout = iter(["Merge ok"])
+                elif 0 in (ae_fake.only_indices(content) or []):
+                    # Часть с роликом 0 падает: журнала нет, проект не сохранён
+                    failing_aeps.append(ae_fake.aep_of(content))
+                    failing_idx.extend(ae_fake.only_indices(content) or [])
+                    self.returncode = 1
+                    self.stdout = iter(["Part crashed"])
                 else:
-                    if aelog_file and "part1" in aelog_file:
-                        # Часть 1 падает
-                        self.returncode = 1
-                        self.stdout = iter(["Part 1 crashed"])
-                        return
-                    if aep_file:
-                        with open(aep_file, "wb") as f:
-                            f.write(b"part_aep")
-                    if aelog_file:
-                        with open(aelog_file, "w", encoding="utf-8") as f:
-                            f.write("REELSI-MASTER: начат\n")
-                            for name in clip_names:
-                                f.write(f"таймлайн ok: {name}\n")
-                            f.write("save#1: ok\nexists=true\nREELSI-MASTER: готово\n")
+                    ae_fake.respond(cmd, clip_names)
                     self.stdout = iter(["Part ok"])
             elif "aerender" in exe:
                 lines = ["PROGRESS: Launching After Effects..."]
@@ -381,7 +328,7 @@ def test_parallel_render_part_failure(sample_xml, tmp_path, monkeypatch):
                 self.stdout = iter(lines)
 
         def poll(self):
-            return self.returncode if self.returncode != 0 else 0
+            return self.returncode
 
         def wait(self):
             return self.returncode
@@ -399,14 +346,17 @@ def test_parallel_render_part_failure(sample_xml, tmp_path, monkeypatch):
 
     render_job.run_render_job(render.RJOB, jobs, outdir, render_dir)
 
-    # Клипы упавшей части 1 зафиксированы в failed
-    assert len(render.RJOB["failed"]) > 0
-
-    # Слияние вызывалось только для успешных частей 0 и 2
-    assert len(merged_aeps_imported) == 1
-    assert "reelsi_batch.part1.aep" not in merged_aeps_imported[0]
-    assert "reelsi_batch.part0.aep" in merged_aeps_imported[0]
-    assert "reelsi_batch.part2.aep" in merged_aeps_imported[0]
+    # Ролик 0 (CLIP_01) — в failed: его часть упала
+    failed_names = [f["name"] for f in render.RJOB["failed"]]
+    assert "CLIP_01" in failed_names, failed_names
+    assert failing_aeps and failing_aeps[0], "упавшая часть не запускалась"
+    # Слияние — один раз, и в него не вошла упавшая часть
+    assert len(merged) == 1, f"слияние должно идти один раз: {len(merged)}"
+    assert os.path.basename(failing_aeps[0]) not in merged[0], "упавшая часть попала в слияние"
+    assert "reelsi_batch.part" in merged[0], "ни одна удачная часть не слилась"
+    # Остальные ролики отрендерены, упавший — нет
+    assert os.path.join(render_dir, "CLIP_01.mov") not in render.RJOB["result"]
+    assert render.RJOB["result"], "удачные ролики не отрендерились"
 
 
 # ========================================================================= #
@@ -414,7 +364,14 @@ def test_parallel_render_part_failure(sample_xml, tmp_path, monkeypatch):
 # ========================================================================= #
 
 def test_parallel_render_n1_uses_single_master(sample_xml, tmp_path, monkeypatch):
-    """N=1 использует ровно прежний путь (render_master.jsx, без папки _parts/)."""
+    """Потолок 1: части идут ПО ОДНОЙ, отдельного мастера на весь набор больше нет.
+
+    Что поменялось и почему (SV4): раньше при одном воркере весь набор шёл одним мастер-
+    скриптом (render_master.jsx, без папки _parts/). Путь одного мастера заменён конвейером
+    с потолком 1: части по одной, у каждой свои файлы в _parts/, слияние — тем же скриптом.
+    Проверяем: AfterFX не идёт два раза одновременно, render_master.jsx в папке набора не
+    остаётся, оба ролика отрендерены, _parts/ убрана.
+    """
     outdir = str(tmp_path / "jsx_out_n1")
     render_dir = str(tmp_path / "exp_n1")
     os.makedirs(outdir, exist_ok=True)
@@ -431,9 +388,11 @@ def test_parallel_render_n1_uses_single_master(sample_xml, tmp_path, monkeypatch
         render_job, "find_ae",
         lambda: ("fake_AfterFX.exe", "fake_aerender.exe", "Adobe After Effects 2026")
     )
-    monkeypatch.setattr(render_job, "ae_running", lambda: False)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: False)
 
     afx_commands = []
+    alive = {"n": 0, "max": 0}
+    lock = threading.Lock()
 
     class N1FakePopen:
         def __init__(self, cmd, *args, **kwargs):
@@ -445,24 +404,13 @@ def test_parallel_render_n1_uses_single_master(sample_xml, tmp_path, monkeypatch
 
             if "afterfx" in exe:
                 afx_commands.append(self.cmd)
-                script_path = self.cmd[-1]
-                content = open(script_path, "r", encoding="utf-8-sig", errors="replace").read()
-                m_log = re.search(r'REELSI_MASTER_LOG\s*=\s*"([^"]+)"', content)
-                m_aep = re.search(r'new File\("([^"]+\.aep)"\)', content)
-                aelog_file = m_log.group(1) if m_log else None
-                aep_file = m_aep.group(1) if m_aep else None
-                if aep_file:
-                    with open(aep_file, "wb") as f:
-                        f.write(b"batch_aep")
-                if aelog_file:
-                    combined_jsx = os.path.abspath(os.path.join(outdir, "Reelsi_all.jsx")).replace("\\", "/")
-                    with open(aelog_file, "w", encoding="utf-8") as f:
-                        f.write("REELSI-MASTER: начат\n")
-                        f.write(f"evalFile ok: {combined_jsx}\n")
-                        for name in clip_names:
-                            f.write(f"таймлайн ok: {name}\n")
-                        f.write("save#1: ok\nsave#2: ok\nREELSI-MASTER: готово\n")
-                self.stdout = iter(["Single master finished"])
+                with lock:
+                    alive["n"] += 1
+                    alive["max"] = max(alive["max"], alive["n"])
+                ae_fake.respond(cmd, clip_names)
+                with lock:
+                    alive["n"] -= 1
+                self.stdout = iter(["AfterFX finished"])
             elif "aerender" in exe:
                 lines = ["PROGRESS: Launching After Effects..."]
                 for name in clip_names:
@@ -493,11 +441,9 @@ def test_parallel_render_n1_uses_single_master(sample_xml, tmp_path, monkeypatch
 
     assert not render.RJOB["failed"]
     assert render.RJOB["done"] is True
-
-    # Ровно один запуск AfterFX
-    assert len(afx_commands) == 1
-    # Проверяем, что не запускались части или слияние
-    cmd_str = " ".join(afx_commands[0]).lower()
-    assert "part" not in cmd_str
-    assert "merge" not in cmd_str
+    # Потолок 1: ни одного одновременного запуска AfterFX
+    assert alive["max"] <= 1, f"при потолке 1 AfterFX шёл параллельно: {alive['max']}"
+    # Отдельного мастера на весь набор больше нет
+    assert not os.path.exists(os.path.join(outdir, "render_master.jsx"))
     assert not os.path.exists(os.path.join(outdir, "_parts"))
+    assert len(render.RJOB["result"]) == 2

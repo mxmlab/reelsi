@@ -26,7 +26,7 @@ def read_mono16k(wav_path: str) -> Any:
     передаёт, и КАЖДЫЙ вызов с путём падал `TypeError: open() got an unexpected
     keyword argument 'metadata_errors'` — на свежей установке субтитры не собирались
     вовсе. С массивом PyAV не участвует. Ремаплинг — только когда частота не 16 кГц
-    (обычные пути проекта: wav от `core.sync.extract_audio` и склейка selfcheck).
+    (обычные пути проекта: wav от `core.sync.extract_audio`).
     """
     import numpy as np
     import soundfile as sf
@@ -233,6 +233,15 @@ def release_model() -> bool:
     except Exception:
         pass  # torch/GPU недоступны — чистить нечего
     return True
+
+
+def model_loaded(model_size: str) -> bool:
+    """Загружена ли сейчас модель этого размера в кэше `get_model`.
+
+    Нужна сервису моделей: по ней решается, платит ли вызов разовую цену загрузки весов
+    (`Ticket.mark_load`). Ключ кэша — (размер, устройство, точность); размер достаточен,
+    потому что сервис держит одну модель Whisper за раз."""
+    return _MODEL is not None and _MODEL[0][0] == model_size
 
 
 # Авто-титры YouTube — НИКОГДА не произносятся вслух, режем всегда (по подстроке сегмента).

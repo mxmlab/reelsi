@@ -90,11 +90,65 @@ def test_cut_asr_engine_fallback_on_missing(tmp_path):
     cfg_path = tmp_path / "ai_config.json"
     cfg_path.write_text(json.dumps({"profiles": {"LM": {}}, "active": "LM", "active_cut_asr": "deleted_model"}), encoding="utf-8")
 
-    with patch("core.aicut.config.AI_CONFIG_PATH", str(cfg_path)):
+    # пакет подменён: тест про каталог, а не про то, стоит ли gigaam на этой машине
+    with patch("core.aicut.config.AI_CONFIG_PATH", str(cfg_path)), \
+            patch("core.aicut.config.gigaam_installed", return_value=True):
         # Удаленный движок -> gigaam
         assert aicut.cut_asr_engine() == "gigaam"
 
     cfg_path.write_text(json.dumps({"profiles": {"LM": {}}, "active": "LM", "active_cut_asr": "whisper:large-v3"}), encoding="utf-8")
-    with patch("core.aicut.config.AI_CONFIG_PATH", str(cfg_path)):
+    with patch("core.aicut.config.AI_CONFIG_PATH", str(cfg_path)), \
+            patch("core.aicut.config.gigaam_installed", return_value=True):
         # Движок без cut: True -> gigaam
         assert aicut.cut_asr_engine() == "gigaam"
+
+
+def _cut_engine_with(tmp_path, cut_asr, installed, emit=None):
+    """cut_asr_engine при active_cut_asr = cut_asr (None — ключа нет).
+
+    Пакет gigaam изображаем подменой find_spec: тогда проверяется настоящий
+    gigaam_installed, а не его заглушка, и тест одинаково идёт на любой машине."""
+    cfg = {"profiles": {"LM": {}}, "active": "LM"}
+    if cut_asr is not None:
+        cfg["active_cut_asr"] = cut_asr
+    cfg_path = tmp_path / "ai_config.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    with patch("core.aicut.config.AI_CONFIG_PATH", str(cfg_path)), \
+            patch("importlib.util.find_spec", return_value=object() if installed else None):
+        return aicut.cut_asr_engine(emit=emit)
+
+
+def test_cut_asr_engine_no_gigaam_package_falls_back_to_ctc(tmp_path):
+    """Пакета нет, GigaAM выбран по умолчанию: режем на ctc:ru, а не падаем на `import gigaam`.
+    Пользователь видит причину отката строкой в emit."""
+    seen = []
+    assert _cut_engine_with(tmp_path, None, installed=False, emit=seen.append) == "ctc:ru"
+    assert any("GigaAM не установлен" in line for line in seen), seen
+
+
+def test_cut_asr_engine_with_gigaam_package_keeps_gigaam(tmp_path):
+    """Пакет стоит — выбор по умолчанию не трогаем и никаких строк об откате нет."""
+    seen = []
+    assert _cut_engine_with(tmp_path, None, installed=True, emit=seen.append) == "gigaam"
+    assert not any("GigaAM не установлен" in line for line in seen), seen
+
+
+def test_cut_asr_engine_gigaam_multilingual_without_package_falls_back(tmp_path):
+    """Движок с ключом gigaam в каталоге (multilingual) без пакета тоже уходит на ctc:ru."""
+    assert _cut_engine_with(tmp_path, "gigaam:multilingual_large_ctc", installed=False) == "ctc:ru"
+
+
+def test_cut_asr_engine_ctc_engine_needs_no_package(tmp_path):
+    """CTC-движок ctc:en пакет gigaam не требует: без пакета его выбор остаётся."""
+    assert _cut_engine_with(tmp_path, "ctc:en", installed=False) == "ctc:en"
+
+
+def test_cut_asr_engine_no_non_gigaam_cut_engine_returns_gigaam(tmp_path):
+    """Пакета нет, и в каталоге нет ни одного не-gigaam движка с cut: возвращаем gigaam, как раньше.
+
+    Порядок списка намеренно такой, что первый cut-движок — не gigaam по умолчанию:
+    выбор запасного без условия «без ключа gigaam» вернул бы его и прошёл бы мимо."""
+    by_id = {e["id"]: e for e in asr_backends.engines()}
+    only_gigaam = [by_id["gigaam:multilingual_large_ctc"], by_id["gigaam"]]
+    with patch("core.asr_backends.engines", return_value=only_gigaam):
+        assert _cut_engine_with(tmp_path, None, installed=False) == "gigaam"

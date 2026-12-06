@@ -25,7 +25,7 @@ libx264 (CPU). Настройка читается при КАЖДОЙ сбор�
 
 CLI:  python reelsi/draftrender.py "C:/.../01_C1295.xml" [--cpu] [--height 720] [--no-proxy]
 """
-import os, re, subprocess, threading
+import fnmatch, json, os, re, subprocess, threading
 # platform — РАДИ ТЕСТОВ: они подменяют `draftrender.platform.system`, проверяя порядок
 # семейств на Mac/AMD (tests/test_encoder_choice.py). Выбор семейства живёт в
 # core.encoders и смотрит на ТОТ ЖЕ модуль platform — подмена доходит и туда.
@@ -286,18 +286,17 @@ def tmp_dir(out_xml_or_dir: str) -> str:
 
 
 PROXY_GLOB = "pv_*.mp4"          # превью-прокси камер (build_preview_proxy)
-# В _tmp живут два независимых кэша прокси:
+# В _tmp живут независимые кэши прокси (вид определяет `_proxy_kind`):
 # 1) `pv_*.mp4` — прокси кадра для плеера веба (build_preview_proxy): у превью длинный
 #    GOP ради размера файла. Разновидность с ключевым КАЖДЫЙ кадр (`pv_r*.mp4`,
 #    build_render_proxy) рендер без AE больше НЕ заказывает: кадры камер он вынимает
 #    из исходников (core/webrender), а не играет прокси. Сборщик оставлен — им жил
 #    рендер, и он же собирает прокси перехода по общей двери /api/preview_proxy;
-# 2) `proxy_*.mp4` — 720p-прокси камер для быстрого рендера черновика (_proxy_path).
-# У них разные имена/префиксы, но одинаковая суть: пересборка декода камеры стоит десятки
-# секунд. Поэтому рутинная авто-очистка перед нарезкой (proxies=False) бережёт оба вида,
-# а явная очистка места кнопкой (proxies=True) удаляет и считает оба.
-# 3) `pa_*.wav` — звук камеры для редактора шага 1 (build_preview_audio): тот же кэш по
-#    файлу камеры, поэтому бережётся и считается вместе с прокси.
+# 2) `proxy_*.mp4` — 720p-прокси камер для быстрого рендера черновика (_proxy_path);
+# 3) `pa_*.wav` — звук камеры для редактора шага 1 (build_preview_audio).
+# Живой прокси (есть паспорт, исходник на месте, формат тот же) авто-очистка не трогает:
+# пересборка стоит десятки секунд на файл камеры. Сирота (без паспорта, исходник пропал
+# или изменился, старый формат) — мусор: до паспортов такие файлы копились вечно.
 PROXY_GLOBS = ("pv_*.mp4", "proxy_*.mp4", "pa_*.wav")
 # Имя файла субтитров черновика — ФИКСИРОВАННОЕ. В фильтрграфе имя идёт сырым
 # (`subtitles=<имя>`), а фильтр разбирается по запятым, `[ ]`, `;`, `:` и кавычкам:
@@ -306,74 +305,158 @@ PROXY_GLOBS = ("pv_*.mp4", "proxy_*.mp4", "pa_*.wav")
 DRAFT_SUBS_NAME = "draft_subs.ass"
 
 
-def proxy_size(outdir: str) -> int:
-    """Сколько занимают прокси (превью и черновика) в <outdir>/_tmp, байт. Нужно, чтобы кнопка
-    очистки показывала цену вопроса: удалил — следующее открытие предпросмотра/черновика ждёт пересборку."""
-    import glob
+def _proxy_kind(name: str) -> str | None:
+    """Вид прокси по имени файла в _tmp ('pv_r' / 'pv_' / 'proxy_' / 'pa_') или None, если
+    это не прокси. `pv_r` проверяем раньше `pv_`: это его частный случай по префиксу."""
+    if not any(fnmatch.fnmatch(name, g) for g in PROXY_GLOBS):
+        return None
+    for kind in ("pv_r", "pv_", "proxy_", "pa_"):
+        if name.startswith(kind):
+            return kind
+    return None
+
+
+PASSPORT_SUFFIX = ".src.json"
+
+
+def _write_passport(dst: str, src: str) -> None:
+    """Паспорт готового прокси `<dst>.src.json`: исходник, его версия и формат вида.
+
+    ПОЧЕМУ: имя прокси — хеш, по нему не понять, чей он. Без паспорта прокси, у которого
+    пропал исходник (корзина, пересъёмка, смена формата), жил в _tmp вечно: 24.6 ГБ в
+    одной папке. Пишется ПОСЛЕ os.replace готового файла. Если паспорт не записался —
+    прокси останется сиротой и уйдёт при очистке; сборку из-за этого не валим."""
+    kind = _proxy_kind(os.path.basename(dst))
+    if kind is None:
+        return
+    pp = dst + PASSPORT_SUFFIX
+    part = pp + ".part"
+    try:
+        body = json.dumps({"src": os.path.abspath(src), "ver": src_file_version(src),
+                           "fmt": PROXY_FMT[kind]}, ensure_ascii=False)
+        with open(part, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.replace(part, pp)           # атомарно: недописанный паспорт не подхватится
+    except OSError:
+        try:
+            os.remove(part)
+        except OSError:
+            pass  # недописанного .part нет — убирать нечего
+
+
+def _passport_ok(pp: str, kind: str) -> bool:
+    """Паспорт читается, исходник на месте, его версия не менялась, формат — текущий."""
+    try:
+        with open(pp, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return False                    # битый JSON (ValueError) тоже сирота
+    if not isinstance(d, dict):
+        return False
+    src, ver, fmt = d.get("src"), d.get("ver"), d.get("fmt")
+    if not (isinstance(src, str) and isinstance(ver, str) and isinstance(fmt, str)):
+        return False
+    if fmt != PROXY_FMT[kind] or not os.path.isfile(src):
+        return False
+    try:
+        return src_file_version(src) == ver
+    except OSError:
+        return False
+
+
+def classify_tmp(outdir: str) -> dict[str, dict[str, Any]]:
+    """Раскладка <outdir>/_tmp по трём группам: {группа: {"bytes": int, "paths": [...]}}.
+
+    live   — прокси с верным паспортом, и его паспорт (идут вместе);
+    orphan — прокси без годного паспорта, и такой паспорт;
+    other  — всё остальное: черновики, паспорт без прокси, файлы в подпапках.
+    Файлы в работе (`.part`) не классифицируем вовсе: это недописанная сборка, её не трогаем.
+    """
     t = os.path.join(outdir, "_tmp")
-    seen = set()
-    total = 0
-    for pat in PROXY_GLOBS:
-        for f in glob.glob(os.path.join(t, pat)):
-            p = os.path.abspath(f)
-            if p in seen:
-                continue
-            seen.add(p)
-            try:
-                total += os.path.getsize(p)
-            except OSError:
-                pass  # файл исчез между обходом и замером — в объём не попадёт
-    return total
+    groups: dict[str, dict[str, Any]] = {g: {"bytes": 0, "paths": []}
+                                         for g in ("live", "orphan", "other")}
 
+    def add(group: str, path: str, size: int) -> None:
+        groups[group]["bytes"] += size
+        groups[group]["paths"].append(path)
 
-def clean_tmp(outdir: str, emit: Any = console_emit, proxies: bool = False) -> int:
-    """Очистить <outdir>/_tmp. Возвращает освобождённые байты.
-
-    proxies=False (по умолчанию) — прокси (превью pv_*.mp4 и черновика proxy_*.mp4) НЕ трогаем.
-    Они не мусор, а кэш по файлу камеры: пересборка стоит десятки секунд на файл, а зависят они от
-    исходника, не от монтажа. Авто-очистка перед новой нарезкой ходит именно так — иначе каждая
-    нарезка в этой папке обнуляла бы прокси всем клипам разом.
-    proxies=True — явная уборка кнопкой, когда место нужно прямо сейчас (сносит и прокси)."""
-    emit = wrap_emit(emit)
-    import glob
-    import shutil
-    t = os.path.join(outdir, "_tmp")
-    freed = 0
     if not os.path.isdir(t):
-        return 0
-    keep: set[str] = set()
-    if not proxies:
-        for pat in PROXY_GLOBS:
-            keep.update(os.path.abspath(p) for p in glob.glob(os.path.join(t, pat)))
+        return groups
+    top: dict[str, tuple[str, int]] = {}      # имя → (путь, размер) для файлов прямо в _tmp
     for root, _dirs, files in os.walk(t):
         for f in files:
             p = os.path.join(root, f)
-            if os.path.abspath(p) in keep:
+            if ".part" in f:
                 continue
             try:
-                freed += os.path.getsize(p)
+                size = os.path.getsize(p)
             except OSError:
-                pass  # файл исчез между обходом и замером — в объём не попадёт
-    if not keep:
-        shutil.rmtree(t, ignore_errors=True)
+                continue                    # исчез между обходом и замером
+            if root != t or (_proxy_kind(f) is None and not f.endswith(PASSPORT_SUFFIX)):
+                add("other", p, size)
+            else:
+                top[f] = (p, size)
+    for f, (p, size) in top.items():
+        if f.endswith(PASSPORT_SUFFIX):
+            continue                        # паспорта разбираем вместе со своим прокси
+        kind = _proxy_kind(f)
+        pp = f + PASSPORT_SUFFIX
+        if kind is None:
+            continue                        # уже учтено выше
+        if pp in top and _passport_ok(top[pp][0], kind):
+            add("live", p, size)
+            add("live", top[pp][0], top[pp][1])
+        else:
+            add("orphan", p, size)
+            if pp in top:
+                add("orphan", top[pp][0], top[pp][1])
+    for pp, (p, size) in top.items():
+        if pp.endswith(PASSPORT_SUFFIX):
+            base = pp[:-len(PASSPORT_SUFFIX)]
+            if base not in top or _proxy_kind(base) is None:
+                add("other", p, size)       # паспорт без прокси — мусор
+    return groups
+
+
+def clean_tmp(outdir: str, emit: Any = console_emit, proxies: bool = False) -> int:
+    """Очистить <outdir>/_tmp. Возвращает фактически освобождённые байты.
+
+    proxies=False (авто-очистка перед нарезкой) — удаляем сирот и прочий мусор; ЖИВЫЕ прокси
+    с паспортами не трогаем: пересборка стоит десятки секунд на файл камеры.
+    proxies=True — явная уборка кнопкой, когда место нужно прямо сейчас: сносим всё.
+    Удалить можно только то, что не занято: файл, который не удалился (занят), в объём не входит."""
+    emit = wrap_emit(emit)
+    t = os.path.join(outdir, "_tmp")
+    if not os.path.isdir(t):
+        return 0
+    if proxies:
+        doomed = [os.path.join(root, f) for root, _d, files in os.walk(t) for f in files]
     else:
-        for root, dirs, files in os.walk(t, topdown=False):
-            for f in files:
-                p = os.path.join(root, f)
-                if os.path.abspath(p) not in keep:
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass  # файл уже удалён или занят другим процессом
-            for dname in dirs:                       # пустые подпапки убираем, _tmp оставляем
-                try:
-                    os.rmdir(os.path.join(root, dname))
-                except OSError:
-                    pass  # каталог непустой или занят — оставляем как есть
+        cls = classify_tmp(outdir)
+        doomed = cls["orphan"]["paths"] + cls["other"]["paths"]
+    freed = 0
+    for p in doomed:
+        try:
+            size = os.path.getsize(p)
+            os.remove(p)
+        except OSError:
+            continue                        # исчез или занят другим процессом — не освобождено
+        freed += size
+    # пустые подпапки и сам _tmp уходят, только если опустели: живые прокси держат папку
+    for root, dirs, _files in os.walk(t, topdown=False):
+        for dname in dirs:
+            try:
+                os.rmdir(os.path.join(root, dname))
+            except OSError:
+                pass                        # непустая — оставляем
+    try:
+        os.rmdir(t)
+    except OSError:
+        pass                                # в _tmp остались живые прокси или файлы в работе
     if proxies:
         emit("  _tmp очищен: {freed:.0f} МБ", freed=freed / 1e6)
     else:
-        emit("  _tmp очищен: {freed:.0f} МБ (прокси оставлены)", freed=freed / 1e6)
+        emit("  _tmp очищен: {freed:.0f} МБ (живые прокси оставлены)", freed=freed / 1e6)
     return freed
 
 
@@ -484,6 +567,7 @@ def _build_proxy(src: str, dst: str, tw: int, th: int, force_cpu: bool = False, 
             # памяти его нет — от общей инфраструктуры тут только публикация готового
             # .part после проверки размера. Недописанный .part не подхватится.
             os.replace(tmp, dst)
+            _write_passport(dst, src)   # паспорт — чтобы очистка знала, чей это прокси
             # Каким кодеком и каким декодом собран файл — по ФАКТУ захода, а не по
             # выбору: заходы идут от быстрого к надёжному, и победил именно этот.
             emit("  кодек {codec}, декод {dec}", codec=_codec_label(codec, hw),
@@ -735,14 +819,14 @@ def preview_path(src: str, height: int, tdir: str) -> str:
     кадры раз в 10 секунд (дефолтный GOP NVENC/X.264 = 250 фреймов), и каждый seek
     в браузере заставлял декодер прогонять до 10 секунд с последнего ключевого кадра.
     Сменили формат — старые прокси обязаны пересобраться, иначе кэш раздавал бы битые."""
-    return _proxy_key("pv_", f"{_src_version(src)}|prev{height}:g", tdir)
+    return _proxy_key("pv_", f"{_src_version(src)}|prev{height}:{PROXY_FMT['pv_']}", tdir)
 
 
 def preview_audio_path(src: str, tdir: str) -> str:
     """Имя звука камеры для редактора шага 1 (`pa_*.wav`) в _tmp. Ключ — как у прокси
     (путь, mtime, размер исходника): переснял файл — звук вынимается заново."""
     import hashlib
-    h = hashlib.sha1(f"{_src_version(src)}|pa48".encode("utf-8")).hexdigest()[:12]
+    h = hashlib.sha1(f"{_src_version(src)}|{PROXY_FMT['pa_']}".encode("utf-8")).hexdigest()[:12]
     return os.path.join(tdir, "pa_" + h + ".wav")
 
 
@@ -759,6 +843,7 @@ def build_preview_audio(src: str, dst: str) -> str | None:
                  "-c:a", "pcm_s16le", "-ar", "48000", tmp])
     if r is not None and r.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
         os.replace(tmp, dst)            # .part -> готово: недописанный не подхватится
+        _write_passport(dst, src)
         return dst
     try:
         os.remove(tmp)
@@ -779,6 +864,13 @@ RENDER_PROXY_VERSION = "allintra1"
 # назначения), но и 28-й мылит кадр. Меняешь число — меняй версию выше: ключ кэша
 # состоит из неё, и старые прокси обязаны пересобраться, а не подхватиться молча.
 RENDER_PROXY_Q = 23
+# Версия формата каждого вида прокси — ОДНА таблица. Строки ключей имени (`_proxy_key`,
+# preview_path, render_proxy_path, preview_audio_path) и `fmt` в паспорте берутся отсюда,
+# чтобы ключ имени и паспорт не разошлись. Смена значения — старые прокси станут
+# сиротами и пересоберутся. Значения pv_/pv_r/pa_ входят в хеш имени: их не менять
+# (иначе имена существующих прокси поменяются). proxy_ в имя не входит, его формат
+# живёт только в паспорте.
+PROXY_FMT = {"pv_": "g", "pv_r": RENDER_PROXY_VERSION, "proxy_": "1", "pa_": "pa48"}
 
 
 def render_proxy_path(src: str, height: int, tdir: str) -> str:
@@ -789,7 +881,7 @@ def render_proxy_path(src: str, height: int, tdir: str) -> str:
     и подмена формата сломала бы ему перемотку и звук. Ключ кэша отличается версией
     формата, поэтому оба файла живут рядом и не подхватывают друг друга.
     """
-    return _proxy_key("pv_r", f"{_src_version(src)}|rend{height}:{RENDER_PROXY_VERSION}", tdir)
+    return _proxy_key("pv_r", f"{_src_version(src)}|rend{height}:{PROXY_FMT['pv_r']}", tdir)
 
 
 def build_preview_proxy(src: str, dst: str, height: int = 720, force_cpu: bool = False, emit: Any = console_emit,
@@ -855,6 +947,7 @@ def build_preview_proxy(src: str, dst: str, height: int = 720, force_cpu: bool =
         if r.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
             # os.replace, а не core.fileio: см. _build_proxy — файл пишет ffmpeg, а не мы
             os.replace(tmp, dst)            # .part -> готово: недописанный не подхватится
+            _write_passport(dst, src)
             return dst
     try:
         os.remove(tmp)

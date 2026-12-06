@@ -258,14 +258,15 @@ def test_analysis_wav_failure_keeps_old_file(tmp_path, monkeypatch):
 
 
 def test_omni_cut_applies_voice_after_camera_sync():
-    """omni_cut зовёт обработку ПОСЛЕ find_offset и только на пути gigaam.
+    """omni_cut зовёт обработку ПОСЛЕ find_offset и до пути gigaam.
 
     Синхронизация камер обязана считаться по СЫРОМУ звуку: подмена wavs[0] раньше
     смещений уехала бы вместе с ними. Проверяется текстом модуля — прогон нарезки
-    целиком тянет ASR, LLM и рендер черновика.
+    целиком тянет ASR, LLM и рендер черновика. Маркер пути — комментарий-заголовок
+    блока (ветки `if gigaam_path:` больше нет: путь единственный).
     """
     src = open(omni_cut.__file__, encoding="utf-8").read()
-    gigaam = src.index("if gigaam_path:")
+    gigaam = src.index("GigaAM whole-file путь")
     offset = src.index("sync.find_offset")
     cut = src.index("voicefx.apply_cut_fx")
     assert offset < gigaam < cut, "обработка голоса встала раньше синхронизации камер"
@@ -409,7 +410,8 @@ def test_clip_final_fx_is_the_only_rule(xml_path, cam1, speakers_dir):
         "старый профиль с cut/final=false выключил обработку"
 
     # Обработка пуста: запекать нечего (это была бы копия звука камеры)
-    _speaker(speakers_dir, denoise={"on": False, "atten_db": 40}, vst=[])
+    # auto=False: автозвук по умолчанию включён у всех, значит «пустой» профиль без него — обработка
+    _speaker(speakers_dir, denoise={"on": False, "atten_db": 40}, vst=[], auto=False)
     assert voicefx.clip_final_fx(xml_path) is None, "пустая обработка считается за голос"
 
     # Профиль со включённым, но отсутствующим плагином — обработка есть

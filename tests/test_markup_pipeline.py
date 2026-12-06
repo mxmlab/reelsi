@@ -54,9 +54,17 @@ def _extracted_js() -> str:
             + "\n\n" + _func(inserts_src, "insFromAI"))
 
 
-def _run_pipeline_stand(scenario_cfg: dict[str, Any], fail_yellow_clip: str | None = None) -> dict[str, Any]:
-    """Запустить 3 клипа через боевой markupAllRun под node и вернуть события и статусы."""
+def _run_pipeline_stand(scenario_cfg: dict[str, Any], fail_yellow_clip: str | None = None,
+                        n_clips: int = 3) -> dict[str, Any]:
+    """Запустить `n_clips` клипов через боевой markupAllRun под node и вернуть события и статусы.
+
+    Заодно возвращает вызовы окна прогресса (`progQ` — `progQueue(title,k,n)`, `progP` —
+    `progStep(title,pct)`): по ним сторожится шапка «k из N» и процент шага 2.
+    """
     extracted = _extracted_js()
+    clips_js = json.dumps([{"xml": f"c{k}.xml", "name": f"clip{k}",
+                            "status": {"subs": 0, "colored": 0}, "inserts": []}
+                           for k in range(1, n_clips + 1)])
     harness = f"""
 let UICANCEL = false;
 let curAE = -1;
@@ -76,8 +84,10 @@ function renderClips2() {{}}
 function saveState() {{}}
 function uiLog(msg) {{}}
 function toast(msg) {{}}
-function progQueue(title, k, n) {{}}
-function progStep(title, pct) {{}}
+const PROG_Q = [];
+const PROG_P = [];
+function progQueue(title, k, n) {{ PROG_Q.push([k, n]); }}
+function progStep(title, pct) {{ PROG_P.push(pct); }}
 function progDone(msg, err) {{}}
 function t(s) {{ return s; }}
 function engLabel(s) {{ return s; }}
@@ -133,15 +143,13 @@ async function aiPost(url, body, title) {{
 {extracted}
 
 (async () => {{
-  const clips = [
-    {{ xml: 'c1.xml', name: 'clip1', status: {{ subs: 0, colored: 0 }}, inserts: [] }},
-    {{ xml: 'c2.xml', name: 'clip2', status: {{ subs: 0, colored: 0 }}, inserts: [] }},
-    {{ xml: 'c3.xml', name: 'clip3', status: {{ subs: 0, colored: 0 }}, inserts: [] }},
-  ];
+  const clips = {clips_js};
   await markupAllRun('whisper', clips, ['subs', 'yellow', 'inserts']);
   console.log(JSON.stringify({{
     events: events,
     statuses: localQStatus,
+    progQ: PROG_Q,
+    progP: PROG_P,
     clips: clips.map(c => ({{ name: c.name, status: c.status, insertsCount: (c.inserts || []).length }}))
   }}));
 }})().catch(err => {{
@@ -266,3 +274,34 @@ def test_pipeline_yellow_error_continues_inserts() -> None:
     assert data["statuses"]["clip2"] == "error"
     assert data["statuses"]["clip1"] == "done"
     assert data["statuses"]["clip3"] == "done"
+
+
+@node
+def test_markup_header_counts_clips_and_percent_counts_pairs() -> None:
+    """Шесть клипов, три фазы: шапка «k из 6», процент — по парам клип×фаза (из 18).
+
+    Раньше шапка получала totalPairs = N·P = 18 («0 из 18»), а процент фазы считался дважды
+    ((no−1)/P + donePairs/totalPairs). Теперь шапка — клипы (N), процент — donePairs/totalPairs
+    в обеих фазах: после девяти пар — 50 %. Каждый процент обязан быть кратен 1/18.
+    """
+    cfg = {
+        "step_local": {"yellow": False, "inserts": False},
+        "step_profiles": {"yellow": "prof_cloud_y", "inserts": "prof_cloud_i"},
+        "step_concurrency": {"yellow": 2, "inserts": 2},
+    }
+    data = _run_pipeline_stand(cfg, n_clips=6)
+
+    queues = data["progQ"]
+    assert queues, "окно прогресса не получило ни одной шапки"
+    assert all(n == 6 for _, n in queues), f"шапка считает не клипы: {sorted(set(map(tuple, queues)))}"
+    assert all(k == 0 for k, _ in queues), f"k в шапке не 0 (клипы — полностью готовые): {queues}"
+
+    pcts = data["progP"]
+    assert pcts, "процент шага не передан"
+    assert all(abs(p * 18 - round(p * 18)) < 1e-9 for p in pcts), \
+        f"процент не по парам из 18: {pcts}"
+    # Процент идёт по числу сделанных пар: не убывает и не доходит до 100 % раньше времени.
+    # Точный момент «девять пар = 50 %» стенд не ловит: старт шагов на пуле зависит от таймингов.
+    assert all(a <= b + 1e-12 for a, b in zip(pcts, pcts[1:])), \
+        f"процент пошёл назад: {pcts}"
+    assert max(pcts) < 1.0, f"процент дошёл до 100 % до конца: {pcts}"

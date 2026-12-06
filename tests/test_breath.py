@@ -139,19 +139,19 @@ def test_cut_breaths_skips_when_models_unavailable(monkeypatch, tmp_path):
     wav.write_bytes(b"")
     keep = [(0.0, 1.0)]
     assign = [1]
-    k, a, marks = tune._cut_breaths(keep, assign, str(wav), WORDS, "out.xml",
+    k, a, marks = tune._cut_breaths(keep, assign, str(wav), WORDS, str(tmp_path / "out.xml"),
                                     emit=lambda *a, **k: None)
     assert k == keep and a == assign and marks == []
 
 
-def test_cut_breaths_raises_on_bad_audio_when_model_present(monkeypatch):
+def test_cut_breaths_raises_on_bad_audio_when_model_present(monkeypatch, tmp_path):
     """WAV нет на диске, модель доступна — _cut_breaths обязан бросить FileNotFoundError."""
     from core.gigaam_cut import tune as tune
     monkeypatch.setattr(breath, "available", lambda *a, **k: (True, ""))
     keep = [(0.0, 3.0)]
     assign = [0]
     with pytest.raises(FileNotFoundError):
-        tune._cut_breaths(keep, assign, "nonexistent.wav", WORDS, "out.xml",
+        tune._cut_breaths(keep, assign, "nonexistent.wav", WORDS, str(tmp_path / "out.xml"),
                           emit=lambda *a, **k: None)
 
 
@@ -164,7 +164,7 @@ def test_cut_breaths_catches_errors_and_returns_input(monkeypatch, tmp_path):
     keep = [(0.0, 3.0)]
     assign = [0]
     logs = []
-    k, a, marks = tune._cut_breaths(keep, assign, str(wav), WORDS, "out.xml",
+    k, a, marks = tune._cut_breaths(keep, assign, str(wav), WORDS, str(tmp_path / "out.xml"),
                                     emit=lambda msg, **k: logs.append(msg))
     assert k == keep and a == assign and marks == []
     assert any("детектор вздохов не отработал" in log for log in logs)

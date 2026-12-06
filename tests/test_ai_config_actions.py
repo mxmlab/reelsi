@@ -438,6 +438,10 @@ def _config_state(cfg_path):
     for p in (cfg.get("profiles") or {}).values():
         if isinstance(p, dict) and "api_key" in p:
             p["api_key"] = _mask_key(p["api_key"])
+    # ключ подключения (новый формат) — тот же секрет, та же маска
+    for c in (cfg.get("connections") or {}).values():
+        if isinstance(c, dict) and "api_key" in c:
+            c["api_key"] = _mask_key(c["api_key"])
     return cfg
 
 
@@ -565,12 +569,17 @@ def test_actions_table_covers_every_ui_action():
     в «неизвестное действие» уже у пользователя, лишнее — мёртвый код.
     """
     from core.aicut.config_actions import ACTIONS
+    # set_step_profile — только для сервера: интерфейс выбирает модель шага парой
+    # подключение + модель (set_step_model), а старое действие оставлено для совместимости
+    # с клиентами и CLI. Такое действие должно быть в таблице и НЕ слаться интерфейсом.
+    server_only = {"set_step_profile"}
     with open(SETTINGS_JS, encoding="utf-8") as f:
         ui = set(re.findall(r"\{action:'(\w+)'", f.read()))
     assert len(ui) >= 14, "действий в интерфейсе подозрительно мало: %s" % sorted(ui)
-    assert ui == set(ACTIONS), (
+    assert not (server_only & ui), "интерфейс шлёт серверное действие: %s" % sorted(server_only & ui)
+    assert ui | server_only == set(ACTIONS), (
         "интерфейс шлёт %s, таблица знает %s"
-        % (sorted(ui - set(ACTIONS)), sorted(set(ACTIONS) - ui)))
+        % (sorted(ui - set(ACTIONS)), sorted(set(ACTIONS) - ui - server_only)))
 
 
 def test_masking_helpers_live_in_core_config():
@@ -594,7 +603,10 @@ def test_masking_helpers_live_in_core_config():
     masked = {"api_key": "•••9999", "base_url": "http://чужой.example/v1"}
     assert aicut_config.saved_profile_for_masked(masked, "Тест") == {
         "provider": "openai", "base_url": "http://localhost:1/v1",
-        "api_key": "test-key-9999", "model": "m"}
+        "api_key": "test-key-9999", "model": "m",
+        # конфиг старого формата переезжает в подключения при загрузке: ключ и адрес
+        # профиля теперь у подключения, оно названо по провайдеру
+        "connection": "OpenAI-совместимый"}
     assert aicut_config.saved_profile_for_masked({"api_key": "новый"}, "Тест") is None
     assert aicut_config.saved_profile_for_masked(masked, "НетТакого") is None
 

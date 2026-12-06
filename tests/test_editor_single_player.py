@@ -74,7 +74,7 @@ PREVIEW_FUNCS = ("openPreview", "pvVideoTo", "pvWordAt", "pvSegAt", "bufMake", "
                  "vtIsPv", "vtIsEd", "vtEa", "vtMuteHost",
                  # Звук редактора: буфер, очередь, часы, гейн — боевые тела.
                  "eaOpen", "eaDecode", "eaVoice", "eaBuf", "eaSig", "eaPlan", "eaNow", "eaStop",
-                 "eaStart", "eaClock", "eaSync", "eaGain", "eaOwner", "eaIsMon", "eaPlanMon", "eaCensor", "eaCensorGain", "eaPos", "dbToGain",
+                 "eaStart", "eaClock", "eaSync", "eaEdgeDrag", "eaFutureSame", "eaGain", "eaOwner", "eaIsMon", "eaPlanMon", "eaCensor", "eaCensorGain", "eaPos", "dbToGain",
                  "setMediaVol", "applyMediaVol", "syncVolUI",
                  "pvSrc", "MEDIA_VOL")
 # Объявления из файлов (не копии): константы звука и видео-подгонки и состояние EA.

@@ -53,13 +53,14 @@ def nobg_calls(tmp_path, monkeypatch):
     calls = []
     cache = {}
 
-    def fake_nobg(media, emit=None):
+    def fake_nobg(media, emit=None, wait=True):
+        # План зовёт `nobg_request` → (путь, pending): фон уже снят, pending=False.
         if media not in cache:
             calls.append(media)
             cache[media] = str(tmp_path / (os.path.basename(media) + ".nobg.png"))
-        return cache[media]
+        return cache[media], False
 
-    monkeypatch.setattr(insertlib, "nobg_path", fake_nobg)
+    monkeypatch.setattr(insertlib, "nobg_request", fake_nobg)
     return calls
 
 

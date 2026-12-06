@@ -15,8 +15,8 @@ ETA, статистика длительностей фаз, проверки р
 Имена здесь — БЕЗ ведущего подчёркивания: это публичный интерфейс модуля, им пользуются
 и `api/render.py`, и `doctor.py`, а не внутренности одного файла.
 """
-import os, re, subprocess, shutil, hashlib, json, time as _time
-from typing import Any, Iterable, Sequence
+import csv, os, re, subprocess, shutil, hashlib, json, time as _time
+from typing import Any, Collection, Iterable, Sequence
 
 from core.fileio import atomic_json_dump, quarantine_unreadable
 from core import paths
@@ -204,18 +204,48 @@ def find_ae() -> tuple[str, str, str] | None:
     return afx, aer, name
 
 
-def ae_running() -> bool:
+def _afterfx_pids(stdout: bytes) -> set[int]:
+    """PID-ы процессов AfterFX.exe из вывода `tasklist /FO CSV /NH`.
+
+    Строка вывода — `"AfterFX.exe","12345","Console","1","1 234 567 K"`. Служебные строки
+    («Информация: …» / «INFO: No tasks are running…», когда процессов нет) первым полем
+    образа не несут, поэтому пропускаем их без разбора. Вывод не в CSV и не разбирается —
+    пропускаем строку целиком: лучше не увидеть процесс, чем упасть на чужом тексте.
+    """
+    pids: set[int] = set()
+    text = (stdout or b"").decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        try:
+            row = next(csv.reader([line]), [])
+        except csv.Error:
+            continue
+        if len(row) >= 2 and row[0].strip().lower() == "afterfx.exe":
+            num = row[1].strip()
+            if num.isdigit():
+                pids.add(int(num))
+    return pids
+
+
+def ae_running(exclude_pids: Collection[int] = ()) -> bool:
     """Открыта ли уже копия After Effects (AfterFX.exe)? ЕДИНСТВЕННЫЙ источник этого
-    знания для обоих путей рендера — маленькая и легко подменяется в тестах. Проверка через tasklist: psutil в проекте нет. Открытая копия
-    «съедает» наш AfterFX -noui: он возвращает код 0 за 0 секунд, а скрипт уезжает в
-    НЕЁ — переписывает её проект и закрывает без вопроса о сохранении."""
+    знания для обоих путей рендера — маленькая и легко подменяется в тестах. Проверка через
+    tasklist: psutil в проекте нет. Открытая копия «съедает» наш AfterFX -noui: он
+    возвращает код 0 за 0 секунд, а скрипт уезжает в НЕЁ — переписывает её проект и
+    закрывает без вопроса о сохранении.
+
+    `exclude_pids` — PID-ы наших собственных копий (части конвейера набора). Они тоже
+    AfterFX.exe, и без исключения конвейер принял бы свою предыдущую часть за открытого
+    человеком After Effects и стопорил бы сам себя (SV4g). Остальные PID — чужие, и тогда
+    True как раньше.
+    """
     try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq AfterFX.exe", "/NH"],
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq AfterFX.exe", "/FO", "CSV", "/NH"],
                              capture_output=True, timeout=15)
     except ReelsiError: raise
     except Exception:
         return False        # не вышло проверить — прогон не блокируем
-    return b"AfterFX.exe" in (out.stdout or b"")
+    own = set(exclude_pids)
+    return any(pid not in own for pid in _afterfx_pids(out.stdout))
 
 
 def short_path(p: str) -> str | None:

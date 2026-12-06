@@ -75,23 +75,14 @@ def calls(monkeypatch):
     from api import previewcalc
     from core import xml2ae
 
-    c = {"acquired": 0, "released": 0, "started": []}
-
-    def acquire():
-        c["acquired"] += 1
-        return True
-
-    def release():
-        c["released"] += 1
+    # Лока задач больше нет (SV7b): считаем только старты расчёта. Поток расчёта заглушка.
+    c = {"started": []}
 
     def stub_run(job):
         c["started"].append(job.get("style"))
-        release()
         with previewcalc.PCLOCK:
             previewcalc.PCJOB.update(running=False, done=True)
 
-    monkeypatch.setattr(previewcalc, "_cross_lock_acquire", acquire)
-    monkeypatch.setattr(previewcalc, "_cross_lock_release", release)
     monkeypatch.setattr(previewcalc, "_run_preview_calc", stub_run)
     monkeypatch.setattr(xml2ae.precompute, "cached_plan",
                         lambda *a, **k: {"roto": [], "head": {"cams": [], "ready": False}})
@@ -114,8 +105,8 @@ def _wait_started(calls, timeout=10.0):
     raise AssertionError("расчёт не стартовал за %.0f с" % timeout)
 
 
-def test_nothing_to_count_is_an_error_and_takes_no_lock(client, xml_clip, calls, monkeypatch):
-    """1. Рото и слежение выключены — `calc_nothing`; ни потока, ни лока, `running` снят."""
+def test_nothing_to_count_is_an_error_and_starts_no_thread(client, xml_clip, calls, monkeypatch):
+    """1. Рото и слежение выключены — `calc_nothing`; ни потока, `running` снят."""
     from api import previewcalc
     threads = []
     monkeypatch.setattr(threading.Thread, "start", lambda self: threads.append(self))
@@ -124,19 +115,18 @@ def test_nothing_to_count_is_an_error_and_takes_no_lock(client, xml_clip, calls,
     assert d.get("err") == "calc_nothing", d
     assert d.get("error"), d
     assert threads == [], "поток расчёта запущен, хотя считать нечего"
-    assert calls["acquired"] == 0, "лок видеокарты взят, хотя считать нечего"
     assert previewcalc.status_snapshot()["running"] is False
 
 
 def test_head_follow_cam1_starts_the_calc(client, xml_clip, calls):
-    """2. `cam1_head_follow` включён — расчёт стартует и лок занят."""
+    """2. `cam1_head_follow` включён — расчёт стартует."""
     d = client.post("/api/preview_calc",
                     json=_body(xml_clip, dict(OFF, cam1_head_follow=True), build=True)).get_json()
 
     assert not d.get("error"), d
     assert d["wanted"] is True and d["building"] is True, d
     _wait_started(calls)
-    assert calls["acquired"] == 1 and calls["released"] == 1
+    assert len(calls["started"]) == 1, "расчёт не стартовал"
 
 
 def test_head_follow_cam2_with_one_camera_is_nothing(client, xml_clip, calls):
@@ -145,7 +135,7 @@ def test_head_follow_cam2_with_one_camera_is_nothing(client, xml_clip, calls):
                     json=_body(xml_clip, dict(OFF, cam2_head_follow=True), cams=1, build=True)).get_json()
 
     assert d.get("err") == "calc_nothing", d
-    assert calls["acquired"] == 0 and calls["started"] == []
+    assert calls["started"] == []
 
 
 def test_head_follow_cam2_with_two_cameras_starts_the_calc(client, xml_clip, calls):
@@ -167,4 +157,4 @@ def test_fast_door_answers_the_same_decision_and_starts_nothing(client, xml_clip
                      json=_body(xml_clip, dict(OFF, roto=True))).get_json()
     assert on.get("wanted") is True and on["building"] is False, on
 
-    assert calls["acquired"] == 0 and calls["started"] == []
+    assert calls["started"] == []

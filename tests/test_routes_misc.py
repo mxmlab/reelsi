@@ -157,39 +157,53 @@ def test_ai_inserts_bad_input(client, payload):
 # --------------------------------------------------------------------------- #
 # /api/tmp_info
 # --------------------------------------------------------------------------- #
-def test_tmp_info_counts_tmp_and_proxies(client, tmp_path):
-    """total = всё в _tmp, proxy = только превью-прокси, other = остальное."""
+def _profile_folder(monkeypatch, tmp_path, out):
+    """Папка результата одного профиля спикера. Папку вывода приложения подменяем пустой:
+    реальная лежит рядом с медиа пользователя, тест её не должен видеть."""
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "01_clip.project.json").write_text("{}", encoding="utf-8")   # своя папка вывода
+    fake_app = str(tmp_path / "app_out_absent")
+    monkeypatch.setattr("api.jobs.all_speakers", lambda: {"s": {"outdir": str(out)}})
+    monkeypatch.setattr("api.jobs.app_out_dir", lambda base: fake_app)
+    monkeypatch.setattr("api._core.app_out_dir", lambda base: fake_app)
+
+
+def test_tmp_info_counts_all_three_groups(client, tmp_path, monkeypatch):
+    """other — мусор, orphan — прокси без паспорта, live — прокси с паспортом."""
+    from core import draftrender
     out = tmp_path / "out"
     tmp = out / "_tmp"
     (tmp / "sub").mkdir(parents=True)
+    _profile_folder(monkeypatch, tmp_path, out)
     (tmp / "render.bin").write_bytes(b"\0" * 1_000_000)        # мусор
-    (tmp / "pv_cam1.mp4").write_bytes(b"\0" * 400_000)         # превью-прокси
+    (tmp / "pv_cam1.mp4").write_bytes(b"\0" * 400_000)         # прокси без паспорта — сирота
     (tmp / "sub" / "frame.bin").write_bytes(b"\0" * 200_000)   # мусор во вложенной папке
+    src = tmp_path / "cam.mp4"
+    src.write_bytes(b"\0" * 10)
+    (tmp / "pv_live.mp4").write_bytes(b"\0" * 300_000)         # живой прокси
+    draftrender._write_passport(str(tmp / "pv_live.mp4"), str(src))
 
-    d = _get(client, "/api/tmp_info", query_string={"outdir": str(out)})
-    assert d == {"ok": True, "total_mb": 1.6, "proxy_mb": 0.4, "other_mb": 1.2}
+    d = _get(client, "/api/tmp_info")
+    assert d["ok"] is True
+    assert d["other_mb"] == 1.2 and d["orphan_mb"] == 0.4 and d["live_mb"] == 0.3
+    assert len(d["folders"]) == 1 and d["folders"][0]["other_mb"] == 1.2
 
 
-def test_tmp_info_without_tmp_folder(client, tmp_path):
+def test_tmp_info_without_tmp_folder(client, tmp_path, monkeypatch):
     """Папки `_tmp` нет — нули, а не ошибка: чистить нечего, но и пугать нечем."""
     out = tmp_path / "out"
-    out.mkdir()
-    d = _get(client, "/api/tmp_info", query_string={"outdir": str(out)})
-    assert d == {"ok": True, "total_mb": 0.0, "proxy_mb": 0.0, "other_mb": 0.0}
+    _profile_folder(monkeypatch, tmp_path, out)
+    d = _get(client, "/api/tmp_info")
+    assert d["ok"] is True
+    assert d["other_mb"] == 0.0 and d["orphan_mb"] == 0.0 and d["live_mb"] == 0.0
 
 
-@pytest.mark.parametrize("outdir", ["", "C:/нет-такой-папки"])
-def test_tmp_info_bad_input(client, outdir):
-    d = _get(client, "/api/tmp_info", query_string={"outdir": outdir})
-    assert d.get("ok") is not True and d["err"] == "no_folder" and d["error"]
-    assert d["err_vars"]["path"] == outdir
-
-
-def test_tmp_info_file_instead_of_folder(client, tmp_path):
-    f = tmp_path / "clip.mp4"
-    f.write_bytes(b"x")
-    d = _get(client, "/api/tmp_info", query_string={"outdir": str(f)})
-    assert d.get("ok") is not True and d["err"] == "no_folder"
+@pytest.mark.parametrize("query", [{"outdir": ""}, {"outdir": "C:/нет-такой-папки"}])
+def test_tmp_info_outdir_param_ignored(client, tmp_path, monkeypatch, query):
+    """Параметр `outdir` больше не нужен: папки берутся из профилей, присланное игнорируем."""
+    _profile_folder(monkeypatch, tmp_path, tmp_path / "out")
+    d = _get(client, "/api/tmp_info", query_string=query)
+    assert d["ok"] is True and len(d["folders"]) == 1
 
 
 # --------------------------------------------------------------------------- #

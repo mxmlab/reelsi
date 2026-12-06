@@ -10,10 +10,8 @@
 Обработчик, который прячет отказ (запись, сеть, видеопамять, следующий шаг), вместо
 этого пишет в лог — такие места перечислены в отчёте задания, `pass` в них нет.
 
-Плюс три поведенческие проверки мест, где молчание теряло данные или прятало отказ:
+Плюс две поведенческие проверки мест, где молчание теряло данные или прятало отказ:
 
-* `_learn_halluc` — битый/не тот файл фраз НЕ перезаписывается (перезапись стирала
-  всё выученное: файл ниоткуда не восстанавливается);
 * `.srt` рядом с XML — сбой записи виден строкой в выводе сборки, сборка не падает;
 * выгрузка RVM после рото — сбой виден строкой в выводе (иначе следующая сборка
   падает по видеопамяти без видимой причины).
@@ -41,8 +39,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-
-from core import omni_cut  # noqa: E402
 
 # Файлы-исключения: {путь от корня: причина}. Список пуст намеренно — комментарий
 # можно поставить везде, включая core/crashtrace.py (там он особенно нужен: во время
@@ -199,43 +195,8 @@ def test_сторож_различает_объяснённое_и_немое():
 
 
 # --------------------------------------------------------------------------- #
-# Поведение: три места, где молчание дороже всего
+# Поведение: две места, где молчание дороже всего
 # --------------------------------------------------------------------------- #
-@pytest.fixture
-def halluc_path(tmp_path, monkeypatch):
-    """Словарик фраз — во временном каталоге: боевой `halluc_phrases.json` личный."""
-    p = tmp_path / "halluc_phrases.json"
-    monkeypatch.setattr(omni_cut, "HALLUC_PHRASES_PATH", str(p))
-    return p
-
-
-def test_битый_файл_фраз_не_перезаписывается(halluc_path):
-    """Файл есть, но обрезан (крах при записи) — обучение пропускаем, файл цел."""
-    halluc_path.write_bytes('["моя фра'.encode("utf-8"))
-    before = halluc_path.read_bytes()
-
-    omni_cut._learn_halluc(["новая фраза"])
-
-    assert halluc_path.read_bytes() == before, "выученные фразы стёрты перезаписью"
-
-
-def test_файл_фраз_не_список_не_перезаписывается(halluc_path):
-    """В файле не список (руками поправили, чужая версия) — то же самое."""
-    halluc_path.write_text('{"фраза": 1}', encoding="utf-8")
-    before = halluc_path.read_bytes()
-
-    omni_cut._learn_halluc(["новая фраза"])
-
-    assert halluc_path.read_bytes() == before, "файл фраз перезаписан чужим форматом"
-
-
-def test_без_файла_фразы_по_прежнему_учатся(halluc_path):
-    """Успешный путь не изменился: файла нет — начинаем с пустого и записываем."""
-    omni_cut._learn_halluc(["новая фраза"])
-
-    assert json.loads(halluc_path.read_text(encoding="utf-8")) == ["новая фраза"]
-
-
 @pytest.fixture
 def xml_subs(tmp_path):
     """XML с дорожкой субтитров (та же фикстура, что у сборки .jsx)."""
@@ -583,8 +544,8 @@ def test_битый_трек_головы_откладывается(tmp_path, m
     head = Path(headtrack.head_cache_path(xml, 1))
     head.write_bytes(b'{"v": 1, "video": "')
     before = head.read_bytes()
-    monkeypatch.setattr(headtrack, "track",
-                        lambda video, ranges, emit=None, cancel=None, fps=10: {"v": 1, "frames": []})
+    monkeypatch.setattr(headtrack, "_track_via_service",  # трек головы — через сервис
+                        lambda *a, **k: {"v": 1, "frames": []})
 
     headtrack.load_or_track(xml, str(video), [(0.0, 1.0)], cam=1)
 
@@ -599,8 +560,8 @@ def test_целый_трек_головы_не_откладывается(tmp_pa
     video.write_bytes(b"0" * 16)
     xml = str(tmp_path / "timeline.xml")
     head = Path(headtrack.head_cache_path(xml, 1))
-    monkeypatch.setattr(headtrack, "track",
-                        lambda video, ranges, emit=None, cancel=None, fps=10: {"v": 1, "frames": []})
+    monkeypatch.setattr(headtrack, "_track_via_service",  # трек головы — через сервис
+                        lambda *a, **k: {"v": 1, "frames": []})
 
     headtrack.load_or_track(xml, str(video), [(0.0, 1.0)], cam=1)
     headtrack.load_or_track(xml, str(video), [(0.0, 1.0)], cam=1)

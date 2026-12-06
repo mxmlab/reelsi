@@ -78,9 +78,24 @@ def no_sleep(monkeypatch):
     """Паузы повторов (20с на 429, 5с между попытками скачивания) — в список.
 
     Иначе один тест 429 ждал бы две минуты реального времени.
+
+    В список идут паузы только потока самого теста. `time.sleep` подменяется для всего
+    процесса, а в общем прогоне в том же воркере бывает жив фоновый поток соседнего теста
+    со своим `time.sleep(0.5)`: его паузы попадали в список, и точное сравнение
+    (`no_sleep == [20] * 5`) краснело случайно. Чужому потоку отдаём настоящую паузу: с
+    пустой подменой он крутился бы без остановки.
     """
     waits = []
-    monkeypatch.setattr(time, "sleep", lambda s: waits.append(s))
+    real_sleep = time.sleep
+    own = threading.get_ident()
+
+    def fake_sleep(seconds):
+        if threading.get_ident() == own:
+            waits.append(seconds)
+        else:
+            real_sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
     return waits
 
 
@@ -1031,3 +1046,20 @@ def test_gigaam_ошибка_longform_тоже_убирает_файл(tmp_tempd
         omni_asr.transcribe_clip_gigaam(model, _clip_samples(omni_asr.SR * 25 + 1))
 
     assert list(tmp_tempdir.glob("_omni_gigaam_*.wav")) == []
+
+
+def test_no_sleep_не_пишет_паузы_чужого_потока(no_sleep):
+    """Пауза фонового потока в список теста не попадает (иначе точные сравнения пауз
+    краснеют в общем прогоне); пауза своего потока — попадает."""
+    def чужой():
+        for _ in range(3):
+            time.sleep(0.01)
+
+    поток = threading.Thread(target=чужой)
+    поток.start()
+    поток.join(5)
+
+    time.sleep(7)
+
+    assert not поток.is_alive()
+    assert no_sleep == [7]

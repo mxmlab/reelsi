@@ -93,7 +93,7 @@ def test_просили_10_получили_6_и_строку_в_лог(
 
     monkeypatch.setattr(acfg, "log", _Log())
 
-    assert acfg.cut_parallel_width("gigaam", False, 10) == 6
+    assert acfg.cut_parallel_width(10) == 6
     assert lines, "в лог задания не попало ни строки про потолок карты"
     text = lines[0]
     assert "4.0" in text, f"в строке нет размера карты: {text!r}"
@@ -106,7 +106,7 @@ def test_просили_меньше_потолка_не_режем(monkeypatch:
     monkeypatch.setattr(acfg, "step_concurrency", lambda step: 3)
     monkeypatch.setattr(acfg, "step_is_local", lambda step: False)
     monkeypatch.setattr(device, "parallel_width_budget", lambda free_mib=None: 6)
-    assert acfg.cut_parallel_width("gigaam", False, 10) == 3
+    assert acfg.cut_parallel_width(10) == 3
 
 
 def test_без_карты_как_просили(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -114,7 +114,7 @@ def test_без_карты_как_просили(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(acfg, "step_concurrency", lambda step: 10)
     monkeypatch.setattr(acfg, "step_is_local", lambda step: False)
     monkeypatch.setattr(device, "parallel_width_budget", lambda free_mib=None: None)
-    assert acfg.cut_parallel_width("gigaam", False, 10) == 10
+    assert acfg.cut_parallel_width(10) == 10
 
 
 def test_сообщение_доктора_и_решение_смотрят_на_одну_меру(
@@ -122,6 +122,8 @@ def test_сообщение_доктора_и_решение_смотрят_на
 ) -> None:
     """Оценка влезания считает контекст: 3775 МиБ свободно — float16 не влезает,
     int8 влезает; мера неизвестна — не гадаем и не подменяем модель."""
+    # Мера «свободно» — подменная: настоящая карта машины (чужой проект) тест не должен читать.
+    monkeypatch.setattr(device, "free_vram_mib", lambda: None)
     assert device.whisper_fits("large-v3", "float16", free_mib=3775) is False
     assert device.whisper_fits("large-v3", "int8_float16", free_mib=3775) is True
     assert device.whisper_fits("medium", "float16", free_mib=3775) is True
@@ -166,17 +168,18 @@ def _gen_subs_client() -> Any:
     return app.test_client()
 
 
-def test_gen_subs_берёт_замок_видеокарты(
+def test_gen_subs_распознаёт_через_сервис_без_замка(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_spy: list[str]
 ) -> None:
-    """Распознавание субтитров обязано идти под `gpu_lock`.
+    """Распознавание субтитров идёт через сервис моделей, файловый замок видеокарты НЕ берётся.
 
-    Мутация: убрать `with gpu_lock(...)` — тест краснеет (`lock_spy` пуст и внутри
-    распознавания замок не взят), а на карте окажутся два ASR разом.
+    Замок снят намеренно (30.10): слоты сервиса делят карту сами, а замок ждал бы чужой ролик.
+    Мутация: вернуть `with gpu_lock(...)` вокруг распознавания в `api/editor.py` — тест краснеет
+    (`lock_spy` не пуст).
     """
     import numpy as np
     import soundfile as sf
-    from core import asr_backends, sync as _sync, xml2ae, xmlbuild
+    from core import aicut, asr_backends, model_service, sync as _sync, xml2ae, xmlbuild  # noqa: F401
     from core.fileio import atomic_json_dump
 
     xml_file = tmp_path / "cut.xml"
@@ -192,13 +195,14 @@ def test_gen_subs_берёт_замок_видеокарты(
     monkeypatch.setitem(sys.modules, "librosa", fake_librosa)
     monkeypatch.setattr(sf, "write", lambda *a, **k: None)
 
-    inside: list[bool] = []
+    service: list[tuple[str, str]] = []
 
-    def spy_transcribe(*a: Any, **kw: Any) -> list[dict[str, Any]]:
-        inside.append(bool(lock_spy) and lock_spy[-1] == "enter:субтитры")
+    def fake_asr_words(wav: str, kind: str, model: str, opts: dict[str, Any]) -> list[dict[str, Any]]:
+        service.append((kind, model))                  # распознавание — в сервисе моделей
         return [{"w": "привет", "start": 0.1, "end": 0.5}]
 
-    monkeypatch.setattr(asr_backends, "transcribe_words", spy_transcribe)
+    monkeypatch.setattr(aicut, "warn_foreign_models", lambda *a, **k: None)
+    monkeypatch.setattr(model_service, "asr_words", fake_asr_words)
     monkeypatch.setattr(xmlbuild, "build", lambda *a, **k: {"subtitles": 1, "long_words": []})
     monkeypatch.setattr(xml2ae, "write_srt_for", lambda *a, **k: None)
 
@@ -206,8 +210,8 @@ def test_gen_subs_берёт_замок_видеокарты(
                                 json={"xml": str(xml_file), "subengine": "whisper"}, headers=H)
     assert r.status_code == 200
     assert r.get_json().get("ok") is True, r.get_json()
-    assert inside == [True], f"распознавание шло БЕЗ замка видеокарты: {lock_spy}"
-    assert lock_spy == ["enter:субтитры", "exit"], lock_spy
+    assert [k for k, _m in service] == ["whisper"], f"распознавание мимо сервиса: {service}"
+    assert lock_spy == [], f"замок видеокарты взят в субтитрах, а его сняли: {lock_spy}"
 
 
 def test_gen_subs_отдаёт_причину_нехватки_памяти(
@@ -220,7 +224,7 @@ def test_gen_subs_отдаёт_причину_нехватки_памяти(
     """
     import numpy as np
     import soundfile as sf
-    from core import asr_backends, sync as _sync, xml2ae, xmlbuild
+    from core import sync as _sync, xml2ae, xmlbuild
     from core.fileio import atomic_json_dump
 
     xml_file = tmp_path / "cut.xml"
@@ -243,14 +247,17 @@ def test_gen_subs_отдаёт_причину_нехватки_памяти(
             "whisper_gpu_fallback", "Карта 3.7 ГБ: не влезла ни одна ступень Whisper",
             where="large-v3", tried="large-v3/float16", card="3.7", err=OOM_TEXT))
 
-    monkeypatch.setattr(asr_backends, "transcribe_words", boom)
+    # Отказ сервиса распознавания (ReelsiError из счёта) доезжает до фронта с кодом; замок не берём.
+    from core import aicut, model_service
+    monkeypatch.setattr(aicut, "warn_foreign_models", lambda *a, **k: None)
+    monkeypatch.setattr(model_service, "asr_words", boom)
 
     r = _gen_subs_client().post("/api/gen_subs",
                                 json={"xml": str(xml_file), "subengine": "whisper"}, headers=H)
     d = r.get_json()
     assert d.get("err") == "whisper_gpu_fallback", f"код потерялся: {d}"
     assert "не влезла" in d.get("error", ""), d
-    assert lock_spy == ["enter:субтитры", "exit"], lock_spy
+    assert lock_spy == [], f"замок видеокарты взят в субтитрах: {lock_spy}"
 
 
 # --------------------------------------------------------------------------- #

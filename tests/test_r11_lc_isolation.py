@@ -109,7 +109,7 @@ def test_root_snapshot_watchdog_is_active():
     assert isinstance(conftest._ROOT_SNAPSHOT, dict)
     assert len(conftest._ROOT_SNAPSHOT) > 0
     assert "pyproject.toml" in conftest._ROOT_SNAPSHOT
-    assert "reelsi.py" in conftest._ROOT_SNAPSHOT
+    assert "webui.py" in conftest._ROOT_SNAPSHOT
 
     # Проверяем, что сторож роняет сессию (exitstatus = 1) при появлении нового файла в корне
     class FakeSession:

@@ -24,9 +24,12 @@ log = get_logger(__name__)
 # mask_ai_key зовёт _masked_stock (ключи стоков в ответе) — тоже алиасом: имя
 # реализации обязано жить в одном месте.
 from core.aicut.config import (mask_ai_key as _mask_ai_key,
+                               masked_connections as _masked_connections,
                                masked_profiles as _masked_profiles,
                                saved_profile_for_masked as _saved_profile_for_masked,
                                unmask_ai_key as _unmask_ai_key)
+from core.aicut.config import _prov as _profile_provider, normalize_base_url as _norm_base
+from core.aicut.config import _conn_fields as _profile_fields
 # Действия роута /api/ai_config: ветки переехали в core целиком.
 from core.aicut.config_actions import ACTIONS
 
@@ -159,6 +162,20 @@ def _masked_stock(cfg: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def _step_models(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Подключение и модель каждого шага: из его профиля (step_profile). Ключа здесь нет.
+    Ссылка на удалённое подключение: connection остаётся именем (видно, что сломано),
+    модель отдаётся как есть — без падения, поэтому strict=False."""
+    from core import aicut
+    out: dict[str, dict[str, Any]] = {}
+    for k in aicut.STEP_REASONING_DEFAULT:
+        p = (cfg.get("profiles") or {}).get(aicut.step_profile(k)) or {}
+        fields = _profile_fields(cfg, p, strict=False)
+        out[k] = {"connection": p.get("connection") or None,
+                  "model": str(fields.get("model") or "")}
+    return out
+
+
 def _ai_config_answer(cfg: dict[str, Any], full: bool = False) -> dict[str, Any]:
     """Ответ /api/ai_config — ОДНА функция на обе ветки: набор полей у них общий.
 
@@ -180,6 +197,8 @@ def _ai_config_answer(cfg: dict[str, Any], full: bool = False) -> dict[str, Any]
     ans: dict[str, Any] = {
         "active": cfg.get("active"),
         "profiles": _masked_profiles(cfg),
+        # Подключения (провайдер, адрес, ключ) — маской; ключ вводится здесь один раз
+        "connections": _masked_connections(cfg),
         "active_omni": cfg.get("active_omni") or aicut.OMNI_LOCAL,
         "active_cut_asr": cfg.get("active_cut_asr") or "gigaam",
         "active_cut_text_asr": cfg.get("active_cut_text_asr") or "",
@@ -204,6 +223,9 @@ def _ai_config_answer(cfg: dict[str, Any], full: bool = False) -> dict[str, Any]
                                 for k in aicut.STEP_REASONING_DEFAULT},
         "step_profiles": {k: aicut.step_profile(k)
                           for k in aicut.STEP_REASONING_DEFAULT},
+        # Подключение и модель КАЖДОГО шага — для выбора в настройках шага (подключение +
+        # модель из списка провайдера). Профиль старого формата: connection = null.
+        "step_models": _step_models(cfg),
         "step_local": {k: aicut.step_is_local(k)
                        for k in aicut.STEP_REASONING_DEFAULT},
         "step_concurrency": step_conc,
@@ -222,6 +244,17 @@ def _ai_config_answer(cfg: dict[str, Any], full: bool = False) -> dict[str, Any]
         # машины. Здесь она затем, чтобы интерфейс показал СОХРАНЁННЫЙ выбор сразу с
         # загрузкой настроек; сколько при этом слотов, отвечает /api/model_cap.
         "model_device": aicut.model_device_cfg(),
+        # Прогонов решения нарезки, 1..3 (⚙ → «Нарезка» → «Прогонов решения»): голосование
+        # большинством. Машинная настройка, как model_device, — отдаём сохранённое сразу.
+        "cut_votes": aicut.cut_votes(),
+        # Слушать звук при решении (⚙ → «Нарезка»): метки эмоции/громкости/тона к фразам.
+        # Машинная настройка, рядом с cut_votes — отдаём сохранённое сразу.
+        "cut_audio_tags": aicut.cut_audio_tags(),
+        # Путь решения нарезки («text» | «audio») — вкладка «Нарезка» показывает сохранённый выбор сразу.
+        "cut_path": aicut.cut_path(),
+        # Путь, которым нарезка пойдёт на самом деле: «звук» по умолчанию с неслышащей моделью
+        # идёт текстом, и сводка с настройками обязаны показывать то, что шлём.
+        "cut_path_effective": aicut.cut_path_effective(),
     }
     # Живые кодеки этой машины. Проба — микро-энкод (секунды), поэтому поля нет, пока
     # список не посчитан: GET /api/ai_config зовётся часто и обязан отвечать сразу.
@@ -240,7 +273,7 @@ def _ai_config_answer(cfg: dict[str, Any], full: bool = False) -> dict[str, Any]
         mid = (p.get("model") or "").strip()
         if not mid:
             continue
-        model_caps[mid.lower()] = aicut.catalog.caps(p.get("provider"), mid)
+        model_caps[mid.lower()] = aicut.catalog.caps(_profile_provider(cfg, p), mid)
     ans.update(image_model_hints=aicut.IMAGE_MODEL_HINTS,
                video_model_hints=aicut.VIDEO_MODEL_HINTS,
                video_models=aicut.video_model_list(),
@@ -302,6 +335,40 @@ def api_encoders() -> Response:
         return jsonify(**umsg_err(e))
 
 
+def _connection_from_body(d: dict[str, Any]) -> dict[str, Any] | None:
+    """Подключение из тела `{"connection": "<имя>"}` — его СОХРАНЁННЫЕ ключ, адрес и
+    заголовки пойдут в запрос; значения тела для них не читаются (как у маски профиля).
+    None — в теле подключения нет, работает прежняя форма."""
+    cname = jstr(d, "connection").strip()
+    if not cname:
+        return None
+    from core import aicut
+    conn = (aicut.load_ai_config().get("connections") or {}).get(cname)
+    if not isinstance(conn, dict):
+        raise ReelsiError(umsg("no_connection",
+            f"Подключение «{cname}» не найдено — выбери его в ⚙ «Подключения»", conn=cname))
+    return conn
+
+
+def _prof_from_connection(conn: dict[str, Any], d: dict[str, Any], p: Any) -> dict[str, Any]:
+    """Профиль для мини-вызова из подключения: провайдер, адрес, ключ и заголовки — от
+    подключения, модель — из тела (та, что стоит в форме профиля)."""
+    from core import aicut
+    provider = conn.get("provider") or "lmstudio"
+    base = (_norm_base(conn.get("base_url") or "")
+            or aicut.PROVIDER_PRESETS.get(provider, {}).get("base_url") or "")
+    prof: dict[str, Any] = {
+        "provider": provider,
+        "base_url": _norm_base(base),
+        "api_key": aicut.resolve_key(conn.get("api_key") or ""),
+        "model": (jstr(p or {}, "model") or jstr(d, "model")).strip(),
+        "reasoning": "off",
+        "name": jstr(d, "name") or "(тест)"}
+    if isinstance(conn.get("headers"), dict) and conn["headers"]:
+        prof["headers"] = dict(conn["headers"])
+    return prof
+
+
 @bp.route("/api/ai_test", methods=["POST"])
 def api_ai_test() -> Response:
     """Кнопка «Проверить»: мини-вызов через выбранный бэкенд. Тестирует данные из
@@ -314,7 +381,11 @@ def api_ai_test() -> Response:
         return jsonify(**umsg_err(ReelsiError(umsg("bad_profile",
                                                   "Поле profile должно быть объектом"))))
     try:
-        if p:
+        conn = _connection_from_body(d)
+        if conn is not None:
+            # Подключение из формы профиля: ключ и адрес — сохранённые у подключения
+            prof = _prof_from_connection(conn, d, p)
+        elif p:
             # Ключ-маска: ключ, адрес и заголовки берём из сохранённого профиля ЦЕЛИКОМ,
             # значения формы для них игнорируем (см. _saved_profile_for_masked) — иначе
             # чужой base_url в теле уводил настоящий ключ на свой адрес.
@@ -376,8 +447,19 @@ def api_ai_models() -> Response:
     # Ключ-маска: адрес и заголовки — тоже из сохранённого профиля (см.
     # _saved_profile_for_masked): иначе запрос со НАСТОЯЩИМ ключом уходил на
     # base_url из тела.
-    saved = _saved_profile_for_masked(p, jstr(d, "name"))
-    if saved:
+    try:
+        conn = _connection_from_body(d)
+        saved = _saved_profile_for_masked(p, jstr(d, "name")) if conn is None else None
+    except ReelsiError as e:                     # подключения нет — отказ тем же ответом, что у остальных
+        return jsonify(**umsg_err(e))
+    if conn is not None:
+        # подключение из формы профиля: ключ, адрес и заголовки — сохранённые у него
+        provider = conn.get("provider") or "lmstudio"
+        key = aicut.resolve_key(conn.get("api_key") or "")
+        raw_base = ((conn.get("base_url") or "").strip()
+                or aicut.PROVIDER_PRESETS.get(provider, {}).get("base_url") or "")
+        hdrs = conn.get("headers") if isinstance(conn.get("headers"), dict) else None
+    elif saved:
         key = aicut.resolve_key(saved.get("api_key"))
         raw_base = ((saved.get("base_url") or "").strip()
                 or aicut.PROVIDER_PRESETS.get(provider, {}).get("base_url") or "")
@@ -430,10 +512,14 @@ def api_ai_models() -> Response:
         # Возможности моделей — из каталога models.dev, а не из
         # supported_parameters ответа провайдера: это единственный источник правды.
         # Кнопка «Обновить список» заодно обновляет и каталог (force).
+        # quick (шаговый выбор модели): каталог — из кэша, без принудительного
+        # обновления, и без двух доп. запросов (картинки/видео) — иначе список
+        # грузится по ~20 с и выглядит как поломка.
+        quick = d.get("quick") is True
         efforts = {}
         default_enabled = {}
         caps = {}
-        aicut.catalog.ensure_catalog(force=True, emit=emit)
+        aicut.catalog.ensure_catalog(force=not quick, emit=emit)
         for mid in models:
             c = aicut.catalog.caps(provider, mid)
             if c.get("efforts"):
@@ -441,14 +527,15 @@ def api_ai_models() -> Response:
             if c.get("default") is not None:
                 default_enabled[(mid or "").lower()] = c["default"]
             caps[(mid or "").lower()] = {
-                k: c.get(k) for k in ("ctx_limit", "out_limit", "cost", "default")}
+                k: c.get(k) for k in ("ctx_limit", "out_limit", "cost", "default",
+                                      "audio_in", "reasoning")}
         # Выделенный Image API — отдельный каталог (/images/models): FLUX и прочие
         # чисто-картиночные модели в общий /models не попадают, а через
         # /chat/completions отвечают 404. Подмешиваем их в подсказки поля «Модель»,
         # чтобы профиль «Картинки» вообще можно было настроить, и запоминаем
         # supported_parameters (по ним gen_image решает, что можно слать).
         image: list[Any] = []
-        if provider != "anthropic":
+        if provider != "anthropic" and not quick:
             try:
                 req = http_req(base + "/images/models", headers=headers)
                 with urllib.request.urlopen(req, timeout=20) as r:
@@ -465,7 +552,7 @@ def api_ai_models() -> Response:
         # общий /models не попадают, поэтому в подсказках поля «Модель» их не было.
         # Подмешиваем и запоминаем записи (по ним video_caps фильтрует запрос).
         video: list[Any] = []
-        if provider != "anthropic":
+        if provider != "anthropic" and not quick:
             try:
                 req = http_req(base + "/videos/models", headers=headers)
                 with urllib.request.urlopen(req, timeout=20) as r:

@@ -232,7 +232,7 @@ Rules the owner checks by eye. Class and function names are taken from the code.
 - Delete = trash icon (`trash`). The `x` cross is only for "close window" and "remove a mark, tag or pair from the queue".
 - Clip-list rows have no own delete button: tick them → "Удалить выбранные" in the header. On steps 1, 2 and 3 one set in the header: "Корзина" (icon `bin` and text) and "Удалить выбранные" (square, `trash` icon), both in a frame.
 - Delete = always to trash, which can be restored; together with sources — optional. A source needed by other clips is not deleted. There is no "убрать из списка".
-- Emptying the trash permanently — only in ⚙ → "Нарезка": trash files are needed to retrain the program.
+- Emptying the trash permanently — only in ⚙ → "Инструменты", next to "Временные файлы": trash files are needed to retrain the program.
 
 ### Lists
 

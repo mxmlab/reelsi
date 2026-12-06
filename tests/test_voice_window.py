@@ -878,7 +878,7 @@ def test_live_track_is_the_denoised_voice_without_vst(monkeypatch, tmp_path):
     monkeypatch.setattr(voicefx, "VOICEFX_DIR", str(tmp_path / "_voicefx"))
     seen: list[dict[str, Any]] = []
 
-    def fake_denoise(src, dn, **kw):
+    def fake_denoise(src, dn, *a, **kw):
         seen.append(dict(dn))
         return str(tmp_path / "track.wav")
     monkeypatch.setattr(voicefx, "denoise_track", fake_denoise)

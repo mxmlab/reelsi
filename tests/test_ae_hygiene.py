@@ -32,6 +32,7 @@ sys.path.insert(0, ROOT)
 
 import api.render as render  # noqa: E402
 from core import jobstate, render_job  # noqa: E402
+import ae_fake  # noqa: E402  (подставной AfterFX по тексту мастера)
 
 
 def _fileurl(p):
@@ -131,33 +132,38 @@ def _env(monkeypatch, tmp_path):
         render_job, "find_ae",
         lambda: ("fake_AfterFX.exe", "fake_aerender.exe", "Adobe After Effects 2026")
     )
-    monkeypatch.setattr(render_job, "ae_running", lambda: False)   # в тестах AE «закрыт»
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: False)   # в тестах AE «закрыт»
 
 
 # --- (a) гигиена журнала: старый .aelog.txt удаляется ДО запуска AfterFX -----------
 
 def test_combined_deletes_stale_aelog_before_master(clips, tmp_path, monkeypatch):
-    """Набор «Один на всё»: .aelog.txt прошлого прогона (с «evalFile ok:») удаляется до
-    запуска мастера, и ни одной строки старого лога в журнал джоба не попадает."""
+    """Набор «Один на всё»: журнал части прошлого прогона (с «evalFile ok:») удаляется до
+    запуска AfterFX, и ни одной строки старого лога в журнал джоба не попадает.
+
+    Что поменялось (SV4): журнал пишет КАЖДАЯ часть в свой файл `_parts/reelsi_batch.part<k>`;
+    общего «reelsi_batch.aelog.txt» у набора больше нет. Гигиену проверяем по журналу той
+    части, которую запускают: на момент запуска её файла быть не должно.
+    """
     monkeypatch.setenv("REELSI_AE_BUILD_WORKERS", "1")
     outdir = str(tmp_path / "jsx")
     render_dir = str(tmp_path / "exp")
+    parts_dir = os.path.join(outdir, "_parts")
     os.makedirs(outdir)
     os.makedirs(render_dir)
+    os.makedirs(parts_dir)
     _env(monkeypatch, tmp_path)
-    aelog = os.path.join(outdir, "reelsi_batch.aelog.txt")
-    jsx1 = os.path.abspath(os.path.join(outdir, "01_C0233.jsx"))
-    jsx2 = os.path.abspath(os.path.join(outdir, "02_C0234.jsx"))
-    with open(aelog, "w", encoding="utf-8") as f:       # «прошлый прогон»
-        f.write("REELSI-MASTER: начат\n")
-        f.write("evalFile ok: %s\n" % jsx1)
-        f.write("evalFile ok: %s\n" % jsx2)
-        f.write("comp ok: C0233\ncomp ok: C0234\nREELSI-MASTER: готово\n")
+    stale = [os.path.join(parts_dir, f"reelsi_batch.part{k}.aelog.txt") for k in (0, 1)]
+    for p in stale:                                       # «прошлый прогон»
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("REELSI-MASTER: начат\n")
+            f.write("evalFile ok: C:/old/01_C0233.jsx\n")
+            f.write("comp ok: C0233\nREELSI-MASTER: готово\n")
     seen_at_launch = []
 
     def on_afterfx(cmd):
-        # мастер НИЧЕГО не создаёт — если старый лог пережил гигиену, он будет прочитан
-        seen_at_launch.append(os.path.isfile(aelog))
+        log = ae_fake.aelog_of(cmd)
+        seen_at_launch.append(os.path.isfile(log) if log else None)   # мастер ничего не создаёт
 
     launched = []
     _install_popen(monkeypatch, launched, on_afterfx=on_afterfx)
@@ -166,16 +172,21 @@ def test_combined_deletes_stale_aelog_before_master(clips, tmp_path, monkeypatch
     _reset_job(["01_C0233", "02_C0234"])
     render_job.run_render_combined(render.RJOB, batch, outdir, render_dir)
 
-    assert launched == ["fake_afterfx.exe"], launched
-    assert seen_at_launch == [False], "старый .aelog.txt не удалён до запуска AfterFX"
+    assert launched and all(e == "fake_afterfx.exe" for e in launched), launched
+    assert seen_at_launch and not any(seen_at_launch), (
+        "старый журнал части не удалён до запуска AfterFX: %r" % seen_at_launch)
     text = _log_text(render.RJOB)
     assert "[aelog]" not in text, "строки старого лога попали в журнал джоба:\n" + text
     assert any(f["name"] in ("01_C0233", "02_C0234") for f in render.RJOB["failed"])
 
 
 def test_combined_n3_deletes_stale_aelog_before_parts(clips, tmp_path, monkeypatch):
-    """Набор «Один на всё» (N=3): старые .aelog.txt частей и слияния удаляются до запуска
-    воркеров AfterFX, и ни одной строки старого лога в журнал джоба не попадает."""
+    """Набор «Один на всё» (потолок 3): старые журналы частей удаляются до запуска каждой
+    части, и ни одной строки старого лога в журнал джоба не попадает.
+
+    Что поменялось (SV4): число частей теперь решает конвейер, а не заранее. Проверяем то же
+    правило по запускам: журнал той части, что стартует, на момент запуска отсутствует.
+    """
     monkeypatch.setenv("REELSI_AE_BUILD_WORKERS", "3")
     outdir = str(tmp_path / "jsx")
     render_dir = str(tmp_path / "exp")
@@ -194,7 +205,7 @@ def test_combined_n3_deletes_stale_aelog_before_parts(clips, tmp_path, monkeypat
     with open(xml3, "w", encoding="utf-8") as f:
         f.write(content.replace("C0233", "C0235"))
 
-    # Старые логи частей и слияния
+    # Старые журналы частей и слияния
     stale_logs = [os.path.join(parts_dir, f"reelsi_batch.part{k}.aelog.txt") for k in range(3)]
     stale_logs.append(os.path.join(outdir, "reelsi_batch.merge.aelog.txt"))
     for p in stale_logs:
@@ -204,8 +215,8 @@ def test_combined_n3_deletes_stale_aelog_before_parts(clips, tmp_path, monkeypat
     seen_at_launch = []
 
     def on_afterfx(cmd):
-        # Если старые логи частей не удалены до запуска — они будут видны на диске
-        seen_at_launch.append(any(os.path.isfile(p) for p in stale_logs[:3]))
+        log = ae_fake.aelog_of(cmd)
+        seen_at_launch.append(os.path.isfile(log) if log else None)
 
     launched = []
     _install_popen(monkeypatch, launched, on_afterfx=on_afterfx)
@@ -215,11 +226,13 @@ def test_combined_n3_deletes_stale_aelog_before_parts(clips, tmp_path, monkeypat
     _reset_job(["01_C0233", "02_C0234", "03_C0235"])
     render_job.run_render_combined(render.RJOB, batch, outdir, render_dir)
 
-    assert launched == ["fake_afterfx.exe", "fake_afterfx.exe", "fake_afterfx.exe"], launched
-    assert seen_at_launch and not any(seen_at_launch), "старые журналы частей не удалены до запуска AfterFX"
+    assert launched and all(e == "fake_afterfx.exe" for e in launched), launched
+    assert seen_at_launch and not any(seen_at_launch), (
+        "старый журнал части не удалён до запуска AfterFX: %r" % seen_at_launch)
     text = _log_text(render.RJOB)
     assert "REELSI-OLD" not in text, "строки старого лога попали в журнал джоба:\n" + text
-    assert all(any(f["name"] == name for f in render.RJOB["failed"]) for name in ("01_C0233", "02_C0234", "03_C0235"))
+    assert all(any(f["name"] == name for f in render.RJOB["failed"])
+               for name in ("01_C0233", "02_C0234", "03_C0235"))
 
 
 def test_single_deletes_stale_aelog_before_afterfx(clips, tmp_path, monkeypatch):
@@ -254,28 +267,30 @@ def test_single_deletes_stale_aelog_before_afterfx(clips, tmp_path, monkeypatch)
 # --- (b) .aep от прошлого прогона, не обновлённый этим, успехом НЕ считается ---------
 
 def test_combined_stale_aep_not_updated_fails(clips, tmp_path, monkeypatch):
-    """Набор «Один на всё»: .aep остался от прошлого прогона и не пересохранён мастером —
-    ролики в failed, aerender не запускается, в логе прямо сказано про прошлый прогон."""
+    """Набор «Один на всё»: проект ЧАСТИ остался от прошлого прогона и не пересохранён —
+    ролики части в failed, aerender не запускается, в журнале прямо сказано про прошлый прогон.
+
+    Что поменялось (SV4): признак «.aep обновлён этим прогоном» проверяется у проекта части
+    `_parts/reelsi_batch.part<k>.aep`, а не у общего reelsi_batch.aep набора.
+    """
     monkeypatch.setenv("REELSI_AE_BUILD_WORKERS", "1")
     outdir = str(tmp_path / "jsx")
     render_dir = str(tmp_path / "exp")
+    parts_dir = os.path.join(outdir, "_parts")
     os.makedirs(outdir)
     os.makedirs(render_dir)
+    os.makedirs(parts_dir)
     _env(monkeypatch, tmp_path)
-    aep = os.path.join(outdir, "reelsi_batch.aep")
-    with open(aep, "wb") as f:
-        f.write(b"old_project")
     past = 1000000000.0                      # время «прошлого прогона»
-    os.utime(aep, (past, past))
+    for k in (0, 1):
+        aep = os.path.join(parts_dir, f"reelsi_batch.part{k}.aep")
+        with open(aep, "wb") as f:
+            f.write(b"old_project")
+        os.utime(aep, (past, past))
 
     def on_afterfx(cmd):
-        # мастер идёт и пишет журнал, но проект НЕ пересохраняет — .aep остаётся старым
-        combined_jsx = os.path.abspath(os.path.join(outdir, "Reelsi_all.jsx")).replace("\\", "/")
-        with open(os.path.join(outdir, "reelsi_batch.aelog.txt"), "w",
-                  encoding="utf-8") as f:
-            f.write("REELSI-MASTER: начат\n")
-            f.write("evalFile ok: %s\n" % combined_jsx)
-            f.write("REELSI-MASTER: готово\n")
+        # мастер идёт и пишет журнал, но проект НЕ пересохраняет — файл остаётся старым
+        ae_fake.respond(cmd, ["C0233", "C0234"], write_aep=False)
 
     launched = []
     _install_popen(monkeypatch, launched, on_afterfx=on_afterfx)
@@ -284,7 +299,8 @@ def test_combined_stale_aep_not_updated_fails(clips, tmp_path, monkeypatch):
     _reset_job(["01_C0233", "02_C0234"])
     render_job.run_render_combined(render.RJOB, batch, outdir, render_dir)
 
-    assert launched == ["fake_afterfx.exe"], "aerender запустился по старому .aep: %r" % launched
+    assert launched and all(e == "fake_afterfx.exe" for e in launched), (
+        "aerender запустился по старому .aep: %r" % launched)
     reasons = [f["reason"] for f in render.RJOB["failed"]]
     assert len(reasons) == 2, reasons
     assert all("не сохранил .aep" in r for r in reasons), reasons
@@ -294,15 +310,17 @@ def test_combined_stale_aep_not_updated_fails(clips, tmp_path, monkeypatch):
 
 
 def test_combined_n3_stale_aep_not_updated_fails(clips, tmp_path, monkeypatch):
-    """Набор «Один на всё» (N=3): .aep остался от прошлого прогона и не пересохранён
-    слиянием — ролики в failed, aerender не запускается, в логе прямо сказано про прошлый прогон."""
+    """Набор «Один на всё» (потолок 3): старый проект СЛИЯНИЯ не пересохранён — ролики в
+    failed, aerender не запускается, в журнале прямо сказано про прошлый прогон.
+
+    Что поменялось (SV4): части собираются нормально, проверка идёт на слиянии: его проект
+    reelsi_batch.aep — старый файл, а слияние его не пересохранило.
+    """
     monkeypatch.setenv("REELSI_AE_BUILD_WORKERS", "3")
     outdir = str(tmp_path / "jsx")
     render_dir = str(tmp_path / "exp")
-    parts_dir = os.path.join(outdir, "_parts")
     os.makedirs(outdir)
     os.makedirs(render_dir)
-    os.makedirs(parts_dir)
     _env(monkeypatch, tmp_path)
 
     # 3 клипа для 3 воркеров
@@ -319,32 +337,22 @@ def test_combined_n3_stale_aep_not_updated_fails(clips, tmp_path, monkeypatch):
         f.write(b"old_project")
     past = 1000000000.0                      # время «прошлого прогона»
     os.utime(aep, (past, past))
+    names = ["01_C0233", "02_C0234", "03_C0235"]
 
     def on_afterfx(cmd):
-        cmd_str = " ".join(str(c) for c in cmd)
-        if "part" in cmd_str:
-            # Части успешно собираются
-            for k in range(3):
-                part_aep = os.path.join(parts_dir, f"reelsi_batch.part{k}.aep")
-                part_aelog = os.path.join(parts_dir, f"reelsi_batch.part{k}.aelog.txt")
-                if not os.path.isfile(part_aep):
-                    with open(part_aep, "wb") as f:
-                        f.write(b"part_project")
-                if not os.path.isfile(part_aelog):
-                    with open(part_aelog, "w", encoding="utf-8") as f:
-                        f.write(f"REELSI-PART: {k} ok\n")
-        elif "merge" in cmd_str:
+        content = ae_fake.master_script(cmd)
+        if ae_fake.is_merge(content):
             # Слияние пишет журнал, но проект НЕ пересохраняет — .aep остаётся старым
-            merge_aelog = os.path.join(outdir, "reelsi_batch.merge.aelog.txt")
-            with open(merge_aelog, "w", encoding="utf-8") as f:
-                f.write("REELSI-MERGE: ok\n")
+            ae_fake.respond(cmd, names, write_aep=False)
+        else:
+            ae_fake.respond(cmd, names)
 
     launched = []
     _install_popen(monkeypatch, launched, on_afterfx=on_afterfx)
     batch = [{"xml_path": xml1, "outdir": outdir, "roto": False},
              {"xml_path": xml2, "outdir": outdir, "roto": False},
              {"xml_path": xml3, "outdir": outdir, "roto": False}]
-    _reset_job(["01_C0233", "02_C0234", "03_C0235"])
+    _reset_job(names)
     render_job.run_render_combined(render.RJOB, batch, outdir, render_dir)
 
     assert not any("aerender" in exe for exe in launched), "aerender запустился по старому .aep: %r" % launched
@@ -398,7 +406,7 @@ def test_combined_open_afterfx_stops_before_launch(clips, tmp_path, monkeypatch)
     os.makedirs(outdir)
     os.makedirs(render_dir)
     _env(monkeypatch, tmp_path)
-    monkeypatch.setattr(render_job, "ae_running", lambda: True)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: True)
     launched = []
     _install_popen(monkeypatch, launched)
     batch = [{"xml_path": clips["xml1"], "outdir": outdir, "roto": False},
@@ -422,7 +430,7 @@ def test_single_open_afterfx_stops_before_launch(clips, tmp_path, monkeypatch):
     os.makedirs(outdir)
     os.makedirs(render_dir)
     _env(monkeypatch, tmp_path)
-    monkeypatch.setattr(render_job, "ae_running", lambda: True)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: True)
     launched = []
     _install_popen(monkeypatch, launched)
     job = [{"xml_path": clips["xml1"], "outdir": outdir, "roto": False}]
@@ -462,34 +470,6 @@ def _clock(step=300.0):
         state["t"] += step
         return state["t"]
     return _fake_time
-
-
-def test_master_stall_guard_kills_silent_process(tmp_path, monkeypatch):
-    """_run_proc_master: мастер жив и молчит — предупреждение, затем снятие по лимиту
-    (не вечное ожидание). Время двигается подменой таймера, sleep'а нет."""
-    outdir = str(tmp_path)
-    jsx1 = os.path.abspath(os.path.join(outdir, "01_C0233.jsx"))
-    jsx2 = os.path.abspath(os.path.join(outdir, "02_C0234.jsx"))
-    good = [("01_C0233", "C0233", jsx1, 100),
-            ("02_C0234", "C0234", jsx2, 100)]
-    _reset_job(["01_C0233", "02_C0234"])
-    monkeypatch.setattr(render_job.subprocess, "Popen", _AliveSilent)
-    killed = []
-    monkeypatch.setattr(render_job, "kill_proc", lambda p: killed.append(p))
-    monkeypatch.setattr(render_job._time, "time", _clock(step=300.0))
-    monkeypatch.setattr(render_job._time, "sleep", lambda *a, **k: None)
-
-    render_job.run_proc_master(
-        render.RJOB,
-        "fake_AfterFX.exe", "-noui", "-r", "master.jsx",
-        good=good, render_dir=str(tmp_path / "exp"),
-        aelog_path=os.path.join(outdir, "reelsi_batch.aelog.txt"))
-
-    assert killed, "сторож не снял молчащий мастер"
-    text = _log_text(render.RJOB)
-    assert "не отвечает" in text and "прогон снят" in text, "нет сообщения о снятии:\n" + text
-    reasons = [f["reason"] for f in render.RJOB["failed"]]
-    assert any("не отвечает" in r for r in reasons), reasons
 
 
 def test_single_afx_stall_guard_kills_silent_process(tmp_path, monkeypatch):

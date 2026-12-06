@@ -324,6 +324,10 @@ def test_план_несёт_новые_ключи_для_превью(xml_subs)
         "glow_glitch": True, "glow_fx": False,
         "glow_hl": False, "glow_comp": True,
         "glow_thr": 200.0, "glow_rad": 123.0, "glow_int": 1.25,
+        # тень слов: числа ключей стиля (направление и дистанция общие для обеих строк)
+        "shadow": {"op255": 116.0, "dir": 16.0, "dist": 6.8, "soft": 34.0, "color": [0.0, 0.0, 0.0]},
+        "back_shadow": {"op255": 131.0, "dir": 16.0, "dist": 6.8, "soft": 38.0,
+                        "color": [0.0, 0.0, 0.0]},
     }
     assert plan["intro_comp_shadow"] == {"dir": 45.0, "dist": 12.0, "soft": 88.0}
     # прежняя дверь тени прекомпа (цвет/прозрачность своей камеры) не сломана:
@@ -339,6 +343,9 @@ def test_план_дефолты_для_превью(xml_subs):
         "glow_glitch": True, "glow_fx": True,
         "glow_hl": True, "glow_comp": True,
         "glow_thr": 149.0, "glow_rad": 77.0, "glow_int": 0.62,
+        "shadow": {"op255": 116.0, "dir": 16.0, "dist": 6.8, "soft": 34.0, "color": [0.0, 0.0, 0.0]},
+        "back_shadow": {"op255": 131.0, "dir": 16.0, "dist": 6.8, "soft": 38.0,
+                        "color": [0.0, 0.0, 0.0]},
     }
     assert plan["intro_comp_shadow"] == {"dir": 135.0, "dist": 0.0, "soft": 287.0}
 

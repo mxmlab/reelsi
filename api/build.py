@@ -7,8 +7,8 @@ from typing import Any
 from flask import request, jsonify, send_file, Response
 from core.project_file import write_project
 from ._core import (JOB, LOCK, bp, emit, item_done, item_fail, item_set, items_init, job_finish,
-                    job_start, journal_touch, set_progress, _never_serve, umsg_err,
-                    _cross_lock_release, jstr, sysexit_text, sidecar_path)
+                    job_busy_text, job_start, job_thread, journal_touch, set_progress, _never_serve, umsg_err,
+                    jstr, sysexit_text, sidecar_path)
 from core.umsg import ReelsiError, umsg
 from .editor import _ensure_project, _sidecar_yellow, _sidecar_caption
 from .inserts import _adopt_inserts, _insert_dest
@@ -340,20 +340,19 @@ def api_build_run() -> Response:
         for j in norm:
             j["insdest"] = _insert_dest(d)     # куда прибирать вставки (снимается в _run_build_job)
         if not job_start(kind="build", label="Сборка .jsx"):
-            raise ReelsiError(umsg("busy_wait", "Уже выполняется другая задача — дождись или смотри Логи"))
+            raise ReelsiError(umsg("busy_wait", job_busy_text("Уже выполняется другая задача — дождись или смотри Логи")))
         try:
-            threading.Thread(target=_run_build_job,
+            threading.Thread(target=job_thread(_run_build_job),
                              args=(norm, jstr(d, "mode") or "separate",
                                    jstr(d, "outdir").strip().strip('"')),
                              daemon=True).start()
         except ReelsiError: raise
         except Exception:
             # Поток не родился (RuntimeError: can't start new thread) — отпускаем ровно
-            # то, что занял job_start: иначе лок и JOB["running"] висели бы до перезапуска
+            # то, что занял job_start: иначе JOB["running"] висел бы до перезапуска
             # сервера, и сборка не запускалась бы вовсе. Образец — api/render.py.
             with LOCK:
                 JOB["running"] = False
-            _cross_lock_release()
             raise
         return jsonify(ok=True)
     except (ReelsiError, SystemExit) as e:
@@ -730,7 +729,11 @@ def api_scene() -> Response:
             from core import xml2ae
             job = jobs[0]
             job.pop("outdir", None)          # папка .jsx — только для сборки, в план не идёт
-            plan = xml2ae.scene_plan(**job)
+            # Живое превью шлёт preview=true: фон у фото не ждём, вставка идёт с исходником и
+            # помечается nobg_pending (фронт перезапросит план). Черновик (render.html) и прочие
+            # вызовы без флага ЖДУТ — иначе кадры черновика ушли бы без вырезанного фона (OQ).
+            # Флаг читается из тела явно: _norm_build_jobs его не переносит.
+            plan = xml2ae.scene_plan(preview=bool(d.get("preview")), **job)
             plan.pop("_ae", None)          # служебное для сборки .jsx — не контракт плана
             return jsonify(ok=True, plan=plan)
         except ReelsiError: raise

@@ -281,6 +281,43 @@ def test_plan_last_group_keeps_hold_window(xml_subs, tmp_path):
         "в .jsx предпоследняя группа не гаснет к субтитру: %r" % (fx,))
 
 
+def _two_on_subs(xml, last_hold, last_t=LAST_WORD):
+    """Обе группы на полосе субтитров; субтитр 5.6333 идёт после последнего слова последней.
+    last_t — момент её слова: при 5.4 субтитр лёг бы внутрь фейд-ина (0.23 с < 0.3 с), спад
+    стал бы нулевым — поэтому в тесте (а) слово ставится раньше."""
+    intro = _intro(gy=GY_ON_SUBS, words=["ПЕРВОЕ"], times=[PEN_WORD]) \
+        + _intro(gy=GY_ON_SUBS, words=["ВТОРОЕ"], times=[last_t])
+    return _plan(xml, intro, splits=[1], style={"intro_last_hold": last_hold})
+
+
+def test_last_group_fades_to_next_sub_without_shelf(xml_subs):
+    """(а) intro_last_hold=0: последняя группа на полосе субтитров гаснет к следующему
+    субтитру, как непоследняя (те же intro_hits_subs/intro_sub_window). Мутация
+    `not _last_grp` в plan_intro.py обязана тут упасть."""
+    # Фикстура: субтитры 2.633, 3.2333, 3.883, 4.833, 5.4… Слово на 2.7 даёт следующий
+    # субтитр 3.2333 (0.53 с — фейд-ин 0.3 с и спад 0.15 с влезают). Слово ровно на субтитре
+    # не годится: он «после слова» не считается (s > gmax), а слово на 5.4 даёт субтитр 5.633,
+    # который ложится внутрь фейд-ина.
+    last_t, next_sub = 2.7, 3.2333
+    last = _two_on_subs(xml_subs, 0.0, last_t)["intro"][1]
+    assert next_sub < last_t + INTRO_F_DUR + INTRO_F_OUT, (
+        "фикстура: субтитр позже окна без полки — правило и не сработало бы")
+    assert abs(last["te"] - next_sub) < 1e-3, (
+        "последняя группа без полки не гаснет к субтитру: te=%r" % last["te"])
+    assert abs(last["fade"] - styles.BASE["intro_sub_fade"]) < 1e-9, (
+        "затухание последней не равно intro_sub_fade: %r" % last["fade"])
+
+
+def test_last_group_with_shelf_keeps_hold_window(xml_subs):
+    """(б) intro_last_hold=1.0 (дефолт): полка сохранена — окно последней прежнее, с HOLD,
+    гашения к субтитру нет."""
+    last = _two_on_subs(xml_subs, 1.0)["intro"][1]
+    hold_te = LAST_WORD + INTRO_F_DUR + INTRO_HOLD + INTRO_F_OUT
+    assert abs(last["te"] - hold_te) < 1e-6, (
+        "полка последней группы срезана субтитром: te=%r" % last["te"])
+    assert abs(last["fade"] - min(styles.BASE["intro_fade"], INTRO_F_OUT)) < 1e-9
+
+
 # ---- 3-4. .jsx в node: окно прекомпа и сжатие появления ------------------------------------
 
 # Тот же стенд, что в test_intro_big (_NODE_STUB), только прекомп интро ещё и

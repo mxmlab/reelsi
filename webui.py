@@ -8,7 +8,7 @@
 static/app.css + static/app/*.js (правки фронта — там, сервер перечитывает
 шаблон на лету, F5 достаточно). Этот файл — только склейка.
 """
-import os, sys, threading, webbrowser
+import os, socket, sys, threading, webbrowser
 import json as _json
 from typing import Any, cast
 
@@ -181,7 +181,111 @@ def _drop_stale_model_service() -> bool:
         return False
 
 
+def start_voice_prefetch(log: Any = None) -> threading.Thread | None:
+    """Докачка моделей автозвука в фоне: сервер поднимается, не дожидаясь сети.
+
+    Демон-поток: не держит процесс и не блокирует запуск. `REELSI_NO_PREFETCH=1` — пропуск
+    (тесты и изолированный профиль при желании). Строки — в консоль и в лог сервера.
+    """
+    if os.environ.get("REELSI_NO_PREFETCH"):
+        return None
+
+    def _say(msg: str) -> None:
+        print(f"  {msg}", flush=True)
+        if log is not None:
+            log.info(msg)
+
+    def _run() -> None:
+        try:
+            from core import voice_auto
+            _say("модели автозвука: проверяю…")
+            status = voice_auto.cached_status()
+            missing = [k for k, ok in status.items() if not ok]
+            if not missing:
+                _say("модели автозвука: готовы")
+                return
+            _say("модели автозвука: докачиваю %s (~2 ГБ)…" % ", ".join(missing))
+            res = voice_auto.prefetch(lambda m, **kw: _say(m.format(**kw)))
+            bad = {k: v for k, v in res.items() if v != "ok"}
+            if not bad:
+                _say("модели автозвука: готовы")
+            else:
+                reason = "; ".join("%s: %s" % (k, v[len("err: "):]) for k, v in bad.items())
+                _say("модели автозвука: не скачались (%s) — докачаются при первом браке" % reason)
+        except Exception as e:  # noqa: BLE001 — фоновый прогрев не должен валить сервер
+            _say("модели автозвука: прогрев остановлен (%s)" % (e,))
+
+    th = threading.Thread(target=_run, name="voice-prefetch", daemon=True)
+    th.start()
+    return th
+
+
+def start_frvad_prefetch(log: Any = None) -> threading.Thread | None:
+    """Веса FireRedVAD (2.4 МБ) в фоне: ступень «Голос» нарезки ждёт их в сервисе.
+
+    Та же манера, что у `start_voice_prefetch`: демон-поток, строки в консоль и в лог,
+    `REELSI_NO_PREFETCH=1` — пропуск. Сбой не валит сервер: сервис скачает веса сам при первом вызове.
+    """
+    if os.environ.get("REELSI_NO_PREFETCH"):
+        return None
+
+    def _say(msg: str) -> None:
+        print(f"  {msg}", flush=True)
+        if log is not None:
+            log.info(msg)
+
+    def _run() -> None:
+        try:
+            from core import frvad
+            if frvad.cached():
+                _say("FireRedVAD: веса в кеше")
+                return
+            _say("FireRedVAD: докачиваю веса (2.4 МБ)…")
+            res = frvad.prefetch(lambda m, **kw: _say(m.format(**kw)))
+            if res.get("frvad") == "ok":
+                _say("FireRedVAD: готов")
+            else:
+                _say("FireRedVAD: не скачался (%s) — скачается при первой нарезке" % res.get("frvad", ""))
+        except Exception as e:  # noqa: BLE001 — фоновый прогрев не должен валить сервер
+            _say("FireRedVAD: прогрев остановлен (%s)" % (e,))
+
+    th = threading.Thread(target=_run, name="frvad-prefetch", daemon=True)
+    th.start()
+    return th
+
+
 def main() -> None:
+    # Разбор аргументов — первым делом: `reelsi --help` печатает справку и выходит, а не
+    # поднимает сервер (в CI такой запуск висел бы навсегда). Опций у интерфейса нет, так
+    # что любой аргумент — ошибка argparse, а не молча запущенный сервер.
+    import argparse
+    argparse.ArgumentParser(
+        prog="reelsi",
+        description="Веб-интерфейс Reelsi: без аргументов поднимает http://127.0.0.1:5001 "
+                    "(порт меняется переменной PORT).",
+    ).parse_args()
+    # Второй сервер на занятый порт не запускаем — раньше всего остального, чтобы он не трогал
+    # ни адрес сервиса моделей, ни файлы. Проверку делаем СПРОСОМ порта, а не ошибкой bind: на
+    # Windows `SO_REUSEADDR` (его ставит http.server) пускает второй процесс на занятый порт, и
+    # 30.10 на 5001 работали два сервера. Кто-то ответил на соединение — значит, сервер уже есть.
+    try:
+        socket.create_connection(("127.0.0.1", PORT), timeout=0.5).close()
+    except OSError:
+        pass  # порт никто не слушает: сервера нет, запускаем свой
+    else:
+        url = f"http://127.0.0.1:{PORT}"
+        print(f"Reelsi уже запущен: {url} — второй сервер не запускаю")
+        if not (os.environ.get("REELSI_NO_BROWSER") or os.environ.get("AUTOCUT_NO_BROWSER")):
+            webbrowser.open(url)
+        sys.exit(1)
+    # Сервис моделей гаснет вместе с этим сервером: его PID уходит детям (нарезкам) через
+    # окружение, а сервис, заведённый ими, читает его и гаснет, когда сервер умрёт (30.10).
+    from core.model_service import ENV_OWNER, ENV_OWNER_START, _hint_env, _process_create_time
+    os.environ[_hint_env(ENV_OWNER)] = str(os.getpid())
+    # Метка старта — вторая мера к PID владельца: номер после перезагрузки мог достаться чужому процессу.
+    _started = _process_create_time(os.getpid())
+    if _started is not None:
+        os.environ[_hint_env(ENV_OWNER_START)] = repr(_started)
     import atexit
     from core.applog import get_logger
     from core.paths import require_source_tree
@@ -200,6 +304,8 @@ def main() -> None:
     log.info(f"Reelsi Web UI v{APP_VERSION} -> {url} (port {port})")
     if not (os.environ.get("REELSI_NO_BROWSER") or os.environ.get("AUTOCUT_NO_BROWSER")):
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    start_voice_prefetch(log)
+    start_frvad_prefetch(log)
     app.run(port=port, threaded=True, use_reloader=False)
 
 

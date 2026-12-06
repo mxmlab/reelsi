@@ -89,17 +89,26 @@ async function pollDraft(){pollJob(pollDraft,t('Черновик mp4'),null,d=>{
 // Прокси предпросмотра спрашиваем ОТДЕЛЬНО: это не мусор, а кэш по файлу камеры
 // (десятки секунд пересборки на файл), и авто-очистка перед нарезкой их не трогает.
 // Размеры тянем заранее — иначе кнопка предлагает удалить неизвестно что.
-async function cleanTmp(){const od=val('ai_outdir').trim();if(!od){toast(t('Не задана папка результата'));return;}
-  let info=null;try{const r=await (await fetch('/api/tmp_info?outdir='+encodeURIComponent(od))).json();
-    if(!r.error)info=r;}catch(e){}
-  const oth=info?(' — '+info.other_mb+t(' МБ')):'';
-  if(!await askConfirm(t('Очистить временные файлы (_tmp)')+oth+t(' в:')+'\n'+od+'\n\n'+t('Черновики .draft.mp4 и кэш рото НЕ трогаются.')))return;
+// Чистим ВСЕ папки результата (папка каждого спикера + папка вывода приложения): сервер сам
+// берёт их из профилей, фронт выбранную папку не передаёт. Мусор и прокси-сироты удаляются
+// всегда; живые прокси — только со вторым подтверждением. Числа в окне и в тосте сходятся:
+// тост — freed_mb с сервера, окно — other_mb + orphan_mb (те же файлы).
+async function cleanTmp(){
+  let info;try{info=await (await fetch('/api/tmp_info')).json();}catch(e){toast(t('Сервер не ответил: ')+e);return;}
+  if(info.error){toast(errText(info));return;}
+  const folders=info.folders||[];
+  if(!folders.length){toast(t('Нет папок результата для очистки'));return;}
+  const r1=x=>Math.round(x*10)/10;
+  const junk=r1((info.other_mb||0)+(info.orphan_mb||0));
+  const lines=folders.map(f=>'  '+f.dir.split(/[\\/]/).pop()+' — '+r1((f.other_mb||0)+(f.orphan_mb||0))+t(' МБ')).join('\n');
+  if(!await askConfirm(t('Очистить временные файлы (_tmp) во всех папках результата?')+'\n\n'+lines+'\n\n'
+      +t('Мусор и прокси-сироты: {n} МБ',{n:junk})+'\n'+t('Черновики .draft.mp4 и кэш рото НЕ трогаются.')))return;
   let proxies=false;
-  if(info&&info.proxy_mb>0)
-    proxies=await askConfirm(t('Удалить и прокси предпросмотра ({n} МБ)?',{n:info.proxy_mb})+'\n\n'
+  if((info.live_mb||0)>0)
+    proxies=await askConfirm(t('Удалить и прокси предпросмотра ({n} МБ)?',{n:info.live_mb})+'\n\n'
       +t('Это кэш по файлу камеры, от монтажа он не зависит. Удалишь — при следующем открытии предпросмотра он пересоберётся, примерно полминуты на файл камеры.'));
   try{const d=await (await fetch('/api/clean_tmp',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({outdir:od,proxies})})).json();
+    body:JSON.stringify({proxies})})).json();
     toast(d.error?errText(d):(t('Очищено: ')+(d.freed_mb||0)+t(' МБ')));}catch(e){toast(t('Сервер не ответил: ')+e);}}
 
 // ================= modals =================
@@ -110,7 +119,21 @@ let MODALBACK={};
 function modalFocusables(m){return [...m.querySelectorAll(
   'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])')]
   .filter(e=>e.offsetParent!==null||e===document.activeElement);}
-function openModal(id){const bd=$(id);MODALBACK[id]=document.activeElement;bd.classList.add('on');
+// Порядок наложения окон: все `.backdrop` делят один z-index из CSS, и окно, открытое
+// позже (подтверждение поверх настроек), вставало ПОД уже открытым. Теперь открываемое окно
+// берёт z-index на единицу выше самого верхнего открытого сейчас (и не ниже своего CSS-базового:
+// лог #mbLog стоит поверх прогресса, z 96). closeModal снимает inline-значение — окно снова
+// на CSS-базе. Одно правило на все окна, без частных случаев.
+function modalTopZ(bd){
+  // своё inline-значение (если окно уже открыто) не считаем: база — CSS-класс .backdrop
+  bd.style.zIndex='';
+  let z=parseInt(getComputedStyle(bd).zIndex,10)||80;
+  document.querySelectorAll('.backdrop.on').forEach(b=>{if(b===bd)return;
+    const v=parseInt(b.style.zIndex||getComputedStyle(b).zIndex,10);if(v>z)z=v;});
+  return z;}
+function openModal(id){const bd=$(id);MODALBACK[id]=document.activeElement;
+  bd.style.zIndex=String(modalTopZ(bd)+1);
+  bd.classList.add('on');
   const m=bd.querySelector('.modal')||bd;
   tipArm(m);                                  // «!», нарисованные в модалке динамически
   // первым — не крестик закрытия («окно уже закрывают») и не «!»-подсказка: нужен
@@ -165,7 +188,8 @@ function _closeModal(id){
   // старую функцию (аудит 2026-08-25).
   if(id==='mbConfirm'&&CONFIRM_RESOLVE){CONFIRM_RESOLVE(false);CONFIRM_RESOLVE=null;}
   tipHide();
-  $(id).classList.remove('on');if(id==='mbPreview'){edPause();   // плеер шага 1 один — редактор
+  $(id).classList.remove('on');$(id).style.zIndex='';   // снятый наложенный z — окно снова на CSS-базе
+  if(id==='mbPreview'){edPause();   // плеер шага 1 один — редактор
     // Превью закрыли — живой хост плагинов гасим (процесс по PID, на сервере): по
     // закрытии превью не должно оставаться ни одного.
     if(typeof voiceFxHostStop==='function')voiceFxHostStop();}

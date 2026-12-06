@@ -4,6 +4,8 @@
 
 import json
 import os
+from typing import Any
+
 import pytest
 
 from core import roto
@@ -14,11 +16,25 @@ from core.umsg import ReelsiError
 
 @pytest.fixture
 def mock_roto_deps(monkeypatch):
-    """Мокаем видео-зависимости (ffmpeg, GPU-модель) для изоляции модульных тестов."""
+    """Мокаем видео-зависимости (ffmpeg, GPU-модель) для изоляции модульных тестов.
+
+    Сервис моделей здесь «считает» куски тем же счётом, что подменённый `alpha_for_video`:
+    тесты проверяют разбор ответов (ошибка, OOM, пустая маска, «Стоп»). Настоящий сервис
+    отсюда не поднимаем. Отказ сервиса проверяет отдельный тест ниже.
+    """
+    from core import model_service
+
     monkeypatch.setattr(roto, "_probe", lambda video: (1920, 1080, 25.0, 100.0))
     monkeypatch.setattr(roto, "_pick_device", lambda force=None: "cuda")
     monkeypatch.setattr(roto, "_has_frames", lambda mask: False)
     monkeypatch.setattr(roto, "release", lambda emit=None: None)
+
+    def сервис_считает(video, mask, *, start, n_frames, bottom_pct, device, job=None, seq_chunk=None):
+        return roto.alpha_for_video(video, mask, bottom_pct=bottom_pct, device=device,
+                                    seq_chunk=seq_chunk, start=start, n_frames=n_frames)
+
+    monkeypatch.setattr(model_service, "rvm_mask", сервис_считает)
+    monkeypatch.setattr(model_service, "cancel_job", lambda job: None)
 
 
 def test_alpha_for_ranges_segment_error(tmp_path, monkeypatch, mock_roto_deps):
@@ -69,6 +85,8 @@ def test_alpha_for_ranges_oom_with_retry_failure(tmp_path, monkeypatch, mock_rot
     out_dir = str(tmp_path / "out")
 
     res = roto.alpha_for_ranges(video, ranges, out_dir, failures=failures)
+    # Сервисный путь отдаёт куски по мере готовности: повтор OOM переставляет их, порядок не гарантирован.
+    failures.sort(key=lambda f: f["start"])
 
     assert len(res) == 1
     assert res[0]["start"] == 0.0
@@ -104,19 +122,25 @@ def test_alpha_for_ranges_empty_mask(tmp_path, monkeypatch, mock_roto_deps):
 
 
 def test_alpha_for_ranges_cancel(tmp_path, monkeypatch, mock_roto_deps):
-    """«Стоп» (cancel()) на втором куске — failures пуст, цикл прерван."""
+    """«Стоп» между кусками локального пути — посчитанное остаётся, failures пуст, цикл прерван.
+
+    «Стоп» нажат ПОСЛЕ первого посчитанного куска: тогда второй кусок уже не начинается.
+    Сервис здесь недоступен, и куски идут тем самым последовательным путём.
+    """
     video = str(tmp_path / "cam1.mp4")
     with open(video, "wb") as f:
         f.write(b"video_dummy")
 
-    monkeypatch.setattr(roto, "alpha_for_video", lambda vid, mask, **kw: (mask, 2.0))
+    counted = [0]
 
-    call_count = [0]
+    def mock_alpha(vid, mask, **kw):
+        counted[0] += 1
+        return (mask, 2.0)
+
+    monkeypatch.setattr(roto, "alpha_for_video", mock_alpha)
 
     def cancel():
-        call_count[0] += 1
-        # На втором вызове (перед вторым куском) сигнализируем отмену
-        return call_count[0] >= 2
+        return counted[0] >= 1
 
     failures = []
     ranges = [(0.0, 2.0), (2.0, 4.0), (4.0, 6.0)]
@@ -126,6 +150,29 @@ def test_alpha_for_ranges_cancel(tmp_path, monkeypatch, mock_roto_deps):
 
     assert len(res) == 1
     assert failures == []
+
+
+def test_сервиса_нет_ReelsiError_и_маску_здесь_не_считаем(tmp_path, monkeypatch, mock_roto_deps):
+    """Сервис недоступен: `ReelsiError` с причиной, локальный RVM (`alpha_for_video`) не зовётся (30.10).
+
+    Мутация: вернуть локальный счёт на отказе сервиса в `_alpha_service` — `calls` станет непустым, тест красный.
+    """
+    from core import model_service
+
+    video = str(tmp_path / "v.mp4")
+    open(video, "wb").close()
+
+    def недоступен(*args, **kwargs):
+        raise model_service.ServiceUnavailable("тест: сервиса моделей нет")
+
+    calls: list[Any] = []
+    monkeypatch.setattr(model_service, "rvm_mask", недоступен)
+    monkeypatch.setattr(roto, "alpha_for_video", lambda *a, **k: calls.append(a) or None)
+    with pytest.raises(ReelsiError) as ei:
+        roto.alpha_for_ranges(video, [(0.0, 4.0)], str(tmp_path / "out"))
+    assert "маска рото не посчитана" in str(ei.value)
+    assert "тест: сервиса моделей нет" in str(ei.value)
+    assert calls == [], "локальный RVM в этом процессе не должен считать маску"
 
 
 def test_mask_key_precision_and_size(tmp_path):
@@ -329,3 +376,100 @@ def test_roto_probe_reads_size_and_fps(tmp_path, monkeypatch):
 
     monkeypatch.setattr(roto.subprocess, "run", lambda *a, **k: _Out())
     assert roto._probe(video) == (1920, 1080, 50.0, "50/1")
+
+
+def _снятие_задания_шпион(monkeypatch):
+    """Подменяет `cancel_job` и пишет, по каким меткам он звал. Сервис не трогаем."""
+    from core import model_service
+
+    снято: list[str] = []
+    monkeypatch.setattr(model_service, "cancel_job", lambda job: снято.append(job) or 1)
+    return снято
+
+
+def test_сбой_одного_веера_не_снимает_чужие_куски(monkeypatch):
+    """Кусок 1 упал на `ServiceUnavailable`, кусок 2 уже ушёл в сервис и должен досчитаться.
+
+    Метка задания общая на весь рендер: `cancel_job` по сбою одного веера снимал билеты чужих
+    клипов (30.10). Снимаем только по «Стопу». Кусок 2 успевает стартовать до падения куска 1,
+    иначе его снял бы `abort` самой конструкцией веера, и тест проверял бы не то.
+    Мутация: вернуть `cancel_job(job)` по `abort` без проверки `cancel()` — `снято` непусто, тест красный.
+    """
+    import threading
+    import time
+
+    from core import model_service
+
+    снято = _снятие_задания_шпион(monkeypatch)
+    второй_начался = threading.Event()
+    посчитано: list[Any] = []
+
+    def send(item):
+        if item == 1:
+            второй_начался.wait(5)
+            raise model_service.ServiceUnavailable("тест: сервис моделей не ответил")
+        второй_начался.set()
+        time.sleep(1.0)              # дольше тика сторожа (0.5 с): кусок 2 ещё в полёте, когда кусок 1 упал
+        return item * 10
+
+    left = roto.fan_out_service([1, 2], send, job="J", cancel=lambda: False,
+                                on_done=lambda item, got: посчитано.append((item, got)),
+                                on_error=lambda item, ex: pytest.fail(f"лишний отказ: {ex}"))
+    assert посчитано == [(2, 20)], "второй кусок должен досчитаться"
+    assert left == [1], "упавший кусок уходит в возврат"
+    assert снято == [], "сбой одного веера не снимает метку задания"
+
+
+def test_стоп_снимает_задание(monkeypatch):
+    """«Стоп» снимает задание через `cancel_job`, кусок в сервис не уходит.
+
+    Мутация: убрать `cancel_job` из ветки «Стоп» сторожа — `снято` останется пустым, тест красный.
+    """
+    снято = _снятие_задания_шпион(monkeypatch)
+    отправлено: list[Any] = []
+
+    left = roto.fan_out_service([1, 2], lambda item: отправлено.append(item) or item,
+                                job="J", cancel=lambda: True,
+                                on_done=lambda item, got: None,
+                                on_error=lambda item, ex: None)
+    assert снято == ["J"]
+    assert отправлено == []
+    assert left == []
+
+
+def test_два_веера_одной_метки_второй_досчитывается_после_сбоя_первого(monkeypatch):
+    """Регрессия 30.10: два веера с ОДНОЙ меткой job. Первый падает на `ServiceUnavailable` — второй досчитывается.
+
+    Сервис держит метку снятой после `cancel_job`: каждый её вызов отвечает `Cancelled`. Со старым
+    кодом сбой первого веера снимал метку, и второй веер терял все свои куски.
+    Мутация: `cancel_job(job)` по `abort` — второй веер вернёт `[2, 3]` в возврат, тест красный.
+    """
+    import time
+
+    from core import model_service
+
+    снятые: set[str] = set()
+    monkeypatch.setattr(model_service, "cancel_job", lambda job: снятые.add(job) or 1)
+
+    def send_первый(item):
+        if item == 1:
+            raise model_service.ServiceUnavailable("тест: сервиса нет")
+        time.sleep(1.0)              # кусок 9 ещё в полёте, когда кусок 1 упал — как в рендере
+        return item
+
+    def send_второй(item):
+        if "J" in снятые:
+            raise Cancelled()
+        return item
+
+    left1 = roto.fan_out_service([1, 9], send_первый, job="J", cancel=lambda: False,
+                                 on_done=lambda item, got: None,
+                                 on_error=lambda item, ex: None)
+    assert left1 == [1]
+
+    посчитано: list[Any] = []
+    left2 = roto.fan_out_service([2, 3], send_второй, job="J", cancel=lambda: False,
+                                 on_done=lambda item, got: посчитано.append(item),
+                                 on_error=lambda item, ex: pytest.fail(f"лишний отказ: {ex}"))
+    assert sorted(посчитано) == [2, 3]
+    assert left2 == []

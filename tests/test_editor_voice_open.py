@@ -53,7 +53,8 @@ VOICE_FUNCS = (
     "voiceDbSpeakerKey", "voiceDbBySpeaker", "voiceDbOf",
     "voiceFxHostKey", "voiceFxHostPost", "voiceFxHostSync", "voiceFxHostStart",
     "voiceFxHostPoll", "voiceFxHostNotes", "voiceFxHostGone", "voiceFxHostStop",
-    "pvVoicePanel",
+    # профиль панели — с диска (pvVoicePanel зовёт speakerRefresh → speakerFresh)
+    "speakerFresh", "speakerRefresh", "pvVoicePanel",
 )
 # Дорожка голоса и объект кадра (60-preview.js)
 PREVIEW_FUNCS = (
@@ -69,7 +70,7 @@ PREVIEW_FUNCS = (
     "vtUse", "vtTick",
     # Звук редактора шага 1: буфер Web Audio, очередь блоков, часы, гейн.
     "eaOpen", "eaDecode", "eaVoice", "eaBuf", "eaSig", "eaPlan", "eaNow", "eaStop",
-    "eaStart", "eaClock", "eaSync", "eaGain", "eaOwner", "eaIsMon", "eaPlanMon", "eaCensor", "eaCensorGain", "eaPos", "dbToGain",
+    "eaStart", "eaClock", "eaSync", "eaEdgeDrag", "eaFutureSame", "eaGain", "eaOwner", "eaIsMon", "eaPlanMon", "eaCensor", "eaCensorGain", "eaPos", "dbToGain",
     "vtHostLive", "vtLivePrep", "vtStatesWait", "vtHostDown", "pvProgRow", "pvProgDrop",
 )
 # Единственный плеер шага 1 — редактор (70-editor.js)

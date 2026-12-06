@@ -93,7 +93,8 @@ def _gigaam_file_text(model: Any, arr: Any) -> str:
     os.close(fd)
     try:
         sf.write(tmp, arr, SR, subtype="PCM_16")
-        res = model.transcribe(tmp)
+        from core.gigaam_cut.asr import one_result
+        res = one_result(model, model.transcribe(tmp))
         return res.text if hasattr(res, "text") else str(res)
     finally:
         try:
@@ -174,13 +175,13 @@ def ensure_weights(repo: str, emit: Any = console_emit, retries: int = 8) -> str
     last = None
     for attempt in range(retries + 1):
         holder: dict[str, Any] = {}
-        def _dl() -> None:
+        def _dl(h: dict[str, Any]) -> None:
             try:
-                holder["path"] = snapshot_download(repo, max_workers=4)
+                h["path"] = snapshot_download(repo, max_workers=4)
             except ReelsiError: raise
             except Exception as e:  # ошибка не теряется: уходит в holder["err"] и печатается строкой «обрыв скачивания»
-                holder["err"] = e
-        th = threading.Thread(target=_dl, daemon=True)
+                h["err"] = e
+        th = threading.Thread(target=_dl, args=(holder,), daemon=True)
         th.start()
         while th.is_alive():                              # прогресс раз в ~4с
             th.join(timeout=4)
@@ -469,12 +470,11 @@ def main(args: Sequence[str] | None = None) -> None:
     else:
         engine = a.engine if a.engine else aicut.omni_local_engine()  # 'qwen' | 'gigaam'
         if engine == "gigaam":
-            import gigaam
-            from core.gigaam_cache import gigaam_dir
+            from core.gigaam_cut.asr import load_head
             print("Omni ЛОКАЛЬНО: GigaAM-v3-CTC (Загрузка...)", flush=True)
-            # download_root: веса — в общую папку GigaAM (core/gigaam_cache.py), не в
-            # `~/.cache/gigaam` пакета: на read-only домашней папке это PermissionError.
-            model = gigaam.load_model("v3_ctc", download_root=gigaam_dir())
+            # load_head передаёт download_root: веса — в общую папку GigaAM (core/gigaam_cache.py),
+            # не в `~/.cache/gigaam` пакета: на read-only домашней папке это PermissionError.
+            model = load_head("v3_ctc")
             proc = None  # Для GigaAM процессор из transformers не нужен
         else:
             print("Omni ЛОКАЛЬНО: Qwen2.5-Omni", flush=True)

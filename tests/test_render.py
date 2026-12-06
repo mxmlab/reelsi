@@ -473,7 +473,7 @@ def test_aerender_command_includes_mem_usage_single_and_batch(tmp_path, monkeypa
     monkeypatch.setattr(verify_jsx, "verify", lambda p: type("Rep", (), {"errors": []})())
     monkeypatch.setattr(render_job, "find_ae",
                         lambda: ("fake_AfterFX.exe", "fake_aerender.exe", "Adobe After Effects 2026"))
-    monkeypatch.setattr(render_job, "ae_running", lambda: False)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: False)
     monkeypatch.setattr(render_job, "aep_call_path", lambda p: (p, None))
     monkeypatch.setattr(render_job, "rendered_ok", lambda p: True)
 

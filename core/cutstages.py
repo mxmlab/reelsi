@@ -9,7 +9,8 @@
   hint     - текст для «!»-тултипа;
   default  - значение по умолчанию;
   needs    - список зависимостей (ключи ступеней, которые эта ступень включает принудительно);
-  branches - ветки ('gigaam', 'vad'), в которых ступень доступна.
+  branches - ветки, в которых ступень доступна (сейчас одна — 'gigaam');
+  replaces - ступени, которые гаснут, когда эта включена (необязательно).
 """
 from typing import Any
 
@@ -17,10 +18,10 @@ STAGES: list[dict[str, Any]] = [
     {
         "key": "pauses",
         "label": "Паузы",
-        "hint": "Вырезать паузы: по словам (speech), по энергии звука (loud) или отключить (off)",
+        "hint": "Вырезать паузы: по словам (speech) или отключить (off)",
         "default": "speech",
         "needs": [],
-        "branches": ["gigaam", "vad"],
+        "branches": ["gigaam"],
         "panel": True,
     },
     {
@@ -29,7 +30,7 @@ STAGES: list[dict[str, Any]] = [
         "hint": "Распознавание слов через ASR. Включается автоматически, если этого требуют другие ступени",
         "default": True,
         "needs": [],
-        "branches": ["gigaam", "vad"],
+        "branches": ["gigaam"],
         "panel": True,
     },
     {
@@ -47,8 +48,19 @@ STAGES: list[dict[str, Any]] = [
         "hint": "Код поверх решения ИИ: убирает повторы и оговорки, навязывает правило «оставить последний заход», возвращает вырезанное; нужен слабым моделям, с умной только портит (режет перечисления и ролевую речь)",
         "default": False,
         "needs": ["asr"],
-        "branches": ["gigaam", "vad"],
+        "branches": ["gigaam"],
         "panel": True,
+    },
+    {
+        "key": "voice",
+        "label": "Голос и паузы",
+        "hint": "Решает по звуку и словам, где голос, а где паузы, вдохи и хвосты: вырезает лишнее и ставит края кусков. Учится на правках спикера. При включённой ступени «Подгон резов», «Вздохи» и «Края по звуку» не работают",
+        "default": True,
+        "needs": ["asr"],
+        "branches": ["gigaam"],
+        "panel": True,
+        # Ступени, которые эта ступень заменяет: при её включении они гаснут (см. normalize).
+        "replaces": ["refine", "breath", "edges"],
     },
     {
         "key": "refine",
@@ -69,12 +81,21 @@ STAGES: list[dict[str, Any]] = [
         "panel": True,
     },
     {
+        "key": "edges",
+        "label": "Края по звуку",
+        "hint": "Подрезает края кусков и вдохи в паузах по звуку голоса — как режет владелец (выдох после фразы, воздух перед словом)",
+        "default": True,
+        "needs": [],
+        "branches": ["gigaam"],
+        "panel": True,
+    },
+    {
         "key": "draft",
         "label": "Черновик mp4",
         "hint": "Рендер быстрого чернового видео .draft.mp4 для предпросмотра нарезки (включается автоматически вместе с Omni-ревью, отдельной галки в интерфейсе нет)",
         "default": False,
         "needs": [],
-        "branches": ["gigaam", "vad"],
+        "branches": ["gigaam"],
         "panel": False,
     },
 ]
@@ -87,7 +108,7 @@ DEFAULTS: dict[str, Any] = {
 def normalize(raw: dict[str, Any] | None) -> tuple[dict[str, Any], str]:
     """Нормализует словарь ступеней нарезки и возвращает (stages, branch).
 
-    - pauses == 'loud' -> ветка 'vad', иначе 'gigaam';
+    - ветка всегда 'gigaam' (классическая ветка по громкости убрана);
     - asr вычисляется: True, если pauses == 'speech' или включена хоть одна
       ступень с 'asr' в needs;
     - ступени, недоступные в выбранной ветке, гасятся (не присутствуют в словаре);
@@ -103,8 +124,13 @@ def normalize(raw: dict[str, Any] | None) -> tuple[dict[str, Any], str]:
         pauses_val = "speech"
     elif pauses_val not in ("off", "speech", "loud"):
         pauses_val = "speech"
+    # «loud» (пауза по громкости) убрана вместе с классической веткой, но значение лежит
+    # в сохранённом состоянии: ui_state.json, localStorage, профили спикеров. Читаем его
+    # молча как «speech» — это не ошибка, у людей оно просто сохранено.
+    if pauses_val == "loud":
+        pauses_val = "speech"
 
-    branch = "vad" if pauses_val == "loud" else "gigaam"
+    branch = "gigaam"
 
     # Собираем разрешённые ступени для текущей ветки
     result: dict[str, Any] = {}
@@ -119,6 +145,13 @@ def normalize(raw: dict[str, Any] | None) -> tuple[dict[str, Any], str]:
         else:
             default_val = stage.get("default", False)
             result[k] = bool(raw.get(k, default_val))
+
+    # Ступень с `replaces` гасит заменяемые: список берём из данных (одно место), а не из кода.
+    for stage in STAGES:
+        if stage.get("replaces") and result.get(stage["key"]):
+            for replaced in stage["replaces"]:
+                if replaced in result:
+                    result[replaced] = False
 
     # Вычисление asr: включено, если pauses == 'speech' или любая активная ступень ветки требует asr
     needs_asr = any(
@@ -141,62 +174,3 @@ def normalize(raw: dict[str, Any] | None) -> tuple[dict[str, Any], str]:
             ordered_result[k] = result[k]
 
     return ordered_result, branch
-
-
-# Дефолтные пороги классической нарезки (ветка vad / reelsi.py).
-# Значения обязаны совпадать с тем, что ранее было захардкожено в static/app/40-queue.js:371.
-# Держатся здесь как единственный источник правды для бэкенда.
-DEFAULT_THRESHOLDS: dict[str, Any] = {
-    "model": "large-v3",
-    "scale": 50.4,
-    "vad_thresh": 18,
-    "min_silence": 0.30,
-    "pad": 0.08,
-    "cam_return": 2,
-}
-
-
-def to_reelsi_opts(
-    stages: dict[str, Any] | None = None,
-    thresholds: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Строит словарь opts для классического движка reelsi.py (ветка vad) на основе stages.
-
-    ПОЧЕМУ субтитры выключены жёстко (subs=False, srt=False):
-    Их делает отдельный шаг «Разметить всё» (/api/gen_subs) по готовому XML для любой ветки.
-    Пока reelsi.py делал их сам, кастомная нарезка тянула Whisper даже для одних пауз
-    по громкости, и быстрого прохода без GPU не получалось.
-
-    ПОЧЕМУ Whisper поднимается только при dedupe=True:
-    В reelsi.py условие загрузки модели — not (args.no_subs and args.no_dedup).
-    При subs=False и dedupe=False оба флага no_* равны True, и Whisper не импортируется вовсе.
-    """
-    norm_stages, _ = normalize(stages)
-    thresh = dict(DEFAULT_THRESHOLDS)
-    if thresholds and isinstance(thresholds, dict):
-        for k in DEFAULT_THRESHOLDS:
-            if k in thresholds and thresholds[k] is not None:
-                thresh[k] = thresholds[k]
-    elif stages and isinstance(stages, dict):
-        for k in DEFAULT_THRESHOLDS:
-            if k in stages and stages[k] is not None:
-                thresh[k] = stages[k]
-
-    return {
-        "subs": False,
-        "srt": False,
-        "no_cut": norm_stages.get("pauses") == "off",
-        # Умолчание берём из описания ступени (False), а не литералом True:
-        # как зафиксировано в подсказке ступени, с умной моделью dedupe только портит.
-        "dedup": bool(norm_stages.get("dedupe", DEFAULTS["dedupe"])),
-        "ae": False,
-        "keep": "last",
-        "aggressive": False,
-        "ai_yellow": False,
-        "model": thresh["model"],
-        "scale": thresh["scale"],
-        "vad_thresh": thresh["vad_thresh"],
-        "min_silence": thresh["min_silence"],
-        "pad": thresh["pad"],
-        "cam_return": thresh["cam_return"],
-    }

@@ -63,7 +63,7 @@ class _Word:
 
 
 class _Segment:
-    """Минимальный сегмент faster-whisper: то, что читают transcribe/selfcheck."""
+    """Минимальный сегмент faster-whisper: то, что читает transcribe."""
 
     def __init__(self) -> None:
         self.text = "привет мир"
@@ -195,28 +195,6 @@ def test_transcribe_отдаёт_модели_массив(monkeypatch: pytest.M
     assert audio.ndim == 1
     assert len(audio) == 16000
     assert [w["w"] for w in words] == ["привет", "мир"]
-
-
-# --------------------------------------------------------------------------- #
-# (в) то же в самопроверке стыков
-# --------------------------------------------------------------------------- #
-def test_selfcheck_отдаёт_модели_массив(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`selfcheck._transcribe_words` тоже передаёт массив: тот же PyAV-путь."""
-    from core import selfcheck
-
-    _stub_soundfile_read(monkeypatch, samples=8000)
-    spy = _SpyModel()
-    monkeypatch.setattr("core.transcribe.get_model", lambda *a, **kw: spy)
-
-    words = selfcheck._transcribe_words("concat.wav")
-
-    assert spy.calls, "модель не позвали вовсе"
-    audio = spy.calls[0]
-    assert isinstance(audio, np.ndarray), (
-        f"в модель ушёл {type(audio).__name__}, а не массив (PyAV 19 + faster-whisper 1.2)"
-    )
-    assert audio.dtype == np.float32 and audio.ndim == 1
-    assert words and words[0]["w"] == "привет" and "prob" in words[0]
 
 
 # --------------------------------------------------------------------------- #

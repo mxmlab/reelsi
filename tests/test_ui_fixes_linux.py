@@ -5,7 +5,7 @@
 
 Каждая проверка сторожит ровно тот дефект, из-за которого правка и делалась:
 
-1. **`setStepProfile` перерисовывает «Ум»** (`static/app/10-settings.js`). Уровни
+1. **`stepModelSave` перерисовывает «Ум»** (`static/app/10-settings.js`; раньше это была `setStepProfile`). Уровни
    размышления строятся по модели НОВОГО профиля шага; без перерисовки селект
    показывал уровни прежней модели (у неё их могло не быть вовсе — и он был бы
    `disabled`) до перезахода в настройки.
@@ -103,43 +103,50 @@ process.exit(0);
 # 1. Смена модели шага перерисовывает уровни «Ум»
 # --------------------------------------------------------------------------- #
 @node
-def test_set_step_profile_redraws_reasoning_levels(tmp_path: Any) -> None:
-    """`setStepProfile` зовёт `fillStepReasoning` — список уровней идёт от новой модели.
+def test_step_model_save_redraws_reasoning_levels(tmp_path: Any) -> None:
+    """`stepModelSave` зовёт `fillStepReasoning` — список уровней идёт от новой модели.
 
     Мутация «убрать fillStepReasoning» валит проверку: селект «Ум» остаётся с
     уровнями прежней модели (у профиля без reasoning он вдобавок `disabled`).
     """
     script = """
 const calls=[];
-let AICFG={active:'Первый',profiles:{'Первый':{model:'m1'},'Второй':{model:'m2'}},
-           step_profiles:{},reasoning_steps:{},reasoning_effective:{}};
+let AICFG={active:'Первый',profiles:{'Первый':{model:'m1'}},connections:{},
+           step_profiles:{},step_models:{},reasoning_steps:{},reasoning_effective:{}};
 function t(s){return s;}
 function toast(m){calls.push('toast');}
 function errText(d){return (d&&d.error)||String(d);}
-function fillStepProfiles(){calls.push('profiles');}
+function applyAICfg(d){calls.push('apply');}
+function stepModelRow(s){calls.push('row');}
 function fillStepReasoning(){calls.push('reasoning');}
+function fillCutPath(){calls.push('cutpath');}
 function cutSummary(){calls.push('cut');}
 function markupSummary(){calls.push('markup');}
 async function fetch(url,opt){
   return {json:async()=>({step_profiles:{cut:'Второй'},
                           reasoning_effective:{cut:'high'}})};
 }
-__SETPROFILE__
+__SAVE__
 const out={};
 (async()=>{
-  await setStepProfile({dataset:{prof:'cut'},value:'Второй'});
+  await stepModelSave('cut','OpenRouter','m2');
   out.calls=calls;
   out.profile=AICFG.step_profiles.cut;
   require('fs').writeSync(1, JSON.stringify(out)+'\\n');
   process.exit(0);
 })();
 """
-    script = script.replace("__SETPROFILE__", _fn(SETTINGS_JS, "setStepProfile"))
+    script = script.replace("__SAVE__", _fn(SETTINGS_JS, "stepModelSave"))
     out = _run_node(tmp_path, "set_profile.js", script)
 
     assert "reasoning" in out["calls"], (
         "смена модели шага не перерисовала уровни «Ум»: %r" % (out["calls"],))
-    assert "profiles" in out["calls"], out["calls"]
+    assert "row" in out["calls"], out["calls"]
+    # Смена модели шага (особенно cut_audio) меняет эффективный путь нарезки: строки пути
+    # перерисовываются ПОСЛЕ applyAICfg (он берёт cut_path_effective из ответа) и до сводки.
+    calls = out["calls"]
+    assert "cutpath" in calls, "смена модели шага не перерисовала путь решения: %r" % (calls,)
+    assert calls.index("apply") < calls.index("cutpath") < calls.index("cut"), calls
     assert out["profile"] == "Второй", out
 
 
@@ -291,7 +298,7 @@ def test_results_are_full_paths_and_label_names_the_engine(
     monkeypatch.setattr(jobs, "job_finish", lambda: None)
     monkeypatch.setattr(jobs, "set_progress", lambda *a, **k: None)
     monkeypatch.setattr(jobs, "set_stalled", lambda *a, **k: None)
-    monkeypatch.setattr(aicut, "cut_parallel_width", lambda m, r, n: 1)
+    monkeypatch.setattr(aicut, "cut_parallel_width", lambda n: 1)
     monkeypatch.setattr(aicut, "cut_asr_engine", lambda **kw: "gigaam")
 
     lines: list[str] = []
@@ -329,7 +336,7 @@ def test_results_are_full_paths_and_label_names_the_engine(
 def test_cut_engine_label_is_short_engine_name() -> None:
     """Имя движка для подписи — короткое: уточнения каталога в скобках отброшены.
 
-    Строка и так в скобках («ИИ-нарезка (… + LLM + SSM)») — вложенные читались бы
+    Строка и так в скобках («ИИ-нарезка (… + LLM)») — вложенные читались бы
     как мусор, но неизвестный движок отдаём как есть, а не пустотой.
     """
     import api.jobs as jobs
@@ -352,87 +359,59 @@ def client() -> Any:
     return app.test_client()
 
 
-def test_busy_refusal_names_the_lock_owner(client: Any, tmp_path: Any,
-                                           monkeypatch: pytest.MonkeyPatch) -> None:
-    """Лок держит сборка прокси превью — отказ нарезки называет её и её прогресс.
+def test_busy_refusal_names_own_job(client: Any, tmp_path: Any,
+                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """Двойной клик по своей нарезке — отказ называет задачу и где смотреть прогресс.
 
-    Раньше было «Уже выполняется» без имени задачи и без прогресса: непонятно ни
-    что идёт, ни где смотреть.
+    Было (SV7b, до снятия лока): отказ «Уже выполняется» приходил и от СОСЕДНЕЙ копии
+    интерфейса либо сборки прокси, которые держали межзадачный лок, и назывался через
+    имя владельца в файле лока. Лок снят: соседние задачи отказа не дают, а отказ остался
+    только повторному запуску того же держателя (JOB) — и назвать его надо по его имени.
+    Тест держит JOB в этом процессе и проверяет, что отказ назвал «ИИ-нарезку» и не трогает JOB.
     """
-    from api import _core, previewproxy
-    from core import jobstate
-
-    monkeypatch.setattr(jobstate, "JOB_LOCK_PATH", str(tmp_path / "job.lock"))
-    monkeypatch.setattr(jobstate, "_JOB_LOCK_FH", None)
-    monkeypatch.setattr(jobstate, "_JOB_LOCK_TASK", None)
-    monkeypatch.setattr(jobstate, "_JOB_LOCK_HINT", None)
-    monkeypatch.setattr(jobstate, "_PENDING_LOCK_TASK", None)
-    monkeypatch.setattr(jobstate, "_PENDING_LOCK_HINT", None)
+    from api import _core
 
     cam = tmp_path / "cam.mp4"
     cam.write_bytes(b"0")
 
-    with previewproxy.PXLOCK:
-        previewproxy.PXJOB.update(running=True, i=2, n=2, pct=40, cur="cam2.mp4")
-    # Так лок занимает боевой сборщик прокси (api/previewproxy.py).
-    previewproxy.cross_lock_task(previewproxy.PROXY_TASK, previewproxy._proxy_hint)
-    assert jobstate._cross_lock_acquire() is True
-    try:
-        r = client.post("/api/omnicut_run", json={
-            "outdir": str(tmp_path / "out"),
-            "camdirs": [str(tmp_path)],
-            "pairs": [["cam.mp4"]]})
-        d = r.get_json()
-        # Имя владельца лежит ещё и в файле лока: без своей памяти (вторая копия
-        # интерфейса) отказ всё равно назовёт задачу, а не «другую задачу».
-        saved = jobstate._JOB_LOCK_TASK
-        jobstate._JOB_LOCK_TASK = None
-        try:
-            file_owner = jobstate.cross_lock_owner()
-        finally:
-            jobstate._JOB_LOCK_TASK = saved
-    finally:
-        jobstate._cross_lock_release()
-        with previewproxy.PXLOCK:
-            previewproxy.PXJOB.update(running=False, i=0, n=0, pct=0, cur="")
-
-    assert d.get("err") == "busy", d
-    assert "сборка прокси превью" in d["error"], (
-        "отказ не назвал задачу-владельца лока: %r" % d["error"])
-    assert "камера 2 из 2" in d["error"], (
-        "отказ не назвал прогресс сборки: %r" % d["error"])
-    assert "40" in d["error"], d["error"]
     with _core.LOCK:
-        assert _core.JOB["running"] is False, "отказ оставил JOB занятым"
-    assert file_owner == previewproxy.PROXY_TASK, (
-        "имя владельца не доехало до второй копии интерфейса через файл лока: %r"
-        % (file_owner,))
-
-
-def test_busy_refusal_without_owner_keeps_the_old_text(
-        client: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Владельца не знаем (лок занят без имени) — прежний текст, без выдумок."""
-    from api import previewproxy
-    from core import jobstate
-
-    monkeypatch.setattr(jobstate, "JOB_LOCK_PATH", str(tmp_path / "job.lock"))
-    monkeypatch.setattr(jobstate, "_JOB_LOCK_FH", None)
-    monkeypatch.setattr(jobstate, "_JOB_LOCK_TASK", None)
-    monkeypatch.setattr(jobstate, "_JOB_LOCK_HINT", None)
-
-    cam = tmp_path / "cam.mp4"
-    cam.write_bytes(b"0")
-
-    assert jobstate._cross_lock_acquire() is True      # без имени задачи
+        _core.JOB.update(running=True, label="ИИ-нарезка")
     try:
         d = client.post("/api/omnicut_run", json={
             "outdir": str(tmp_path / "out"),
             "camdirs": [str(tmp_path)],
             "pairs": [["cam.mp4"]]}).get_json()
     finally:
-        jobstate._cross_lock_release()
-        with previewproxy.PXLOCK:
-            previewproxy.PXJOB["running"] = False
+        with _core.LOCK:
+            _core.JOB["running"] = False
+            _core.JOB["label"] = ""
+
+    assert d.get("err") == "busy", d
+    assert "ИИ-нарезка" in d["error"], (
+        "отказ не назвал задачу, которая уже идёт: %r" % d["error"])
+    assert "прогресс в Логах" in d["error"], d["error"]
+
+
+def test_busy_refusal_without_label_keeps_the_old_text(
+        client: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Имени задачи нет (JOB занят без метки) — прежний текст, без выдумок.
+
+    Тот же случай, что был при межзадачном локе: не знаем, что идёт, — не называем."""
+    from api import _core
+
+    cam = tmp_path / "cam.mp4"
+    cam.write_bytes(b"0")
+
+    with _core.LOCK:
+        _core.JOB.update(running=True, label="")
+    try:
+        d = client.post("/api/omnicut_run", json={
+            "outdir": str(tmp_path / "out"),
+            "camdirs": [str(tmp_path)],
+            "pairs": [["cam.mp4"]]}).get_json()
+    finally:
+        with _core.LOCK:
+            _core.JOB["running"] = False
 
     assert d.get("err") == "busy", d
     assert d["error"] == "Уже выполняется", d["error"]

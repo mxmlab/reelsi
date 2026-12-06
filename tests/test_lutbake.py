@@ -682,7 +682,7 @@ def test_lut_discrepancy_within_one_percent(tmp_path, monkeypatch):
         fx, fy, fz = x - i0, y - j0, z - k0
         out = [0.0, 0.0, 0.0]
         for ch in range(3):
-            at = lambda i, j, k: D[((k * N + j) * N + i) * 3 + ch]
+            at = lambda i, j, k, ch=ch: D[((k * N + j) * N + i) * 3 + ch]
             a = at(i0, j0, k0) + (at(i1, j0, k0) - at(i0, j0, k0)) * fx
             b2 = at(i0, j1, k0) + (at(i1, j1, k0) - at(i0, j1, k0)) * fx
             c2 = at(i0, j0, k1) + (at(i1, j0, k1) - at(i0, j0, k1)) * fx

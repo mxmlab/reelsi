@@ -25,9 +25,9 @@
 - редкие ручки (заголовки, одновременные запросы) убраны в свёрнутое «Дополнительно»;
 - адрес спрашивается только у провайдера «свой URL» — у остальных он известен.
 
-Форма разметки и сохранение данных не менялись: `aiSetForm` шлёт те же поля
-(`provider`, `base_url`, `api_key`, `headers_text`, `model`, `concurrency`), тело
-запроса к `/api/ai_config` — прежнего формата.
+Подключения и профили разведены по двум формам: сверху провайдер, адрес и ключ
+(`save_connection`), ниже подключение из списка и модель (`save_profile`). Поля
+провайдера и ключа сохранили прежние id — их находит и стережёт соседний код.
 
 Числа раскладки берутся ИЗ CSS и разметки, а не из головы: ширина колонки профилей,
 подписей, отступы и потолок модалки вычитаются из окна 1366×768 и 1920×1080 —
@@ -157,10 +157,9 @@ def _form_dom() -> str:
     """Узлы формы — те же id, что находит боевой код в index.html.
 
     Мини-DOM отдаёт null на id, которого никто не создал (как браузер), поэтому
-    список ведётся по коду: `aisList`, поля профиля и подвал `#connDirty`/`#aisStatus`.
-    `value` у полей приводится к строке, как в браузере: профиль хранит
-    `concurrency: 2` числом, и без приведения `val('ais_concurrency').trim()` падал бы
-    там, где в браузере работает.
+    список ведётся по коду: два списка (`connList`, `aisList`), форма подключения
+    (`conn_*`, а провайдер/адрес/ключ/заголовки — прежние `ais_*`), форма профиля
+    (`ais_conn`, `ais_model`, `ais_concurrency`) и подвалы `#connDirty`/`#aisStatus`/`#conn_status`.
     """
     return r"""
 resetDom();
@@ -172,74 +171,93 @@ function mk(tag,id){
   document.body.appendChild(e);
   return e;
 }
-['aisList','ais_name','ais_provider','ais_url','ais_key','ais_headers','ais_model',
- 'ais_concurrency','aisDel','aisClone','aisActive','ais_key_warn','aisStatus','ais_reas',
- 'connTestRes','connDirty','conn_url_row','connBody'].forEach((id)=>mk('div',id));
+['connList','connSec','conn_name','conn_del','conn_check','conn_res','conn_dirty','conn_status',
+ 'conn_url_row','ais_provider','ais_url','ais_key','ais_headers','ais_key_warn',
+ 'aisList','ais_name','ais_conn','ais_model','ais_concurrency','aisDel','aisClone','aisActive',
+ 'aisStatus','ais_reas','connTestRes','connDirty','connBody'].forEach((id)=>mk('div',id));
 mk('datalist','ais_models').options=[];
 """
 
 
-# Сценарий: профили как у человека — облачный «свой URL» с ключом-маской и второй,
-# провайдер которого адрес подставляет сам.
+# Сценарий: два подключения (ключ вводится один раз) и профили, которые на них ссылаются.
+# Один профиль старого формата — проверяем, что он открывается с подписью и без подключения.
 STAND = r"""
-const PROFILES={
+const CONNS={
+  'OpenRouter':{provider:'openrouter',base_url:'https://openrouter.ai/api/v1',api_key:'••••3333'},
   'CommandCode':{provider:'openai',base_url:'https://api.commandcode.ai/provider/v1',
-    api_key:'••••••••',model:'meta/muse-spark-1.3-contributor',concurrency:2,
-    headers:{'X-Test':'1'}},
-  'Flux 2 Pro':{provider:'openrouter',base_url:'https://openrouter.ai/api/v1',
-    model:'google/gemini-3.1-flash'}};
+    api_key:'••••••••',headers:{'X-Test':'1'}}};
+const PROFILES={
+  'CommandCode':{connection:'CommandCode',model:'meta/muse-spark-1.3-contributor',concurrency:2},
+  'Flux 2 Pro':{connection:'OpenRouter',model:'google/gemini-3.1-flash'}};
 const ACTIVE='CommandCode';
-AICFG={active:ACTIVE,profiles:PROFILES,active_omni:'__local__',active_image:'__off__',
+AICFG={active:ACTIVE,profiles:PROFILES,connections:CONNS,active_omni:'__local__',active_image:'__off__',
   image_rembg:true,glitch_glow:'builtin',
-  presets:{openai:{base_url:'',models:[]},openrouter:{base_url:'https://openrouter.ai/api/v1',models:[]},
-    lmstudio:{base_url:'http://localhost:1234/v1',models:[]}},
+  presets:{openai:{base_url:'',models:[],label:'OpenAI-совместимый (свой URL)'},
+    openrouter:{base_url:'https://openrouter.ai/api/v1',models:[],label:'OpenRouter'},
+    lmstudio:{base_url:'http://localhost:1234/v1',models:[],label:'LM Studio (локально)'}},
   reasoning_models:[],reasoning_examples:[]};
 // Списки шагов и видео — не предмет этого стенда (у них свои сторожа), а тянут
-// половину интерфейса: подменяем, чтобы сценарий говорил только о форме профиля.
+// половину интерфейса: подменяем, чтобы сценарий говорил только о двух формах.
 fillAIProfileSelects=function(){};
 
 const NET=[];
 let TEST_ERROR=false;
+let CHECK_ERROR=false;
+global.askConfirm=async()=>true;
+function answer(){return {active:ACTIVE,profiles:PROFILES,connections:CONNS,active_omni:'__local__',
+  active_image:'__off__',image_rembg:true,glitch_glow:'builtin'};}
 global.fetch=async(url,opts)=>{
   const body=JSON.parse((opts&&opts.body)||'{}');
   NET.push({url:String(url),body:(opts&&opts.body)||''});
+  const ok=(o)=>({ok:true,json:async()=>o});
   if(url==='/api/ai_test'){
-    if(TEST_ERROR)return {ok:true,json:async()=>({error:'нет ключа API'})};
-    return {ok:true,json:async()=>({ok:true,ms:123})};}
+    if(TEST_ERROR)return ok({error:'нет ключа API'});
+    return ok({ok:true,ms:123});}
+  if(url==='/api/ai_models'){
+    if(CHECK_ERROR)return ok({error:'нет ключа API'});
+    return ok({ok:true,models:['a/one','b/two'],reasoning_models:[],efforts:{},default_enabled:{},
+      caps:{},base_url:'https://openrouter.ai/api/v1'});}
   if(url==='/api/ai_config'&&body.action==='save_profile'){
-    PROFILES[body.name]=Object.assign({},PROFILES[body.name],{
-      provider:body.profile.provider,base_url:body.profile.base_url,
-      api_key:body.profile.api_key,model:body.profile.model,
-      concurrency:body.profile.concurrency===''?null:Number(body.profile.concurrency)});
-    return {ok:true,json:async()=>({active:ACTIVE,profiles:PROFILES,active_omni:'__local__',
-      active_image:'__off__',image_rembg:true,glitch_glow:'builtin'})};}
-  throw new Error('нежданный запрос: '+url);};
+    PROFILES[body.name]={connection:body.profile.connection,model:body.profile.model,
+      concurrency:body.profile.concurrency===''?undefined:Number(body.profile.concurrency)};
+    return ok(answer());}
+  if(url==='/api/ai_config'&&body.action==='save_connection'){
+    const c=body.connection;
+    CONNS[body.name]={provider:c.provider,base_url:c.base_url,api_key:c.api_key};
+    if(c.headers_text)CONNS[body.name].headers={'X-Test':'1'};
+    return ok(answer());}
+  if(url==='/api/ai_config'&&body.action==='delete_connection'){
+    if(body.name==='CommandCode')return ok({error:'Подключение «CommandCode» используют профили: CommandCode — сначала переведи их на другое'});
+    delete CONNS[body.name];
+    return ok(answer());}
+  throw new Error('нежданный запрос: '+url+' '+(body.action||''));};
 
 const out={};
-const typing=(id,v)=>{$(id).value=v;$('connBody').dispatch('input',{type:'input',bubbles:true});};
+const typing=(id,v,box)=>{$(id).value=v;$(box||'connBody').dispatch('input',{type:'input',bubbles:true});};
 
-// ---- 1. выбор профиля: поля из профиля, несохранённых правок нет ----
+// ---- 1. профиль открылся: подключение и модель из профиля, правок нет ----
 aiSetPick('CommandCode');
-out.picked={name:val('ais_name'),provider:val('ais_provider'),url:val('ais_url'),
-  key:val('ais_key'),headers:val('ais_headers'),model:val('ais_model'),
+out.picked={name:val('ais_name'),conn:val('ais_conn'),model:val('ais_model'),
   conc:val('ais_concurrency'),dirty:$('connDirty').textContent,
-  url_row:$('conn_url_row').style.display,active_btn:$('aisActive').style.display,
-  caps:$('ais_reas').textContent};
+  active_btn:$('aisActive').style.display,status:$('aisStatus').textContent,
+  clist:$('connList').innerHTML,list:$('aisList').innerHTML};
 
-// ---- 2. у облачного провайдера адрес скрыт: он известен ----
+// ---- 2. у другого профиля — своё подключение ----
 aiSetPick('Flux 2 Pro');
-out.other={url_row:$('conn_url_row').style.display,url:val('ais_url'),
-  dirty:$('connDirty').textContent,active_btn:$('aisActive').style.display};
+out.other={conn:val('ais_conn'),model:val('ais_model'),dirty:$('connDirty').textContent,
+  active_btn:$('aisActive').style.display};
 
-// ---- 3. правка поля -> «есть несохранённые правки» ----
+// ---- 3. правка поля профиля — признак несохранённых правок ----
 aiSetPick('CommandCode');
 typing('ais_model','meta/other-model');
 out.dirty_after=$('connDirty').textContent;
 
-// ---- 4. «Проверить»: результат рядом с кнопкой, не тостом; правка полей его гасит ----
+// ---- 4. «Проверить» профиля: результат у кнопки, тело — с подключением ----
+NET.length=0;
 await aiSetTest();
 out.test={res:$('connTestRes').textContent,cls:$('connTestRes').className,
-  status:$('aisStatus').textContent,toasts:TOASTS.slice(),net:NET.map((x)=>x.url)};
+  status:$('aisStatus').textContent,toasts:TOASTS.slice(),net:NET.map((x)=>x.url),
+  body:NET[0]?JSON.parse(NET[0].body):null};
 typing('ais_model','meta/muse-spark-1.3-contributor');
 out.test_cleared={res:$('connTestRes').textContent,cls:$('connTestRes').className};
 
@@ -250,41 +268,88 @@ out.test_err={res:$('connTestRes').textContent,cls:$('connTestRes').className,
   status:$('aisStatus').textContent};
 TEST_ERROR=false;
 
-// ---- 6. «Отмена» возвращает поля к сохранённому профилю ----
+// ---- 6. «Отмена» возвращает поля профиля к сохранённому ----
 typing('ais_model','meta/третья');
 typing('ais_concurrency','9');
 aiSetCancel();
 out.cancel={model:val('ais_model'),conc:val('ais_concurrency'),
   dirty:$('connDirty').textContent,status:$('aisStatus').textContent};
 
-// ---- 6b. новый профиль: сохранять пока нечего, «Отмена» очищает форму ----
+// ---- 6b. новый профиль: подключение по умолчанию — первое, сохранять пока нечего ----
 aiSetNew();
 typing('ais_name','Новый');
-out.new_profile={dirty:$('connDirty').textContent,del:$('aisDel').style.display,
-  clone:$('aisClone').style.display,active:$('aisActive').style.display,
-  url_row:$('conn_url_row').style.display};
+out.new_profile={conn:val('ais_conn'),dirty:$('connDirty').textContent,del:$('aisDel').style.display,
+  clone:$('aisClone').style.display,active:$('aisActive').style.display};
 aiSetCancel();
-out.new_cancel={name:val('ais_name'),model:val('ais_model'),
-  dirty:$('connDirty').textContent};
+out.new_cancel={name:val('ais_name'),model:val('ais_model'),dirty:$('connDirty').textContent};
 
-// ---- 7. провайдер «свой URL» показывает адрес; смена провайдера гасит ключ-маску ----
-aiSetPick('CommandCode');
+// ---- 7. профиль старого формата: без подключения, с подписью и пустым выбором ----
+PROFILES.Legacy={provider:'lmstudio',base_url:'http://localhost:1234/v1',api_key:'',model:'q'};
+aiSetPick('Legacy');
+out.legacy={conn:val('ais_conn'),status:$('aisStatus').textContent,cls:$('aisStatus').className};
+delete PROFILES.Legacy;
+
+// ---- 8. форма подключения: провайдер, адрес и ключ — из сохранённого ----
+connPick('OpenRouter');
+out.conn_pick={name:val('conn_name'),prov:val('ais_provider'),url:val('ais_url'),
+  key:val('ais_key'),del:$('conn_del').style.display,url_row:$('conn_url_row').style.display};
+connPick('CommandCode');
+out.conn_pick2={prov:val('ais_provider'),url:val('ais_url'),key:val('ais_key'),
+  headers:val('ais_headers'),url_row:$('conn_url_row').style.display};
+typing('ais_key','sk-new-key-0000','connSec');
+out.conn_dirty=$('conn_dirty').textContent;
+
+// ---- 9. «Проверить» подключения: несохранённое не проверяем ----
+NET.length=0;
+await connCheck();
+out.conn_check_dirty={res:$('conn_res').textContent,net:NET.map((x)=>x.url)};
+connCancel();
+out.conn_cancel={key:val('ais_key'),dirty:$('conn_dirty').textContent,status:$('conn_status').textContent};
+NET.length=0;
+await connCheck();
+out.conn_check={res:$('conn_res').textContent,cls:$('conn_res').className,net:NET.map((x)=>x.url),
+  body:NET[0]?JSON.parse(NET[0].body):null};
+
+// ---- 10. смена провайдера подключения: адрес по провайдеру, ключ-маска гаснет ----
+connPick('CommandCode');
 $('ais_provider').value='openrouter';aiSetProv();
-out.prov_other={url_row:$('conn_url_row').style.display,url:val('ais_url'),
-  key:val('ais_key'),model:val('ais_model'),warn:$('ais_key_warn').style.display};
+out.prov_other={url:val('ais_url'),key:val('ais_key'),model:val('ais_model'),
+  warn:$('ais_key_warn').style.display,url_row:$('conn_url_row').style.display};
 $('ais_provider').value='openai';aiSetProv();
 out.prov_openai={url_row:$('conn_url_row').style.display};
 
-// ---- 8. сохранение: тело запроса прежнего формата, ключ-маска не тронут ----
+// ---- 11. сохранение профиля: тело с подключением и моделью, без ключа ----
 aiSetPick('CommandCode');
-typing('ais_model','meta/muse-spark-1.3-contributor');   // правка, которую сохраняем
+typing('ais_model','meta/muse-spark-1.3-contributor');
 NET.length=0;
 await aiSetSave();
-out.save={body:NET[0]?JSON.parse(NET[0].body):null,
-  dirty:$('connDirty').textContent,status:$('aisStatus').textContent,
-  key:val('ais_key'),model:val('ais_model'),
-  profile:PROFILES.CommandCode};
-out.list=$('aisList').innerHTML;
+out.save={body:NET[0]?JSON.parse(NET[0].body):null,status:$('aisStatus').textContent,
+  dirty:$('connDirty').textContent,profile:PROFILES.CommandCode};
+
+// ---- 12. профиль без подключения не уходит на сервер ----
+aiSetPick('Flux 2 Pro');
+$('ais_conn').value='';
+NET.length=0;
+await aiSetSave();
+out.save_noconn={status:$('aisStatus').textContent,net:NET.length};
+
+// ---- 13. сохранение подключения: тело save_connection, маска ключа как есть ----
+connPick('CommandCode');
+NET.length=0;
+await connSave();
+out.conn_save={body:NET[0]?JSON.parse(NET[0].body):null,status:$('conn_status').textContent,
+  conn:CONNS.CommandCode};
+
+// ---- 14. занятое подключение не удаляется: текст отказа — в подвале формы ----
+connPick('CommandCode');
+await connDelete();
+out.conn_del_used={status:$('conn_status').textContent,names:Object.keys(CONNS)};
+
+// ---- 15. свободное подключение удаляется ----
+CONNS.Spare={provider:'groq',base_url:'',api_key:''};
+connPick('Spare');
+await connDelete();
+out.conn_del_free={status:$('conn_status').textContent,names:Object.keys(CONNS)};
 console.log(JSON.stringify(out));
 """
 
@@ -322,8 +387,10 @@ def test_body_scrolls_and_the_footer_stays_pinned() -> None:
 
     # В разметке подвал стоит ПОСЛЕ тела и содержит кнопки действий
     tab_html = _models_tab(_read(HTML))
-    assert tab_html.index('id="connBody"') < tab_html.index('class="conn-foot"'), \
-        "подвал стоит выше тела формы — при прокрутке он окажется не внизу"
+    # Подвал профиля — последний в разметке, он стоит ПОСЛЕ тела формы профиля. Подвал
+    # подключения (сверху) свой: он не прокручивается и тела профиля не касается.
+    assert tab_html.index('id="connBody"') < tab_html.rindex('class="conn-foot"'), \
+        "подвал профиля стоит выше тела формы — при прокрутке он окажется не внизу"
     # max-height/overflow в инлайне подвала — попытка «пришпилить» его руками, мимо цепочки
     assert "max-height" not in foot and "position:fixed" not in foot, foot
 
@@ -379,10 +446,12 @@ def test_buttons_are_plain_rectangles_and_only_save_is_primary() -> None:
     tab = _models_tab(_read(HTML))
     assert 'class="actbar"' not in tab, \
         "ряд кнопок профиля снова .actbar — его правило делает из кнопок пилюли"
-    assert tab.count('class="primary') == 1, \
-        "главная кнопка в форме не одна: %r" % re.findall(r'class="primary[^"]*"', tab)
+    assert tab.count('class="primary') == 2, \
+        "главных кнопок не по одной на форму: %r" % re.findall(r'class="primary[^"]*"', tab)
     assert 'id="connSave"' in tab and 'id="connCancel"' in tab, \
-        "в подвале нет пары «Отмена»/«Сохранить»"
+        "в подвале профиля нет пары «Отмена»/«Сохранить»"
+    assert 'id="conn_save"' in tab and 'id="conn_cancel"' in tab, \
+        "в подвале подключения нет пары «Отмена»/«Сохранить»"
 
     icons = re.findall(r"<button[^>]*>\s*<span data-ic=", tab)
     assert len(icons) >= 4, "значков в форме меньше четырёх: %r" % icons
@@ -453,15 +522,16 @@ def test_advanced_block_is_collapsed_and_the_address_waits_for_its_provider() ->
     """
     tab = _models_tab(_read(HTML))
 
-    m = re.search(r"<details class=\"conn-adv\"([^>]*)>", tab)
-    assert m, "в форме нет свёрнутого блока «Дополнительно»"
-    assert "open" not in m.group(1), "«Дополнительно» раскрыто по умолчанию"
-    adv = tab[tab.index('class="conn-adv"'):]
-    adv = adv[:adv.index("</details>")]
-    assert 'id="ais_headers"' in adv and 'id="ais_concurrency"' in adv, \
-        "заголовки и «Одновременных запросов» не убраны в «Дополнительно»"
-    assert "Дополнительно — заголовки, одновременные запросы" in adv, \
-        "у блока «Дополнительно» нет подписи из макета"
+    advs = re.findall(r"<details class=\"conn-adv\"([^>]*)>", tab)
+    assert len(advs) == 2, "блоков «Дополнительно» должно быть два — у подключения и у профиля: %r" % advs
+    assert all("open" not in a for a in advs), "«Дополнительно» раскрыто по умолчанию: %r" % advs
+    blocks = tab.split('class="conn-adv"')[1:]
+    head = blocks[0][:blocks[0].index("</details>")]
+    tail = blocks[1][:blocks[1].index("</details>")]
+    assert 'id="ais_headers"' in head, "заголовки не убраны в «Дополнительно» подключения"
+    assert 'id="ais_concurrency"' in tail, "одновременные запросы не убраны в «Дополнительно» профиля"
+    assert "Дополнительно — заголовки" in head, "у блока заголовков нет подписи из макета"
+    assert "Дополнительно — одновременные запросы" in tail, "у блока параллельности нет подписи"
 
     url_row = re.search(r'<div class="conn-row" id="conn_url_row"[^>]*>', tab)
     assert url_row, "в форме нет строки адреса"
@@ -478,48 +548,49 @@ def test_advanced_block_is_collapsed_and_the_address_waits_for_its_provider() ->
 
 @node
 def test_form_behavior_on_the_real_settings_script(tmp_path: Any) -> None:
-    """Боевой `10-settings.js`: выбор профиля, признак правок, «Отмена», «Проверить», сохранение.
+    """Боевой `10-settings.js`: две формы — подключение сверху, профиль снизу.
 
-    Проверяется то, что видно человеку: поля заполняются из профиля и маска ключа
-    остаётся маской, признак «есть несохранённые правки» появляется от правки поля
-    и гаснет после «Отмены», результат «Проверить» уходит в `#connTestRes` (не
-    тостом и не в подвал) и стирается при правке полей, а тело запроса на
-    сохранение — прежнего формата `ai_config`.
+    Проверяется то, что видно человеку: профиль открывается с подключением и моделью,
+    старый формат помечен подписью, признак несохранённых правок у каждой формы свой,
+    «Проверить» профиля и подключения пишут результат у своей кнопки, проверка
+    подключения не идёт по несохранённым правкам, а тела запросов — нового формата:
+    профиль несёт подключение и модель, подключение — провайдера, адрес и ключ.
     """
     res = _run_node(tmp_path, "conn_form.js", STAND)
 
-    # 1. Профиль открылся: поля из профиля, правок нет, «свой URL» показывает адрес
+    # 1. Профиль открылся: подключение и модель из профиля, правок нет
     picked = res["picked"]
     assert picked["name"] == "CommandCode", picked
-    assert picked["provider"] == "openai", picked
-    assert picked["url"] == "https://api.commandcode.ai/provider/v1", picked
-    assert picked["key"] == "••••••••", "ключ пришёл не маской: %r" % picked["key"]
-    assert picked["headers"] == "X-Test: 1", "заголовки не развернулись в текст: %r" % picked
+    assert picked["conn"] == "CommandCode", "подключение профиля не выбрано: %r" % picked
     assert picked["model"] == "meta/muse-spark-1.3-contributor", picked
     assert picked["conc"] == "2", "одновременные запросы не подставились: %r" % picked
     assert picked["dirty"] == "", "свежеоткрытый профиль помечен как изменённый"
-    assert picked["url_row"] == "", "у провайдера «свой URL» адрес скрыт"
     assert picked["active_btn"] == "none", "у активного профиля осталась кнопка «сделать активным»"
-    assert "уровни ума" in picked["caps"], "строка возможностей модели пропала: %r" % picked
+    assert "CommandCode" in picked["clist"] and "OpenRouter" in picked["clist"], \
+        "в списке подключений нет сохранённых: %r" % picked["clist"]
+    assert "＋ Новое подключение" in picked["clist"], "пункт «Новое подключение» пропал"
+    assert "••••••••" in picked["clist"] or "•••" in picked["clist"], \
+        "в списке подключений ключ не маской: %r" % picked["clist"]
 
-    # 2. У облачного провайдера адрес скрыт и профиль не «изменён» от одного открытия
+    # 2. У другого профиля — своё подключение, правок нет
     other = res["other"]
-    assert other["url_row"] == "none", "у провайдера с известным адресом строка адреса на виду"
-    assert other["url"] == "https://openrouter.ai/api/v1", \
-        "адрес провайдера не подставился (он уедет в сохранение пустым): %r" % other["url"]
+    assert other["conn"] == "OpenRouter", other
     assert other["dirty"] == "", "переключение профиля пометило форму изменённой"
     assert other["active_btn"] == "", "у неактивного профиля нет кнопки «сделать активным»"
 
-    # 3. Правка поля — признак несохранённых правок
+    # 3. Правка поля профиля — признак несохранённых правок
     assert res["dirty_after"] == "есть несохранённые правки", res["dirty_after"]
 
-    # 4. «Проверить»: результат у кнопки, подвал не тронут, тоста нет
+    # 4. «Проверить» профиля: результат у кнопки, тело — с подключением и моделью
     test = res["test"]
     assert test["res"] == "✓ работает · 123 мс", "результат проверки: %r" % test["res"]
     assert test["cls"] == "ok", "результат проверки без статуса .ok: %r" % test["cls"]
     assert test["status"] == "", "результат проверки ушёл в подвал вместо кнопки"
     assert test["toasts"] == [], "результат проверки показан тостом: %r" % test["toasts"]
     assert test["net"] == ["/api/ai_test"], test["net"]
+    assert test["body"]["connection"] == "CommandCode", test["body"]
+    assert "api_key" not in test["body"] and "base_url" not in test["body"], \
+        "проверка профиля шлёт адрес и ключ из формы, а не из подключения: %r" % test["body"]
     assert res["test_cleared"]["res"] == "" and res["test_cleared"]["cls"] == "muted", \
         "результат проверки не гаснет после правки полей: %r" % res["test_cleared"]
 
@@ -529,50 +600,90 @@ def test_form_behavior_on_the_real_settings_script(tmp_path: Any) -> None:
     assert err["cls"] == "err", err
     assert err["status"] == "", "ошибка проверки ушла в подвал: %r" % err["status"]
 
-    # 6. «Отмена» возвращает поля к сохранённому профилю
+    # 6. «Отмена» возвращает поля профиля к сохранённому
     cancel = res["cancel"]
-    assert cancel["model"] == "meta/muse-spark-1.3-contributor", \
-        "«Отмена» не вернула модель: %r" % cancel["model"]
-    assert cancel["conc"] == "2", "«Отмена» не вернула одновременные запросы: %r" % cancel["conc"]
+    assert cancel["model"] == "meta/muse-spark-1.3-contributor", cancel
+    assert cancel["conc"] == "2", cancel
     assert cancel["dirty"] == "", "после «Отмены» форма всё ещё «изменена»"
     assert cancel["status"] == "правки отменены", cancel["status"]
 
-    # 6b. Новый профиль: сохранять нечего — «Отмена» очищает форму, значки профиля скрыты
+    # 6b. Новый профиль: подключение по умолчанию — первое, значков дубля/удаления нет
     newp = res["new_profile"]
+    # по умолчанию — первое подключение из списка (порядок — порядок в конфиге)
+    assert newp["conn"] == "OpenRouter", newp
     assert newp["dirty"] == "есть несохранённые правки", newp
     assert newp["del"] == "none" and newp["clone"] == "none" and newp["active"] == "none", \
         "у нового профиля остались значки дубля/удаления/активности: %r" % newp
-    assert newp["url_row"] == "none", "у LM Studio (локальный) показан адрес"
     assert res["new_cancel"]["name"] == "" and res["new_cancel"]["model"] == "", res["new_cancel"]
     assert res["new_cancel"]["dirty"] == "", "пустая форма нового профиля помечена изменённой"
 
-    # 7. Смена провайдера показывает/прячет адрес; ключ-маска при смене адреса гаснет
-    #    (сохранённый ключ к новому адресу не подставляется — поведение не менялось)
-    assert res["prov_other"]["url_row"] == "none", "адрес остался на виду у облачного провайдера"
-    assert res["prov_other"]["url"] == "https://openrouter.ai/api/v1", res["prov_other"]
-    assert res["prov_other"]["key"] == "", "ключ-маска переехала на другой адрес: %r" % res["prov_other"]
-    assert res["prov_other"]["model"] == "", "модель осталась от другого провайдера"
-    assert res["prov_other"]["warn"] == "", "человеку не сказали, почему ключ надо ввести заново"
+    # 7. Старый формат: без подключения, подпись и пустой выбор
+    legacy = res["legacy"]
+    assert legacy["conn"] == "", legacy
+    assert legacy["status"] == "старый формат — выбери подключение", legacy
+    assert legacy["cls"] == "muted", legacy
+
+    # 8. Форма подключения: поля из сохранённого; у «своего URL» адрес на виду
+    pick = res["conn_pick"]
+    assert pick["name"] == "OpenRouter" and pick["prov"] == "openrouter", pick
+    assert pick["url"] == "https://openrouter.ai/api/v1", pick
+    assert pick["key"] == "••••3333", "ключ подключения пришёл не маской: %r" % pick["key"]
+    assert pick["del"] == "", "у сохранённого подключения нет кнопки «Удалить»"
+    assert pick["url_row"] == "none", "адрес у провайдера с известным адресом на виду"
+    pick2 = res["conn_pick2"]
+    assert pick2["headers"] == "X-Test: 1", "заголовки подключения не развернулись: %r" % pick2
+    assert res["conn_dirty"] == "есть несохранённые правки", res["conn_dirty"]
+
+    # 9. «Проверить» подключения: несохранённое не проверяется; после «Отмены» — проверяется
+    assert res["conn_check_dirty"]["res"] == "сначала сохрани подключение", res["conn_check_dirty"]
+    assert res["conn_check_dirty"]["net"] == [], "несохранённые правки ушли на проверку"
+    assert res["conn_cancel"]["key"] == "••••••••" and res["conn_cancel"]["dirty"] == "", res["conn_cancel"]
+    assert res["conn_check"]["res"] == "ок, моделей 2", res["conn_check"]
+    assert res["conn_check"]["cls"] == "ok", res["conn_check"]
+    assert res["conn_check"]["net"] == ["/api/ai_models"], res["conn_check"]
+    assert res["conn_check"]["body"] == {"connection": "CommandCode"}, \
+        "проверка подключения шлёт не имя подключения: %r" % res["conn_check"]["body"]
+
+    # 10. Смена провайдера подключения: адрес по провайдеру, ключ-маска гаснет
+    po = res["prov_other"]
+    assert po["url"] == "https://openrouter.ai/api/v1", po
+    assert po["key"] == "", "ключ-маска переехала на другой адрес: %r" % po
+    assert po["warn"] != "none", "человеку не сказали, почему ключ надо ввести заново"
+    assert po["url_row"] == "none", po
     assert res["prov_openai"]["url_row"] == "", "у «своего URL» адрес не показался"
 
-    # 8. Сохранение: формат тела прежний, ключ-маска уходит как есть (сервер её узнаёт)
+    # 11. Сохранение профиля: тело — подключение и модель, без ключа и адреса
     save = res["save"]
     body = save["body"]
     assert body is not None, "сохранение не сходило на сервер"
     assert body["action"] == "save_profile" and body["name"] == "CommandCode", body
-    assert set(body["profile"]) == {"provider", "base_url", "api_key", "headers_text",
-                                    "model", "concurrency"}, \
-        "формат ai_config разъехался: %r" % sorted(body["profile"])
-    assert body["profile"]["api_key"] == "••••••••", \
-        "нетронутый ключ ушёл не маской — сервер посчитает его новым: %r" % body["profile"]
-    assert body["profile"]["headers_text"] == "X-Test: 1", body["profile"]
-    assert body["profile"]["concurrency"] == "2", body["profile"]
-    assert save["dirty"] == "", "после сохранения форма помечена изменённой"
+    assert set(body["profile"]) == {"connection", "model", "concurrency"}, \
+        "формат профиля разъехался: %r" % sorted(body["profile"])
+    assert body["profile"]["connection"] == "CommandCode", body["profile"]
     assert save["status"] == "сохранено", save["status"]
-    assert save["profile"]["model"] == "meta/muse-spark-1.3-contributor", \
-        "правка модели не доехала до сервера: %r" % save["profile"]
+    assert save["dirty"] == "", "после сохранения форма помечена изменённой"
+    assert save["profile"]["model"] == "meta/muse-spark-1.3-contributor", save["profile"]
 
-    # 9. Список профилей не пострадал: активный — с точкой, имя — в .nm
-    assert '<span class="dot">●</span>' in res["list"], "активный профиль потерял точку"
-    assert '<span class="nm">' in res["list"], "имя профиля больше не в .nm (многоточие не сработает)"
-    assert "＋ Новый профиль" in res["list"], "пункт «Новый профиль» пропал из списка"
+    # 12. Профиль без подключения не уходит на сервер
+    assert res["save_noconn"]["net"] == 0, res["save_noconn"]
+    assert res["save_noconn"]["status"] == "⚠ выбери подключение", res["save_noconn"]
+
+    # 13. Сохранение подключения: тело save_connection; маска ключа уходит как есть
+    csave = res["conn_save"]
+    assert csave["body"]["action"] == "save_connection", csave
+    assert csave["body"]["name"] == "CommandCode" and csave["body"]["old_name"] == "CommandCode", csave
+    assert csave["body"]["connection"]["api_key"] == "••••••••", \
+        "нетронутый ключ подключения ушёл не маской: %r" % csave["body"]
+    assert set(csave["body"]["connection"]) == {"provider", "base_url", "api_key", "headers_text"}, \
+        csave["body"]
+    assert csave["status"] == "сохранено", csave
+
+    # 14. Занятое подключение не удаляется: отказ виден в подвале формы подключения
+    used = res["conn_del_used"]
+    assert "используют профили" in used["status"], used
+    assert "CommandCode" in used["names"], used
+
+    # 15. Свободное подключение удаляется и пропадает из списка
+    free = res["conn_del_free"]
+    assert "Spare" not in free["names"], free
+    assert free["status"] == "подключение удалено", free

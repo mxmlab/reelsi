@@ -84,7 +84,7 @@ def _mixed_run(monkeypatch, tmp_path, pairs):
     monkeypatch.setattr(jobs, "set_stalled", lambda *a, **k: None)
     monkeypatch.setattr(jobs, "emit", lambda *a, **k: None)
     from core import aicut
-    monkeypatch.setattr(aicut, "cut_parallel_width", lambda m, r, n: 1)
+    monkeypatch.setattr(aicut, "cut_parallel_width", lambda n: 1)
     with LOCK:
         JOB.update(cancel=False, running=True, done=False, results=[], failed=[], items=[])
 

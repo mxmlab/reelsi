@@ -684,7 +684,8 @@ AE_FULL = r"""// SPDX-License-Identifier: AGPL-3.0-or-later
         }
         // фото -> прекомп (унификация размеров), анимация поверх прекомпа
         var pit=imp(ins.media); if(!pit) continue; toBin(pit,"Вставки");
-        var pc=app.project.items.addComp("INS "+fname, W, H, 1.0, Math.max(DUR,1), FPS); toBin(pc,"Вставки");
+        var PH=H; try{ PH=%(ins_pc_h)s; }catch(e){}   // высота прекомпа: с фото, если на нём маска (ins_pc_h в plan_ae)
+        var pc=app.project.items.addComp("INS "+fname, W, PH, 1.0, Math.max(DUR,1), FPS); toBin(pc,"Вставки");
         %(ins_plate_layer)svar inner=pc.layers.add(pit);
         inner.property("ADBE Transform Group").property("ADBE Position").setValue(%(ins_photo_pos)s);
         try{ var _iw=pit.width; if(_iw){ var _f=W/_iw;   // тянем фото под ширину композа

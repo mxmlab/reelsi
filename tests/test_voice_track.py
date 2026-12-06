@@ -467,7 +467,6 @@ def test_proxy_build_reports_real_percent_before_it_ends(clip: Any,
     monkeypatch.setattr(draftrender, "_src_fps", lambda s: 25.0)
     monkeypatch.setattr(draftrender, "_src_dur", lambda s: 10.0)
     monkeypatch.setattr(draftrender, "hw_encoder", lambda refresh=False: None)
-    monkeypatch.setattr(previewproxy, "_cross_lock_release", lambda: None)
 
     seen: list[tuple[int, bool]] = []           # (pct, файл уже на месте?) в момент приёма
 

@@ -140,7 +140,8 @@ def _synthetic_clip(tmp_path, name="clip.mp4", dur=1):
 def fake_rvm(monkeypatch):
     import torch
     monkeypatch.setattr(roto, "_probe", lambda video: (320, 180, 10.0, 10))
-    monkeypatch.setattr(roto, "_load", lambda: (_FakeRVM(), "cpu", torch.float32))
+    # `track` теперь передаёт устройство (`_load(device)`): подмена принимает аргументы.
+    monkeypatch.setattr(roto, "_load", lambda *a, **k: (_FakeRVM(), "cpu", torch.float32))
     monkeypatch.setattr(roto, "release", lambda emit=None: None)
 
 

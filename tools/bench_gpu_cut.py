@@ -869,11 +869,15 @@ def _start_service(args: argparse.Namespace) -> float | None:
     started = time.monotonic()
     if not model_service.ensure_started():
         return None
-    for loaded in (model_service.preload(str(args.asr_model)),
-                   model_service.preload_breath(),
-                   model_service.preload_emo()):
-        if not loaded:
-            return None
+    if not model_service.preload(str(args.asr_model)):
+        return None
+    # preload_breath/preload_emo без сервиса не возвращают False, а бросают ServiceUnavailable
+    # (запасного пути нет, 30.10): ловим здесь, иначе прогон падает вместо «сервиса нет».
+    try:
+        model_service.preload_breath()
+        model_service.preload_emo()
+    except model_service.ServiceUnavailable:
+        return None
     return time.monotonic() - started
 
 

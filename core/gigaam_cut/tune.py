@@ -50,6 +50,10 @@ EDGE_IN_MAX = 0.15    # сек: максимум добора назад (ата
 EDGE_OUT_MAX = 0.35   # сек: максимум добора вперёд (хвост слова)
 EDGE_TAIL = 0.03      # сек: чуть воздуха после затухания, чтобы не рубить на спаде
 SNAP_DB = 12.0        # дБ над уровнем шума: ниже — считаем «тихо»
+# Нижний предел порога «тихо» от уровня РЕЧИ (27.10). SNAP_DB меряется от пола шума,
+# а автозвук глушит паузы и опускает пол: выдох и хвост куска (−40 дБ к речи) тогда
+# считались «звуком», и край уходил за них. None = выключено (поведение main).
+SPEECH_REL_DB: float | None = None
 # Один тихий кадр — ещё НЕ конец волны: внутри слова есть провалы (смычка перед
 # «п/т/к», пауза между слогами), и рез по первому же кадру ниже порога садился
 # в середину волны — на слух это обрубленное слово. Концом волны считаем только
@@ -83,6 +87,14 @@ HOLE_AIR = 0.03       # сек: сколько воздуха оставить �
 # спектральных порогов (кашель бывает громче речи) и не рискует речью: режем
 # только то, что лежит ВНЕ слов, да ещё и с запасом WORD_PAD по краям.
 WORD_PAD = 0.08       # сек: запас вокруг слова — CTC подрезает хвосты, отдаём их речи
+# Края по звуку (ступень «Края по звуку», 28.10): правило владельца с его правок,
+# замер на стенде vadbench (56 клипов). Порог — дБ ниже медианы речи
+# клипа; pad_head/pad_tail — запас до начала и после конца речи; hole — дыра без речи
+# длиннее этого режется. Значения стенда, не подгонка под один клип.
+EDGE_DB = 22.0        # дБ ниже опоры речи: тише — не речь (выдох, хвост)
+EDGE_PAD_HEAD = 0.045 # сек: воздух перед первым словом куска
+EDGE_PAD_TAIL = 0.16  # сек: хвост после последнего слова куска
+EDGE_HOLE = 0.30      # сек: участок без речи внутри куска длиннее — вырезаем
 
 HEAL_SEG = 1.2        # сек: короче — обрывок фразы, которому нужно продолжение
 HEAL_RUN = 4          # слов: столько максимум дорезанного продолжения возвращаем
@@ -127,6 +139,9 @@ _CUT_GLOBALS = {          # ключ профиля -> имя модульной
     "edge_out_max": "EDGE_OUT_MAX", "word_pad": "WORD_PAD",
     "hole_min": "HOLE_MIN", "min_keep": "MIN_KEEP", "min_island": "MIN_ISLAND",
     "silence_sec": "SILENCE_SEC", "dedupe": "DEDUPE",
+    "speech_rel_db": "SPEECH_REL_DB",
+    "edge_db": "EDGE_DB", "edge_pad_head": "EDGE_PAD_HEAD",
+    "edge_pad_tail": "EDGE_PAD_TAIL", "edge_hole": "EDGE_HOLE",
 }
 # Снимок умолчаний при импорте модуля:
 # apply_speaker(name) всегда начинает с чистого листа, а apply_speaker(None)
@@ -503,6 +518,40 @@ def breath_detector_ready() -> bool:
     return ok
 
 
+def _cut_cough(keep: Any, assign: Any, wav_path: str, words: Any, emit: Any = console_emit,
+               service: bool = False) -> tuple[Any, Any, list[Any]]:
+    """Кашель и «кхе» короткими окнами CED (`breath.cough_events`) и их вырезание.
+
+    Отдельно от вздохов: вздохи ловит модель, обученная на ручной доводке, а кашель —
+    правило по окнам 0.2 с, модель ему не нужна. Поэтому шаг работает и без вздохов,
+    и без breath_model.json. Сбой CED — строка лога и дальше без кашля; отказ сервиса
+    и ошибки звука идут наверх, как у вздохов, — вызывающий посчитает шаг заново.
+    Все события (с полем `вырезано`) уходят в `.breaths.json`: редактор их рисует.
+    """
+    from core import breath
+    try:
+        ev = breath.cough_events(wav_path, keep, words, service=service)
+    except ReelsiError: raise
+    except model_service.ServiceUnavailable: raise
+    except Exception as ex:
+        emit("  кашель/«кхе» не отработал ({err_type}: {err})",
+             err_type=type(ex).__name__, err=str(ex), flush=True)
+        return keep, assign, []
+    if not ev:
+        return keep, assign, []
+    keep2, cut, parents = breath.apply_cough(keep, ev, min_island=MIN_ISLAND)
+    if cut:
+        keep = keep2
+        if assign is not None:
+            assign = [assign[p] for p in parents]
+    emit("  кашель/«кхе» (окна): вырезано {n} ({sec:.1f}с), помечено {m}",
+         n=len(cut), sec=sum(c["t1"] - c["t0"] for c in cut), m=len(ev) - len(cut),
+         flush=True)
+    for e in ev:
+        e["вырезано"] = any(abs(e["t0"] - c["t0"]) < 1e-6 for c in cut)
+    return keep, assign, ev
+
+
 def _cut_breaths(keep: list[tuple[float, float]], assign: list[Any] | None, wav_path: str, words: Any, out: str, emit: Any = console_emit, service: bool = False) -> tuple[list[tuple[float, float]], list[Any] | None, list[Any]]:
     """Вздохи/«кхе» после подгона резов: уверенные вырезаем, спорные — в сайдкар.
 
@@ -529,37 +578,45 @@ def _cut_breaths(keep: list[tuple[float, float]], assign: list[Any] | None, wav_
     except ReelsiError: raise
     except model_service.ServiceUnavailable: raise
     except Exception as ex:
+        # Сбой детектора не отменяет кашля: его считает отдельный шаг ниже.
         emit("  детектор вздохов не отработал ({err_type}: {err})",
              err_type=type(ex).__name__, err=str(ex), flush=True)
-        return keep, assign, []
-    if not marks:
-        return keep, assign, []
-    p_cut = float((SPEAKER or {}).get("breath_p_cut") or breath.P_CUT)
-    p_mark = float((SPEAKER or {}).get("breath_p_mark") or breath.P_MARK)
-    if p_cut != breath.P_CUT:
-        emit("  вздохи: порог реза {p_cut:.2f} (общий {p_cut_def:.2f}) — из профиля спикера",
-             p_cut=p_cut, p_cut_def=breath.P_CUT, flush=True)
-    # min_island — из профиля: у кого-то живой кусок в 0.3с это ещё содержание
-    keep2, cut, parents = breath.apply(keep, marks, p_cut=p_cut, min_island=MIN_ISLAND)
-    if cut:
-        keep = keep2
-        if assign is not None:
-            assign = [assign[p] for p in parents]
-        emit("  вздохи/«кхе»: вырезано {count} ({sec:.1f}с) — {classes}",
-             count=len(cut), sec=sum(m["t1"] - m["t0"] for m in cut),
-             classes=", ".join(sorted({m["класс"] for m in cut})), flush=True)
-    show = [m for m in marks if m["p"] >= p_mark]
-    for m in show:
-        m["вырезано"] = any(abs(m["t0"] - c["t0"]) < 1e-6 for c in cut)
+    show: list[Any] = []
+    if marks:
+        from core import breath
+        p_cut = float((SPEAKER or {}).get("breath_p_cut") or breath.P_CUT)
+        p_mark = float((SPEAKER or {}).get("breath_p_mark") or breath.P_MARK)
+        if p_cut != breath.P_CUT:
+            emit("  вздохи: порог реза {p_cut:.2f} (общий {p_cut_def:.2f}) — из профиля спикера",
+                 p_cut=p_cut, p_cut_def=breath.P_CUT, flush=True)
+        # min_island — из профиля: у кого-то живой кусок в 0.3с это ещё содержание
+        keep2, cut, parents = breath.apply(keep, marks, p_cut=p_cut, min_island=MIN_ISLAND)
+        if cut:
+            keep = keep2
+            if assign is not None:
+                assign = [assign[p] for p in parents]
+            emit("  вздохи/«кхе»: вырезано {count} ({sec:.1f}с) — {classes}",
+                 count=len(cut), sec=sum(m["t1"] - m["t0"] for m in cut),
+                 classes=", ".join(sorted({m["класс"] for m in cut})), flush=True)
+        show = [m for m in marks if m["p"] >= p_mark]
+        for m in show:
+            m["вырезано"] = any(abs(m["t0"] - c["t0"]) < 1e-6 for c in cut)
+        if len(show) > len(cut):
+            emit("  вздохи/«кхе»: помечено для редактора {count} (спорные)",
+                 count=len(show) - len(cut), flush=True)
+    # Кашель — после вздохов и НЕЗАВИСИМО от них: при пустом marks ранний return
+    # пропускал бы кашель вовсе — так и было на клипе с кашлем у самого слова.
+    keep, assign, cough = _cut_cough(keep, assign, wav_path, words,
+                                     emit=emit, service=service)
+    show = show + cough
+    # Сайдкар пишем ВСЕГДА, когда шаг отработал, — даже пустым списком: иначе после
+    # перенарезки без находок редактор показал бы метки прошлого прогона.
     try:
         json.dump(show, open(os.path.splitext(out)[0] + ".breaths.json", "w",
                              encoding="utf-8"), ensure_ascii=False, indent=1)
     except ReelsiError: raise
     except Exception as ex:
         emit("  сайдкар вздохов не записался: {err}", err=str(ex), flush=True)
-    if len(show) > len(cut):
-        emit("  вздохи/«кхе»: помечено для редактора {count} (спорные)",
-             count=len(show) - len(cut), flush=True)
     return keep, assign, show
 
 
@@ -602,6 +659,14 @@ def refine_keep(keep: list[tuple[float, float]], wav_path: str, words: Any = Non
         return keep, list(range(len(keep)))
     _autotune_db(db, floor, emit=emit)
     thr = floor + SNAP_DB
+    if SPEECH_REL_DB is not None:
+        # Нижний предел от уровня речи: см. комментарий у SPEECH_REL_DB (27.10)
+        sp = db[db > floor + ONSET_DB]
+        if sp.size >= 10:
+            med = float(np.median(sp))
+            thr = max(thr, med - SPEECH_REL_DB)
+            emit("  край по речи: порог {thr:.1f} дБ (речь {med:.1f} − {rel:.0f})",
+                 thr=thr, med=med, rel=SPEECH_REL_DB, flush=True)
     n = len(db)
     # затишье в кадрах: одним и тем же числом меряем и края кусков, и хвосты слов
     # в маске речи — иначе добранный по звуку хвост волны маска считала бы дырой

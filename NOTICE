@@ -40,6 +40,7 @@ Whisper large-v3 (OpenAI)             MIT
 Qwen2.5-Omni (Alibaba)                Apache-2.0      https://github.com/QwenLM/Qwen2.5-Omni
 GigaAM (Sber / salute-developers)     see upstream    https://github.com/salute-developers/GigaAM
 CED-tiny (mispeech/ced-tiny)          Apache-2.0      https://huggingface.co/mispeech/ced-tiny
+FireRedVAD (FireRedTeam)              Apache-2.0      https://github.com/FireRedTeam/FireRedVAD
 Robust Video Matting (PeterL1n)       GPL-3.0         https://github.com/PeterL1n/RobustVideoMatting
 
 Robust Video Matting is loaded through torch.hub, which fetches both weights and

@@ -4,11 +4,11 @@
 """Сторожевые тесты кастомной нарезки и панели ступеней.
 
 Тест проверяет:
-- /api/cutstages возвращает список ступеней, дефолты и дефолтные пороги из cutstages.py;
+- /api/cutstages возвращает список ступеней и дефолты из cutstages.py, без порогов VAD;
 - в JS (static/app/*.js) нет своей копии списка ступеней — список грузится с сервера;
 - галка #chk_dedupe убрана со страницы (templates/index.html), а ключ dedupe сохраняется и читается в состоянии UI;
 - кнопка #runclassic называется «Кастом» и запускает кастомную нарезку;
-- контейнеры #cut_stages_list и #vad_thresholds_box присутствуют во вкладке «Нарезка».
+- контейнер #cut_stages_list есть во вкладке «Нарезка», блока порогов VAD уже нет.
 """
 import io
 import json
@@ -41,18 +41,17 @@ def js():
 
 
 def test_api_cutstages_endpoint_contract(client):
-    """Роут /api/cutstages отдаёт STAGES, DEFAULTS и DEFAULT_THRESHOLDS из cutstages.py."""
+    """Роут /api/cutstages отдаёт STAGES и DEFAULTS из cutstages.py; пороги VAD из ответа убраны."""
     res = client.get("/api/cutstages")
     assert res.status_code == 200
     data = res.get_json()
     assert "stages" in data
     assert "defaults" in data
-    assert "threshold_defaults" in data or "thresholds" in data
+    assert "threshold_defaults" not in data
+    assert "thresholds" not in data
 
     assert data["stages"] == cutstages.STAGES
     assert data["defaults"] == cutstages.DEFAULTS
-    thresh = data.get("threshold_defaults") or data.get("thresholds")
-    assert thresh == cutstages.DEFAULT_THRESHOLDS
 
 
 def test_no_hardcoded_stages_list_in_js(js):
@@ -95,13 +94,14 @@ def test_runclassic_button_is_custom(html, js):
     assert "runCustom" in js
 
 
-def test_stages_markup_containers_exist_in_html(html):
-    """Во вкладке «Нарезка» есть контейнеры списка ступеней и порогов VAD."""
+def test_stages_markup_containers_exist_in_html(html, js):
+    """Во вкладке «Нарезка» есть контейнер списка ступеней; блока порогов VAD и
+    радио «по громкости» больше нет ни в разметке, ни в JS (ветку убрали)."""
     assert 'id="cut_stages_list"' in html
-    assert 'id="vad_thresholds_box"' in html
-    assert 'id="vad_thresh"' in html
-    assert 'id="vad_min_silence"' in html
-    assert 'id="vad_pad"' in html
+    for gone in ('id="vad_thresholds_box"', 'id="vad_thresh"', 'id="vad_min_silence"',
+                 'id="vad_pad"'):
+        assert gone not in html, f"{gone} остался в разметке"
+    assert 'value="loud"' not in js, "радио «по громкости» осталось в панели ступеней"
 
 
 def test_draft_stage_hidden_from_panel_but_present_in_contract(client, js):
@@ -131,22 +131,25 @@ def test_draft_stage_hidden_from_panel_but_present_in_contract(client, js):
 def test_runcustom_does_not_send_separate_draft_field(js):
     """runCustom() не шлёт отдельное поле draft (значение передаётся только внутри stages)."""
     rc_start = js.index("async function runCustom()")
-    rc_end = js.index("const runClassic=runCustom;", rc_start)
+    rc_end = js.index("// ---- единое ядро поллинга джоба", rc_start)
     rc_body = js[rc_start:rc_end]
 
     assert "stages:CUT_STAGES" in rc_body or "stages: CUT_STAGES" in rc_body
     assert "draft:" not in rc_body, "runCustom всё ещё шлёт отдельное поле draft"
+    # Классическая ветка убрана: единственный путь — /api/omnicut_run, и runClassic нет.
+    assert "/api/run'" not in js, "фронт всё ещё зовёт удалённый роут /api/run"
+    assert "const runClassic" not in js, "алиас runClassic должен быть удалён"
 
 
 def test_chk_draft_removed_draft_follows_review(html, js):
-    """Галка #chk_draft убрана (черновик следует за Omni-ревью):
-    в templates/index.html нет id="chk_draft", в static/app/*.js нет chk_draft,
-    галка #chk_review на месте, а cut_stages сохраняется и восстанавливается в состоянии UI.
+    """Галка #chk_draft убрана; вместе с ней убрана и галка #chk_review (Omni-ревью
+    удалён 2026-10-24): в templates/index.html нет ни одной из них, в static/app/*.js
+    нет обращений к chk_draft и chk_review, а cut_stages сохраняется и восстанавливается.
     """
-    # Галки chk_draft нет на странице и в JS, а chk_review на месте
     assert 'id="chk_draft"' not in html, "chk_draft должна быть убрана со страницы"
     assert "chk_draft" not in js, "в static/app/*.js не должно быть обращений к chk_draft"
-    assert 'id="chk_review"' in html, "галка #chk_review должна быть на странице"
+    assert 'id="chk_review"' not in html, "галка #chk_review должна быть убрана со страницы"
+    assert "chk_review" not in js, "в static/app/*.js не должно быть обращений к chk_review"
 
     # Сохранение состояния включает cut_stages
     st_body = js[js.index("function stateObj()"):js.index("function saveState()")]
@@ -155,4 +158,21 @@ def test_chk_draft_removed_draft_follows_review(html, js):
     # Восстановление состояния восстанавливает cut_stages
     app_body = js[js.index("function applyState(s)"):js.index("function restoreState()")]
     assert "s.cut_stages" in app_body
+
+
+def test_api_cutstages_отдаёт_replaces(client):
+    """Правило «какая ступень кого заменяет» приходит с сервера — в JS своей копии нет."""
+    data = client.get("/api/cutstages").get_json()
+    voice = next(s for s in data["stages"] if s["key"] == "voice")
+    assert voice["replaces"] == ["refine", "breath", "edges"]
+
+
+def test_заменённые_ступени_disabled_при_включённом_голосе(js):
+    """Галки заменённых ступеней снимаются и отключаются, пока включён «Голос»; значения не трогаются."""
+    assert "function replacedBy(k)" in js
+    assert "replacedBy(k)" in js and "chk.disabled=!!by" in js
+    assert "заменена ступенью «{name}»" in js
+    # Сохранённое значение не переписываем: галка показывает !!curVal только когда ступень не заменена.
+    render = js[js.index("function renderCutStagesUI()"):js.index("function onAsrClick(e)")]
+    assert "chk.checked=by?false:!!curVal" in render
 

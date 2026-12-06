@@ -920,3 +920,45 @@ def test_repo_tree_guards_are_pinned_to_one_xdist_group():
         "тесты, читающие дерево с неотслеживаемыми файлами, без "
         f"@pytest.mark.xdist_group(\"{REPO_TREE_XDIST_GROUP}\"): "
         + ", ".join(f"{name}:{line}" for name, line in unmarked))
+
+
+# --------------------------------------------------------------------------- #
+# onnxruntime ставит установщик, а не requirements.txt
+# --------------------------------------------------------------------------- #
+# Два пакета в одном окружении конфликтуют: у владельца onnxruntime-gpu, и строка
+# `onnxruntime` в requirements.txt поставила бы CPU-колесо поверх него (core/ort_gpu.py).
+# Поэтому установщик ставит onnxruntime, только если он не импортируется; CI и образ ставят его явно.
+_ORT_REQ = re.compile(r"onnxruntime(-gpu)?\b", re.IGNORECASE)
+
+
+def test_onnxruntime_не_в_requirements():
+    """Ни одна строка-требование в requirements*.txt не называет onnxruntime (комментарии можно).
+
+    Мутация: вернуть `onnxruntime>=1.23,<2` в requirements.txt — тест красный.
+    """
+    bad = []
+    for name in ("requirements.txt", "requirements-optional.txt", "requirements-dev.txt"):
+        for number, raw in enumerate(_read(ROOT / name).splitlines(), 1):
+            line = raw.split(" #", 1)[0].strip()
+            if line and not line.startswith("#") and _ORT_REQ.match(line):
+                bad.append(f"{name}:{number}: {line}")
+    assert not bad, ("onnxruntime в requirements — ставит установщик, не файл: "
+                     "см. комментарий в requirements.txt\n  " + "\n  ".join(bad))
+
+
+def test_ci_и_образ_ставят_onnxruntime_явно():
+    """В CI и в docker-образе есть строка `pip install … onnxruntime`."""
+    for path in (CI_YML, DOCKERFILE):
+        installs = [line for line in _read(path).splitlines()
+                    if "pip install" in line and re.search(r"\bonnxruntime\b", line)]
+        assert installs, f"{path.relative_to(ROOT).as_posix()}: нет строки pip install с onnxruntime"
+
+
+def test_установщики_проверяют_импорт_до_установки():
+    """install.ps1 и install.sh сначала пробуют `import onnxruntime`, и только потом ставят."""
+    for name in ("install.ps1", "install.sh"):
+        text = _read(ROOT / name)
+        check = text.find("import onnxruntime")
+        install = text.find("pip install onnxruntime")
+        assert check != -1 and install != -1 and check < install, (
+            f"{name}: нет проверки импорта onnxruntime перед установкой")

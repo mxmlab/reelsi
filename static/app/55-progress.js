@@ -75,6 +75,30 @@ const PROGEV={
 // ней прокручивается список. Всё остальное — либо ещё не начато, либо уже кончилось.
 const PROG_BUSY={cut:1,probe:1,align:1,subs:1,yellow:1,inserts:1,files:1,intro:1,
   jsx:1,check:1,aep:1,render:1,proxy:1,voice:1,video:1,setup:1,think:1,answer:1,waiting:1,retry:1};
+// Доля шага в работе ролика — для общего процента (jobProg в 40-queue). Шаг `voice:*` — голос
+// ~10 % ролика, `asr` ~30 %, `decide` ~60 %, `build` ~90 %; ролик без шага — 5 %, чтобы занятый
+// ролик не стоял на нуле. Внутри шага хода нет: это честная оценка, не замер.
+const PROGSHARE={asr:0.30,decide:0.60,build:0.90};
+function progStepShare(step){
+  const s=String(step||'');
+  if(!s)return 0.05;
+  if(s.indexOf('voice:')===0)return 0.10;
+  return PROGSHARE[s]!=null?PROGSHARE[s]:0.05;}
+// Доля задания по строкам роликов: готовые — целиком, занятые — по доле шага, делим на N.
+// progress.i тут не нужен: он номер НАЧАТОГО клипа и при параллельных клипах сразу равен N.
+function progItemsFrac(items,n){
+  let sum=0;
+  for(const it of items){
+    if(it.stage==='done')sum+=1;
+    else if(PROG_BUSY[it.stage||'wait'])sum+=progStepShare(it.step);}
+  return Math.min(1,sum/n);}
+// Наибольшая доля за задание: процент не идёт назад. Сбрасывается в progOpen.
+let PROGFRAC=0;
+// «Режу» держится весь клип и при голосе врёт. Если клип сейчас на голосе, честный этап —
+// его голосовой шаг из PROGSTEP; такого клипа нет — ''.
+function progVoiceStepText(){
+  const it=PROGITEMS.find(x=>PROG_BUSY[x.stage||'wait']&&String(x.step||'').indexOf('voice:')===0);
+  return (it&&PROGSTEP[it.step])||'';}
 
 // ================= «строка лога → код события»: ОДНО место =================
 // Часть роутов (ИИ-разметка, генерация видео) отдаёт прогресс только строкой лога:
@@ -246,7 +270,7 @@ function progOpen(opts){
   // Новое задание — своя очередь: список клиентского прогона (разметка, ИИ-интро)
   // снимается здесь (а если задание серверное — ещё и в опросе статуса, по d.running),
   // и queueRender снова рисует серверные items.
-  LOCALQ=null;PROGQ=null;
+  LOCALQ=null;PROGQ=null;PROGFRAC=0;
   PROG={title:opts.title||t('Работаю…'),t0:Date.now(),eta:null,done:false};
   PROGITEMS=(opts.items||[]).map(it=>Object.assign({name:'',stage:'wait',detail:'',pct:null,path:'',reason:''},it));
   $('progStage').textContent=PROG.title;$('progSub').textContent='';
@@ -312,6 +336,21 @@ function progStatusText(it){
   if(it.pct!=null&&it.pct>0&&it.pct<1&&(ev==='render'||ev==='video'||ev==='proxy'||ev==='voice'))
     return t('{label} {p}%',{label:label,p:Math.round(it.pct*100)});
   return label;}
+// Ход работы внутри этапа клипа (`items[].step`, служебная строка STEP= из нарезки). Коды —
+// те же, что `core/jobstate.ITEM_STEPS`; мелкой строкой под этапом, цвет статуса не меняется.
+const PROGSTEP={
+  'voice:check':t('голос: проверка звука'),
+  'voice:restore':t('голос: восстановление (Sidon)'),
+  'voice:ok':t('голос: в порядке'),
+  'voice:pauses':t('голос: паузы и громкость'),
+  'voice:chain':t('голос: шумодав и плагины'),
+  'voice:done':t('голос: готово'),
+  'voice:off':t('голос: обработка выключена'),
+  'asr':t('распознавание'),
+  'decide':t('решение нарезки'),
+  'build':t('сборка'),
+  'head':t('считаю трекинг'),
+};
 // Строка ролика: имя (обрезано многоточием по CSS, полное — в title) + человеческий
 // статус. Второй строкой — то, что есть сказать человеку.
 function progRowHTML(it,i){
@@ -321,12 +360,17 @@ function progRowHTML(it,i){
   const name=String(it.name||'');
   const note=progNoteText(it);
   // У ошибки причина уже несёт слово «ошибка» — второй раз его в подсказку не пишем.
-  const title=[name,(ev==='error'?[note||st]:[st,note])].flat().filter(Boolean).join(' — ');
+  // Ход шага (`voice:*`, `asr`, `decide`…) — ЕДИНСТВЕННАЯ подпись строки вместо этапа. Этап
+  // «режу» держится весь клип, и при голосе он врал. Второй строкой шаг не выводим: в окне
+  // один ролик — одна строка.
+  const stepTxt=(ev!=='done'&&ev!=='error'&&it.step&&PROGSTEP[it.step])?PROGSTEP[it.step]:'';
+  const stTxt=stepTxt||progStatusText(it);
+  const title=[name,(ev==='error'?[note||st]:[stTxt,note])].flat().filter(Boolean).join(' — ');
   return '<div class="qrow'+(PROG_BUSY[ev]?' qcur':'')+'" id="qrow_'+i+'"'
     +(title?' title="'+esc(title)+'"':'')+'>'
     +'<span class="qname">'+esc(name)
     +(note?'<span class="qdetail">'+esc(note)+'</span>':'')+'</span>'
-    +'<span class="qstage '+cls+'">'+esc(progStatusText(it))+'</span></div>';}
+    +'<span class="qstage '+cls+'">'+esc(stTxt)+'</span></div>';}
 // Единственная дверь серверных строк: опрос статуса зовёт queueRender(d) и рисует
 // d.items. Пока жив клиентский прогон (LOCALQ), серверные items не рисуются никогда —
 // иначе в окне разметки висел список ПРОШЛОЙ нарезки.

@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -40,7 +41,7 @@ SPEAKER = "Голос"
 # и именно их обязан читать каждый потребитель — иначе обработка молча выключится.
 OLD_FX: dict[str, Any] = {"denoise": {"on": True, "engine": "deepfilter", "atten_db": 40},
                           "vst": [], "cut": False, "final": False}
-OFF_FX: dict[str, Any] = {"denoise": {"on": False}, "vst": []}
+OFF_FX: dict[str, Any] = {"denoise": {"on": False}, "vst": [], "auto": False}   # обработка выключена целиком
 
 
 def _noop(*a: Any, **k: Any) -> None:
@@ -65,6 +66,12 @@ def voicefx_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     voices = tmp_path / "speakers"
     voices.mkdir()
     monkeypatch.setattr(speakers, "SPEAKER_DIR", str(voices))
+    # Место под RoFormer — аренда сервиса; в тестах сервиса нет. Пустое место: шумодав тесты
+    # подменяют сами, без подмены запекание падало бы «сервис моделей не запустился».
+    @contextlib.contextmanager
+    def _slot(emit: Any, cancelled: Any) -> Any:
+        yield
+    monkeypatch.setattr(voicefx, "_roformer_slot", _slot)
     return d
 
 
@@ -220,11 +227,14 @@ def test_bake_route_returns_ready_voice(clip: tuple[str, str]) -> None:
     # Превью играет дорожку шумодава из КЕША (ключ — исходник и настройки шумодава,
     # плагинов в нём нет), а `<стем>.voice.wav` рядом с XML остаётся читателям
     # AE/DRP/XML и запросом превью не трогается.
-    track = voicefx.denoise_cache_path(cam1, voicefx.normalize_fx(OLD_FX)["denoise"])
+    # Автозвук выключен: дорожка лежит по ключу исходника. С автозвуком (по умолчанию) готовность
+    # идёт по дорожке ПОВЕРХ автозвука — это покрывает tests/test_voice_track_auto.py.
+    prev_fx = dict(OLD_FX, auto=False)
+    track = voicefx.denoise_cache_path(cam1, voicefx.normalize_fx(prev_fx)["denoise"])
     os.makedirs(os.path.dirname(track), exist_ok=True)
     _write_wav(track, 0.1)
 
-    d = c.post("/api/voicefx_bake", json={"xml": xml, "src": cam1, "fx": OLD_FX}).get_json()
+    d = c.post("/api/voicefx_bake", json={"xml": xml, "src": cam1, "fx": prev_fx}).get_json()
     assert d["ok"] is True and d["ready"] is True and d["running"] is False, d
     assert d["path"] == track, "готовая дорожка не отдана"
     assert os.path.isfile(voice), "итоговый трек рядом с XML пропал"
@@ -277,7 +287,8 @@ def test_bake_route_reports_progress_from_the_denoiser(clip: tuple[str, str],
 
     def fake_run(cmd: list[str], **kw: Any) -> Any:
         cmd = [str(x) for x in cmd]
-        _write_wav(cmd[-1], 1.0)
+        if cmd[-1] != "-":                 # «-» — вывод в никуда (замер громкости), файла нет
+            _write_wav(cmd[-1], 1.0)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def fake_child(cmd: list[str], what: str, timeout: int, emit: Any = None,

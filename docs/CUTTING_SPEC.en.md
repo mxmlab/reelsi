@@ -2,15 +2,14 @@
 
 Russian version: [docs/CUTTING_SPEC.md](CUTTING_SPEC.md).
 
-> Engine 1 "Cutting": from raw cameras — a Premiere XML with the silence/takes cut out,
-> a synced multicam, a draft mp4. Two cutting branches: the **GigaAM branch**
-> (`core/gigaam_cut/`, the main one, word-level pauses and analysis) and the **VAD branch**
-> (`reelsi.py`, cutting by sound loudness). Both branches share the input — through
-> `core/omni_cut.py` and the single stage registry `core/cutstages.py`. The "AI cutting" button
-> runs the standard GigaAM pipeline, and the "Custom" modal lets you flexibly
-> enable/disable stages. The old Omni/VAD path (`omni_cut.py --mode old`)
-> is kept as CLI-only. The final step is shared: `xmlbuild.build()` + sidecars + (optionally) a draft.
-> Cutting does not make subtitles in either branch (the "Mark up everything" step builds them from the ready XML).
+> The cutting engine: from raw cameras — a Premiere XML with the silence/takes cut out,
+> a synced multicam, a draft mp4. One engine — **GigaAM whole-file**
+> (`core/gigaam_cut/`, word-level timings and analysis). The input is `core/omni_cut.py`,
+> the stages come from the single registry `core/cutstages.py`. The "AI cutting" button
+> runs the standard pipeline, and the "Custom" modal lets you flexibly enable/disable stages.
+> Without the `gigaam` package cutting falls back to the CTC model `ctc:ru`. The final step:
+> `xmlbuild.build()` + sidecars + (optionally) a draft.
+> Cutting does not make subtitles (the "Mark up everything" step builds them from the ready XML).
 
 ## Input / output
 
@@ -20,10 +19,8 @@ Russian version: [docs/CUTTING_SPEC.md](CUTTING_SPEC.md).
 - `NN_stem.project.json` — how to rebuild the XML (cameras, offsets, keep, edit memory,
   `speaker`);
 - `NN_stem.cuts.json` — what was cut and why (the AI's decisions, nothing silently);
-- `NN_stem.omni.json` — a verbatim Omni transcript by intervals (a cache, the old CLI path);
 - `NN_stem.breaths.json` — disputed breaths/"кхе" (P_MARK, see the GigaAM path);
-- `NN_stem.draft.mp4` — a 720p draft render (only with Omni review on — the `draft` stage);
-- `NN_stem.review.json` — the remarks of the Omni review (EXPERIMENT, off);
+- `NN_stem.draft.mp4` — a 720p draft render (the `draft` stage; not switched on from the UI);
 - `<outdir>/_tmp/` — temporary files (the proxy map, cleaned by the 🧹 button and before a new cut).
 
 ## Cutting stages — `core/cutstages.py` (the single source of truth)
@@ -36,37 +33,36 @@ builds the panel of the "Custom" modal (the frontend keeps no copy of the list).
 
 | Key (`key`) | Name (`label`) | Description / `hint` | Default (`default`) | Dependencies (`needs`) | Branches (`branches`) | Custom panel (`panel`) |
 |---|---|---|---|---|---|---|
-| `pauses` | Паузы | Вырезать паузы: по словам (`speech`), по энергии звука (`loud`) или отключить (`off`) | `"speech"` | `[]` | `gigaam`, `vad` | `True` |
-| `asr` | Распознавание речи | Распознавание слов через ASR. Включается автоматически при необходимости | `True` | `[]` | `gigaam`, `vad` | `True` (только чтение/индикатор) |
+| `pauses` | Паузы | Вырезать паузы: по словам (`speech`) или отключить (`off`) | `"speech"` | `[]` | `gigaam` | `True` |
+| `asr` | Распознавание речи | Распознавание слов через ASR. Включается автоматически при необходимости | `True` | `[]` | `gigaam` | `True` (только чтение/индикатор) |
 | `sense` | Смысл (ИИ) | ИИ-разметка смысловых кусков и удаление неудачных дублей через LLM | `True` | `["asr"]` | `gigaam` | `True` |
-| `dedupe` | Правка нарезки кодом | Код поверх решения ИИ: убирает повторы и оговорки, навязывает правило «оставить последний заход», возвращает вырезанное; нужен слабым моделям, с умной только портит (режет перечисления и ролевую речь) | `False` | `["asr"]` | `gigaam`, `vad` | `True` |
+| `dedupe` | Правка нарезки кодом | Код поверх решения ИИ: убирает повторы и оговорки, навязывает правило «оставить последний заход», возвращает вырезанное; нужен слабым моделям, с умной только портит (режет перечисления и ролевую речь) | `False` | `["asr"]` | `gigaam` | `True` |
+| `voice` | Голос и паузы | Решает по звуку и словам, где голос, а где паузы, вдохи и хвосты: вырезает лишнее и ставит края кусков. Учится на правках спикера. При включённой ступени «Подгон резов», «Вздохи» и «Края по звуку» не работают | `True` | `["asr"]` | `gigaam` | `True` |
 | `refine` | Подгон резов | Точная подгонка точек реза по огибающей звука и границам слов | `True` | `[]` | `gigaam` | `True` |
 | `breath` | Вздохи | Детекция и вырезание вздохов перед фразами | `True` | `["asr"]` | `gigaam` | `True` |
-| `draft` | Черновик mp4 | Рендер быстрого чернового видео `.draft.mp4` для предпросмотра (включается автоматически вместе с Omni-ревью, отдельной галки в интерфейсе нет) | `False` | `[]` | `gigaam`, `vad` | `False` |
+| `edges` | Края по звуку | Подрезает края кусков и вдохи в паузах по звуку голоса — как режет владелец (выдох после фразы, воздух перед словом) | `True` | `[]` | `gigaam` | `True` |
+| `draft` | Черновик mp4 | Рендер быстрого чернового видео `.draft.mp4` для предпросмотра (из интерфейса не включается: Omni-ревью убран 2026-10-24) | `False` | `[]` | `gigaam` | `False` |
 
 ### Normalisation and the branch selection rules (`cutstages.normalize`)
 
-- **The branch is chosen by the position of the "Паузы" (`pauses`) stage:**
-  - `pauses == "loud"` → the **`vad`** branch (`reelsi.py`, cutting by sound loudness);
-  - `pauses == "speech"` or `"off"` → the **`gigaam`** branch (`core/gigaam_cut/`, word-level analysis).
+- **There is one branch — `gigaam`** (`core/gigaam_cut/`, word-level analysis). The old value `pauses == "loud"` (pause by loudness) is read as `"speech"`: this is not an error, the value is simply kept in old settings.
 - **The `asr` stage is computed automatically:**
   - It is turned on (`asr = True`) if `pauses == "speech"` or any active stage that requires words is enabled (`needs: ["asr"]` — `sense`, `dedupe`, `breath`).
   - It is not set by hand in the interface.
-- **Stages unavailable in the chosen branch** are automatically switched off during normalisation.
-- For the `vad` branch the function `cutstages.to_reelsi_opts(stages, thresholds)` forms the options dictionary `opts` for `reelsi.py` on the basis of `DEFAULT_THRESHOLDS` (`model`, `scale`, `vad_thresh`, `min_silence`, `pad`, `cam_return`), hard-setting `subs: False` and `srt: False`. Whisper in `reelsi.py` is loaded only with `dedupe: True`.
+- **Stages unavailable in the branch** are automatically switched off during normalisation.
 
 ## Shared stages (all paths)
 
 ### 1. Audio + camera sync — `core/sync.py`
 - `extract_audio`: ffmpeg → mono 16 kHz pcm wav (without decoding the video, fast).
-  The wav tempos are in `mkdtemp` and are removed on completion (reelsi: try/finally; omni_cut: atexit;
+  The wav tempos are in `mkdtemp` and are removed on completion (omni_cut: atexit;
   on "Stop" the directory is cleaned by `_kill_curproc` by the `WORK_DIR` marker).
 - `find_offset(wavA, wavB)`: RMS envelopes (~100 Hz) → cross-correlation (FFT) →
   the lag in seconds + confidence 0..1 (the sharpness of the peak against the median).
   `offsets[k]` = how much camera k lags behind camera 1; the time of camera k = t_cam1 − offset_k.
 - `video_envelope` — the VIDEO envelope (brightness) for `/api/cammatch` (see "Post-cutting").
 
-### 2. Speech detection — `core/vad.py` (the VAD branch and the old CLI path only)
+### 2. Speech detection — `core/vad.py`
 An energy VAD: RMS over 25ms frames with a 10ms step → dB; the noise floor = the 20th percentile;
 speech = the floor + `thresh_db` (default 18). Then: merging pauses < `min_silence` (0.30s),
 dropping pieces < `min_speech` (0.20s), padding `pad` (0.08s) with re-merging of overlaps.
@@ -91,6 +87,36 @@ The package (split out of the monolith on 2026-08-06): `tune` — thresholds; `t
 `asr` — transcription/alignment; `decide` — the decision prompts; `pipeline` — the orchestrator
 `run()`. It is chosen by default and with `pauses: "speech"` or `pauses: "off"`. The ASR engine
 is taken from `active_cut_asr` (default `gigaam`, only engines with the `cut: True` flag).
+
+**Two decision paths (step 4).** `aicut.cut_path()` (the `cut_path` key in ai_config; the default
+is the "sound" path, see below): the `text` path — the model of the `cut` step reads the transcript (and the sound tags,
+if on), as before. The `audio` path — the model of the `cut_audio` step (its own model and reasoning
+level in the settings) gets the product prompt, the `AUDIO_NOTE` paragraph and an mp3 of the clip;
+sound tags are not computed on this path. The answer (text with `[ ]`) is aligned to the GigaAM
+words by the same `parse_markup` → `align_markup`, and everything after that is shared. With
+"Sound" chosen explicitly, a model without audio input in the catalog (`caps().audio_in is False`)
+is refused before the call.
+Measured on 25.10.2026 on 10 clips with the owner's edits: Gemini 3.8 Flash with sound at reasoning
+level low — 106 and 116 errors in two runs against about 225 on the `text` path, about $0.006 per
+clip; the gain comes from hearing — a stronger and more expensive audio model did not cut better.
+The `cut_audio` step's reasoning defaults to low (`STEP_REASONING_DEFAULT`): on the model's own
+default it made 142 errors at three times the cost, and the provider does not allow turning
+reasoning off for this model.
+
+Choosing the path:
+
+| "Decision path" (⚙ → Cut) | Model of the `cut_audio` step | What happens |
+|---|---|---|
+| untouched (default) | takes audio (known for sure from the model catalog) | the `audio` path |
+| untouched (default) | does not take audio, or unknown to the catalog | the `text` path, with a line giving the reason in the job log |
+| "Sound" chosen explicitly | any | a model without audio input gives a clear error before the call |
+| "Text" chosen explicitly | any | the `text` path |
+
+With a cloud model that hears, cutting now sends the video's audio to that model's provider by
+default (the `audio` path costs about 3.7 times the `text` path per call); to send only text, choose
+"Text" in ⚙ → Cut. With a local model without audio input nothing changes and nothing leaves the
+machine. For those updating without a chosen path, cutting switches to `audio` by itself if the
+step's model hears audio.
 
 The order of the `gigaam_cut.pipeline.run()` steps taking the stages (`stages`) into account:
 
@@ -121,8 +147,32 @@ The order of the `gigaam_cut.pipeline.run()` steps taking the stages (`stages`) 
    - If **`breath: True`**: Silero VAD + CED-tiny + acoustics → gradient boosting (`data/breath_model.json`). `P_CUT`=0.95 — we cut them ourselves (into `cutlog`, the source "вздох"), `P_MARK`=0.5 — we mark them in `<stem>.breaths.json`. The speaker has its own threshold (`breath_p_cut` in the profile).
    - If **`breath: False`**: breath detection is skipped.
    - **A conditional mirror sanity guard:** speech > 30s as one piece — a refusal. It is checked ONLY if `refine` or `breath` is on (a sign that the fine-tuning by sound did not separate the fused speech).
+8b. **Edges by sound** (`core/gigaam_cut/edge_snap.py`, stage `edges`, on by default; `_edge_stage` in `pipeline.py`):
+   - Runs AFTER the fitting and the breaths and BEFORE the guard and the XML. The same wav. The rule is taken from the owner's own edits: the bench `vadbench` (56 clips of three speakers, tuned on half of one, checked on the other half and on another, 28.10). A speech frame is 10 ms and louder than the median speech level of the clip minus `edge_db` (22 dB); a piece edge goes past the speech by a tail of `edge_pad_tail` = 0.16 s, and a head of `edge_pad_head` = 0.045 s; a span without speech inside a piece longer than `edge_hole` = 0.3 s is cut.
+   - Result on check: deviation from the owner's edits −42 % and −46 % on two bench speakers.
+   - Parents: a hole splits a piece, both halves inherit the camera of the original (`assign`); a piece that does not survive the fitting has no parent.
+   - An audio read failure is a log warning, the edges stay as they were. An empty result is rolled back too: cutting matters more than fitting.
+   - `cuts.json` gets the cut spans of at least 0.04 s, source "звук", rule `edges`.
+   - Parameters live in the speaker profile (`edge_db`, `edge_pad_head`, `edge_pad_tail`, `edge_hole`), after `speech_rel_db`.
+   - Turned off with the flag `--no-edges` (CLI and `api/jobs.py`).
+
 9. **XML** — `xmlbuild.build` + the `.project.json` and `.cuts.json` sidecars. They are written INSIDE the pipeline, right after the XML and BEFORE the draft render. **Cutting makes subtitles only when the second text pass is on** (the section below): then they come from the source, and step 2 does not recognise them again. Without it, cutting makes no subtitles — the "Mark up everything" step builds them through the route `/api/gen_subs`.
 10. **The draft** — if the **`draft: True`** stage is on: `draftrender.render_draft(out)`. With `draft: False` the draft render is skipped. At the end — `draftrender.clean_tmp(outdir)`.
+
+8c. **Voice and pauses** (`core/gigaam_cut/voice_keep.py`, stage `voice`, on by default; `_voice_stage` in `pipeline.py`). It replaces steps 7, 8 and 8b (`normalize` turns `refine`, `breath`, `edges` off through the `replaces` field):
+   - per 10 ms frame a gradient boosting model (`data/voice_keep_model.json`, 14 features) decides keep / cut; the speech probability is FireRedVAD from the model service (without it: an error `voice_no_service`, no fallback);
+   - post-processing: speech threshold 0.3, minimum pause 200 ms, head margin 30 ms, tail margin 40 ms;
+   - the reason of every cut comes from `voice_keep.reason`; in `cuts.json` it is `rule: "voice"`, `reason`;
+   - sidecars: `.breaths.json` (editor marks, always written) and `.voicefeat.npz` (input of self-training; removed when the stage is off);
+   - turned off with the flag `--no-voice` (CLI and `api/jobs.py`).
+
+### Self-learning of the voice step — `core/gigaam_cut/voice_learn.py`
+
+- **Data.** The edited clips of the speaker profiles: the `<stem>.voicefeat.npz` sidecar next to the project, `project.json` newer than `cuts.json` by more than 60 s, the project's speaker is this one. Clips in the bin `_reelsi_trash/<entry>/` count too. The labels are the owner's result (the `keep` of the project) through `voice_keep.region`.
+- **When it learns.** The speaker has at least 3 edited clips and at least 3 new ones (not in the `seen` of its state). Otherwise the cut uses the current model: the speaker's own if one has been learned, else the general one.
+- **How.** The newest 30 % of the clips are held out. The candidate is trained on the rest of the clips of all speakers (and on the base set `voice_keep_base.npz`, if present). Weights: each speaker sums to the same weight, the learning speaker ×3. The cost on the held-out clips is the same measure as the stand's (`voice_keep.cost`). The candidate is accepted if its cost is not higher than the current one; then the final model is trained on all clips.
+- **Files.** `voice_keep_model.<key>.json` (with a `meta` field), `voice_keep_state.<key>.json` (`seen`, `decision`, costs, date), the lock `voice_learn.<key>.lock`. The folder is `REELSI_VOICE_MODEL_DIR` (by default the repository root), the base set is `REELSI_VOICE_BASE`. Personal files are in `.gitignore`.
+- **Lock.** Two cuts of one speaker at once: the second waits and takes the ready model.
 
 ## The second text pass — `core/gigaam_cut/textpass.py`, `core/asr_merge.py`
 
@@ -166,7 +216,7 @@ that one unloads the LM Studio models, which a neighbouring clip may be using at
 On any error of the second engine the result is `(CTC words, None)`: cutting goes on with the
 CTC text and does not fail.
 
-**What is written at cutting** (branch 1, step 9, `core/gigaam_cut/pipeline.py`):
+**What is written at cutting** (step 9, `core/gigaam_cut/pipeline.py`):
 
 - the XML with subtitles built from the Whisper words of the **kept** pieces only
   (`cut_subs.subs_for_keep`, `xmlbuild.build(..., sub_words=…)`);
@@ -192,45 +242,20 @@ Without the setting none of this is written: step 2 adds the subtitles, as befor
   them again, and the reply explains why;
 - without the `text_subs` mark the edit carries the subtitles over from the timeline, as before.
 
-## Branch 2: VAD cutting — `reelsi.py` (cutting by sound loudness)
-
-It is chosen by the position of the **`pauses: "loud"`** stage. It runs the classic `reelsi.py` engine,
-whose options are formed by the function `cutstages.to_reelsi_opts(stages, thresholds)`:
-`subs: False` and `srt: False` are always set, `dedup` is taken from the `dedupe` stage.
-
-The order of the steps:
-1. `core/sync.py` — extracting the audio and syncing the cameras.
-2. `core/vad.py` — the energy VAD: cutting the silence by the RMS threshold (`vad_thresh` = 18 dB, `min_silence` = 0.30s, `pad` = 0.08s). With `pauses: "off"` the cutting is not performed (`no_cut: True`).
-3. **Whisper** (`core/transcribe.py`): started **only with `dedupe: True`** (to find repeated phrases). If `dedupe: False` and `subs: False`, Whisper is not imported at all, and the cutting passes instantly on the CPU without using VRAM.
-4. **Dedupe**: `align.find_repeat_ranges` (exact phrase repeats, keep=last).
-5. **XML assembly**: `xmlbuild.build` + the camera layout + the sidecars.
-
-## The old CLI path: Omni/VAD — `omni_cut.py --mode old` (legacy)
-
-Kept for history and available only from the console (`omni_cut.py --mode old`).
-The order of the steps:
-1. `sync + VAD` → `intervals` — candidate speech intervals.
-2. `core/omni_asr.py` in a subprocess (~7.5 GB VRAM): interval-by-interval transcription through Qwen/GigaAM.
-3. `core/ssm.py` (CPU): an acoustic search for repeats inside the intervals.
-4. Reading the edit memory (`user_overrides` from `.project.json`).
-5. `decide()` through the LLM (LM Studio) with prompt hints and post-guards.
-6. `keep = intervals − drop` + SSM cutting inside what was kept.
-7. Self-check of the joins (`selfcheck.check_and_fix`).
-8. The camera layout, the XML assembly, the sidecars and an optional draft.
-
 ## The ASR registry — `core/asr_backends.py` (who listens to the sound)
 
-A single registry of engines: `engines()` (id, language, whether it gives a probability, the applicability flags `subs`, `selfcheck`, `cut`) + `transcribe_words(wav, engine=…)`. It is served to the UI through `/api/asr_engines`.
+A single registry of engines: `engines()` (id, language, whether it gives a probability, the applicability flags `subs`, `cut`) + `transcribe_words(wav, engine=…)`. It is served to the UI through `/api/asr_engines`.
 
 ### The `cut` flag (suitability for cutting)
 
 For cutting (`active_cut_asr` in `ai_config.json`, the ⚙ → "Cutting" tab) engines are required that give **exact acoustic boundaries of each word's sounding**:
 - **`cut: True`** (suitable for cutting):
-  - `gigaam` (GigaAM-v3 CTC, Russian) — native CTC boundaries;
+  - `gigaam` (GigaAM-v3 CTC, Russian) — native CTC boundaries; the default cutting engine;
+  - `gigaam:v4_ctc` (GigaAM v4 CTC, Russian and English, needs the `gigaam` package 1.0+) — can be chosen, but is not the default: measured on 05.12.2026 on 60 clips with the owner's edits (three speakers, 20 clips each), the "Voice and pauses" stage with the general model — error cost 4.73 per minute of output with v4 words against 4.20 with v3 (+12 %), owner cuts through a word 505 against 424, recognition 129 s against 96 s; the stage's general model was trained on v3 timings, which is part of the reason;
   - `gigaam:multilingual_large_ctc` (GigaAM multilingual CTC, 70+ languages);
   - user CTC models from `data/asr_engines.json` (`kind: "ctc"`).
 - **`cut: False`** (not admitted to cutting):
-  - `gigaam:v3_rnnt` and `gigaam:v3_e2e_rnnt` — the RNN-T heads give the frame of the token's emission, not the physical boundaries of the word's sounding;
+  - `gigaam:v3_rnnt` and `gigaam:v3_e2e_rnnt`, `gigaam:v4_rnnt` and `gigaam:v4_e2e_rnnt` — the RNN-T heads give the frame of the token's emission, not the physical boundaries of the word's sounding;
   - `whisper:*` and `whisper.cpp:*` — the word boundaries are approximate/coarse;
   - `omni` — the word timings are built by interpolating the phrase.
 
@@ -263,7 +288,7 @@ a CUDA OOM / a native crash does not kill Flask, and VRAM is isolated.
 - The source time of camera k: `in_k = round((s − offsets[k]) * 60)`.
 - Audio: one track per camera (all clips, a static gain); in AE the sound is later
   taken only from cam1. Optionally music as two mono L/R tracks with a gain from dB.
-- Subtitle graphics (classic/gen_subs only): track 3, FlatBuffer blobs from the reference
+- Subtitle graphics (gen_subs only): track 3, FlatBuffer blobs from the reference
   (`subs.SubtitleBuilder`, the template `data/sub_template.xml`/`data/refblobs.json`), auto-scaling of long
   words (`SUB_FIT_CHARS=14`), censoring (`core/censor.py`: an asterisk on the middle letter according to
   `data/badwords.txt`/`data/okwords.txt`; the lists are edited in ⚙ → "Words", and one's own copy lands
@@ -281,7 +306,7 @@ a 4K source is decoded in 3.8s instead of 60s), and then the segments are cut fr
   fit next to the LLM — an auto fallback by platform, `--cpu`/`--no-proxy` forced.
 - Words — `.ass` (cwd=_tmp, so as not to escape Windows paths); audio — atrim + afade.
 - A manual re-render: `/api/draft_render` (a background JOB). There is no button in the interface —
-  the draft is rendered only together with Omni review (the `draft` stage); the route remains for
+  the draft is not rendered from the UI (Omni review removed 2026-10-24); the route remains for
   a manual call.
 - `clean_tmp(outdir)` — cleaning `_tmp` (the proxies are kept by default).
 
@@ -296,8 +321,7 @@ a 4K source is decoded in 3.8s instead of 60s), and then the segments are cut fr
   the orange breath strips from `.breaths.json` (a click cuts them); edge handles, undo.
   Saving → `/api/editor_save`: rebuilding the XML from the blocks (the subtitles — per "The second text pass", when it is on) + **recording the edit memory**:
   restored/deleted ranges (>0.3s, with the text from the transcript) → `user_overrides`
-  (up to 50, deduplicated) — they will be read by the next run of the old path (steps 4-5 of path B;
-  the GigaAM path does not read them yet).
+  (up to 50, deduplicated) — for now the GigaAM path does not read them.
 - **Changing/arranging cameras**: `/api/cams_load`/`cams_save` (assign by segments),
   `/api/swap_cam` (re-sync when a camera file is replaced).
 - **Subtitles from scratch**: `/api/gen_subs` — joining the keep audio → the engine from `/api/asr_engines`
@@ -307,7 +331,7 @@ a 4K source is decoded in 3.8s instead of 60s), and then the segments are cut fr
 
 | What the user edits | Where it accumulates | Who reads it |
 |---|---|---|
-| brought back/deleted pieces in the editor | `.project.json → user_overrides` (restored/deleted, t0/t1/text) | the old Omni path on re-cutting: the LLM prompt "do not throw out anything similar" + hard protection of restored from drop (the GigaAM path does not read it yet) |
+| brought back/deleted pieces in the editor | `.project.json → user_overrides` (restored/deleted, t0/t1/text) | nobody for now: the GigaAM path does not read `user_overrides` (the protection of restored from drop does not work) |
 | deleted an AI insert card | `clip.ins_rejected` in localStorage (up to 30) | all calls of `/api/ai_inserts` → `cmd_inserts(rejected=…)`: the prompt + a hard filter of similar ones (type, start ±2s, query words ≥60%) |
 | manual cut edits | the difference of `project.json` newer than `cuts.json` | `tools/train_breath.py` — trains the breath detector on this markup |
 
@@ -330,40 +354,32 @@ LM Studio (27b) ──unload_ours─▶ GigaAM v3-CTC (subprocess ~7.5ГБ, вы
       └── decide (27b снова) ◀────────┘
              │ unload_ours
              ▼
-      Whisper/CTC (self-check, путь B) ── release_model
+      Whisper/CTC (путь B) ── release_model
              ▼
       NVENC draft (~1ГБ; фолбэк AMF/QSV/x264)
-             ▼ (опц., выкл)
-      Omni-ревью (7.5ГБ, subprocess)
 ```
 The rule: every new GPU step goes through the existing swap pattern
 (`aicut.unload_ours` / `transcribe.release_model` / a subprocess like gigaam_subs).
-Breath/SSM are CPU and do not touch VRAM. Roto/step 3 models follow the same rules.
+Breath is CPU and does not touch VRAM. Roto/step 3 models follow the same rules.
 
 ## Control and cancellation
 
-- UI: webui step 1; the pair queue (`QUEUE`), the camera folders, per-clip ncams; the "AI cutting" button (GigaAM by default), the "Custom" button (the stages modal `/api/cutstages`), the `chk_review` checkbox ("Omni review" — only with it is the `draft` stage enabled).
+- UI: webui step 1; the pair queue (`QUEUE`), the camera folders, per-clip ncams; the "AI cutting" button (GigaAM by default), the "Custom" button (the stages modal `/api/cutstages`).
 - Cutting parameters: the active cutting ASR engine `active_cut_asr` (the ⚙ → "Cutting" tab, only engines with `cut: True`), "Speaker" (`speakers/*.json`), the cutting stages `stages` (`core/cutstages.py`).
-- The job: `/api/omnicut_run` (AI cutting) and `/api/run` (custom cutting by stages) → the global JOB/LOCK (one slot). The log is streamed incrementally (`/api/status?since=N`, capped at 4000 lines).
+- The job: `/api/omnicut_run` (AI cutting and custom cutting by stages) → the global JOB/LOCK (one slot). The log is streamed incrementally (`/api/status?since=N`, capped at 4000 lines).
 - "Stop": `/api/cancel` — `taskkill /F /T` of the subprocess tree (omni_asr/gigaam are not
   orphaned; the `gigaamcut_*` directory is cleaned by the `WORK_DIR` marker), `aicut.CANCEL` breaks
   the retries, LM Studio is unloaded; it is always executed (including for markup without a JOB).
 - Timeouts: ffmpeg — `FFMPEG_TIMEOUT` in draftrender; the Omni/GigaAM subprocesses — their own
   (GigaAM subtitles 30 min), a hanging provider stream breaks by itself.
 - Atomic writing of the sidecars — `core/fileio.py` (edits are not lost on Stop).
-- VAD parameters/thresholds: `DEFAULT_THRESHOLDS` in `core/cutstages.py` (`model`, `scale`, `vad_thresh`, `min_silence`, `pad`, `cam_return`).
 
 ## Known limitations / growth points
 
-- The classic path does not run self-check/draft automatically (only the AI paths; manually — 🎞).
-- The GigaAM path: self-check is off (the native CTC timings are exact; the re-listening loop
-  was removed on 2026-08-10 — in practice it made things worse); `user_overrides` (the edit memory of
-  the editor) is so far read only by the old path.
-- `--refine` (forced-align wav2vec2 inside phrases, path B) is off — it clips endings
-  on ASR mishearings. In the GigaAM path the fine-tuning by sound is `refine_keep` (step 7 of path A).
-- The old path: the timings of the decisions are the VAD intervals; cutting inside fused speech without a pause
-  is impossible (SSM partially covers it).
-- The `.omni.json` cache is validated only by the number of intervals — changing `vad_thresh`/`pad`
-  with the same number of intervals will reuse the old texts (rare, but possible).
-- We do not let GigaAM's RNN-T heads into self-check (the emission of a token, not the boundary of the sound);
+- The GigaAM path: there is no separate seam self-check (the native CTC timings are exact; the
+  re-listening loop was removed on 2026-08-10 — in practice it made things worse; the seam
+  self-check was removed on 2026-10-24); `user_overrides` (the edit memory of
+  the editor) is so far not read.
+- The fine-tuning by sound is `refine_keep` (step 7 of the path).
+- We do not let GigaAM's RNN-T heads into cutting (the emission of a token, not the boundary of the sound);
   for subtitles their words are spread by `_widen` (short ones at 0.04s — a flash).

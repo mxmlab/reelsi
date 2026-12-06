@@ -61,7 +61,7 @@ def _target_files():
             for name in sorted(filenames):
                 if name.endswith(".py"):
                     files.append(Path(dirpath) / name)
-    for name in ("doctor.py", "reelsi.py", "webui.py"):
+    for name in ("doctor.py", "webui.py"):
         files.append(ROOT / name)
     return files
 

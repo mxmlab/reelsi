@@ -51,9 +51,11 @@ Blur/opacity and the cam1 fly-out do not depend on the scale.
 ## Manual mask shape — `mw` / `mh` (% of auto, default 100)
 The auto square does not suit every picture: a wide object loses its edges, a tall one keeps
 empty air. The **"Mask W/H"** pair in the insert card (a scrubber, like X/Y; a double click —
-number entry, range 20–300 %) multiplies the computed width and height of the mask. Larger than the photo
-itself the mask does not grow — beyond its edge the precomp is empty, so `mw` rests on the width of the comp,
-`mh` — on the visible height of the photo. The scale (`scale`) is NOT recomputed here: a mask at 130 %
+number entry, range 20–1000 %) multiplies the computed width and height of the mask. Larger than the photo
+itself the mask does not grow — beyond its edge the precomp is empty: `mw` rests on the width of the comp,
+`mh` — on the height of the photo itself. The precomp of a photo insert is as tall as the photo, not the
+frame, so a tall photo is not cropped by the frame and the mask reaches its edge. On the plate insert and
+on the `white`/`none` kinds the precomp is still frame-sized. The scale (`scale`) is NOT recomputed here: a mask at 130 %
 by width = a card on screen 1.3 times wider, with the object's size unchanged. If you want the size too —
 edit `sc` next to it. The preview in webui shows the same box (`insPreviewBox`),
 so you can aim right on the frame. Video has no mask — the fields are shown only for photos.
@@ -98,6 +100,12 @@ The "Remove background" button on a card is a toggle of the `nobg` flag of the p
 by the scene plan: the path is replaced with the cache `<source>.nobg.png` — the same one as in the build and in
 the preview. The button does not create a separate file in the library. A pressed button is highlighted (class
 `key`, `aria-pressed="true"`).
+
+The live preview does not wait for background removal: `/api/scene` with `preview: true` returns the plan at once,
+and an insert whose background is still being removed goes with its source and is marked `nobg_pending` — the front
+re-requests the plan until the cache is ready (no longer than 60 s). The render page (`templates/render.html`) and the
+`.jsx` build DO wait: a plan without the cutout would give render frames without background. Reason: the render page
+marks itself ready on the first plan.
 
 ## The AI's field order: the Russian caption first, then the English query
 The fields of the structured response are generated **in schema order**. While `query` came first in

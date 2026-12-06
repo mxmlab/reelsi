@@ -22,15 +22,16 @@
 
 Добавить язык = дописать запись в `asr_engines.json` (см. файл), код не трогать.
 
-Каждый адаптер сам следит за VRAM (зовёт `aicut.unload_ours()` на входе) и
-возвращает ОДИН И ТОТ ЖЕ пословный контракт, на который расчитан `xmlbuild`.
+Модели здесь не грузятся: веса Whisper, CTC и GigaAM — только в сервисе моделей. Сервиса нет —
+`ReelsiError` (запасного пути нет, решение владельца 30.10). Модели LM Studio держат аренду,
+и выгрузку под нужду решает сервис. Возвращает ОДИН И ТОТ ЖЕ пословный контракт, на который расчитан `xmlbuild`.
 Движок по умолчанию — "whisper", поэтому нетронутый селектор ничего не меняет.
 """
 import os, json, subprocess, tempfile, logging
 from typing import Any
 from core import paths
 from core.app_meta import child_env, console_emit, module_cmd, wrap_emit
-from core.umsg import ReelsiError
+from core.umsg import ReelsiError, umsg
 from core.applog import get_logger
 
 log = get_logger(__name__)
@@ -42,43 +43,53 @@ ASR_BACKENDS: dict[str, Any] = {}
 
 WHISPER_SIZES = ["large-v3", "large-v3-turbo", "medium", "small"]
 
-# Встроенные движки. lang: 'multi' | ISO-код; prob: даёт ли пословную вероятность
-# (нужна самопроверке); subs/selfcheck/cut: где движок предлагается в UI.
+# Встроенные движки. lang: 'multi' | ISO-код; prob: даёт ли пословную вероятность;
+# subs/cut: где движок предлагается в UI.
 # cut: True — отдаёт родные границы звучания слова (CTC), годен для нарезки;
 # False — RNN-T (эмиссия токенов), whisper (грубые границы) или omni (без таймингов).
 _BUILTIN = [{"id": "whisper:%s" % s, "label": "Whisper %s" % s, "lang": "multi",
-             "kind": "whisper", "prob": True, "subs": s in ("large-v3", "large-v3-turbo"), "selfcheck": True, "cut": False}
+             "kind": "whisper", "prob": True, "subs": s in ("large-v3", "large-v3-turbo"), "cut": False}
             for s in WHISPER_SIZES] + [
     # GigaAM: один и тот же энкодер, разные головы. CTC — чистая акустика (быстро,
     # для нарезки); RNN-T — внутренняя языковая модель ПРАВИТ слова; e2e — сверх
     # того пунктуация и нормализация текста (это то, что нужно субтитрам).
     {"id": "gigaam", "label": "GigaAM-v3 (RU, CTC)", "lang": "ru", "kind": "ctc",
-     "prob": False, "subs": True, "selfcheck": True, "cut": True, "gigaam": "v3_ctc"},
-    # RNN-T-головы в самопроверку и нарезку НЕ пускаем: они отдают кадр эмиссии токена, а не
-    # границы звучания (см. _widen) — искать «рез посреди слова» и резать по ним нельзя.
+     "prob": False, "subs": True, "cut": True, "gigaam": "v3_ctc"},
+    # RNN-T-головы в нарезку НЕ пускаем: они отдают кадр эмиссии токена, а не
+    # границы звучания (см. _widen) — резать по ним нельзя.
     {"id": "gigaam:v3_rnnt", "label": "GigaAM-v3 RNN-T (RU, точнее слова)", "lang": "ru",
-     "kind": "ctc", "prob": False, "subs": True, "selfcheck": False, "cut": False, "gigaam": "v3_rnnt"},
+     "kind": "ctc", "prob": False, "subs": True, "cut": False, "gigaam": "v3_rnnt"},
     {"id": "gigaam:v3_e2e_rnnt", "label": "GigaAM-v3 e2e RNN-T (RU, слова + пунктуация)",
-     "lang": "ru", "kind": "ctc", "prob": False, "subs": True, "selfcheck": False, "cut": False,
+     "lang": "ru", "kind": "ctc", "prob": False, "subs": True, "cut": False,
      "gigaam": "v3_e2e_rnnt"},
+    # GigaAM v4 (пакет gigaam 1.0, ru+en). Умолчание нарезки остаётся v3: на 60 клипах с
+    # правками владельца, ступень «Голос и паузы» с общей моделью, у v4_ctc цена ошибок
+    # 4.73 на минуту против 4.20 у v3_ctc, резов сквозь слово 505 против 424, и распознаёт
+    # на треть дольше. Поэтому v4 — выбор в настройках, а не умолчание.
+    {"id": "gigaam:v4_ctc", "label": "GigaAM-v4 (RU+EN, CTC)", "lang": "ru", "kind": "ctc",
+     "prob": False, "subs": True, "cut": True, "gigaam": "v4_ctc"},
+    {"id": "gigaam:v4_rnnt", "label": "GigaAM-v4 RNN-T (RU+EN, точнее слова)", "lang": "ru",
+     "kind": "ctc", "prob": False, "subs": True, "cut": False, "gigaam": "v4_rnnt"},
+    {"id": "gigaam:v4_e2e_rnnt", "label": "GigaAM-v4 e2e RNN-T (RU+EN, слова + пунктуация)",
+     "lang": "ru", "kind": "ctc", "prob": False, "subs": True, "cut": False,
+     "gigaam": "v4_e2e_rnnt"},
     {"id": "gigaam:multilingual_large_ctc", "label": "GigaAM multilingual 600M (70+ языков, CTC)",
-     "lang": "multi", "kind": "ctc", "prob": False, "subs": True, "selfcheck": True, "cut": True,
+     "lang": "multi", "kind": "ctc", "prob": False, "subs": True, "cut": True,
      "gigaam": "multilingual_large_ctc"},
     {"id": "omni", "label": "Omni (Qwen / облако)", "lang": "multi", "kind": "omni",
-     "prob": False, "subs": True, "selfcheck": False, "cut": False},
+     "prob": False, "subs": True, "cut": False},
     # whisper.cpp: те же веса Whisper, но нативный движок — единственный способ
     # дать Mac (Metal) и AMD (Vulkan) транскрипцию быстрее CPU (CTranslate2 их
-    # не поддерживает). Пословной вероятности нет, а самопроверка стыков на ней
-    # держится — поэтому selfcheck: False (как RNN-T-головы GigaAM).
+    # не поддерживает). Пословной вероятности нет.
     {"id": "whisper.cpp:large-v3", "label": "whisper.cpp large-v3 (Metal/Vulkan)",
      "lang": "multi", "kind": "whisper_cpp", "prob": False, "subs": True,
-     "selfcheck": False, "cut": False},
+     "cut": False},
     {"id": "whisper.cpp:medium", "label": "whisper.cpp medium (Metal/Vulkan)",
      "lang": "multi", "kind": "whisper_cpp", "prob": False, "subs": True,
-     "selfcheck": False, "cut": False},
+     "cut": False},
     {"id": "whisper.cpp:small", "label": "whisper.cpp small (Metal/Vulkan)",
      "lang": "multi", "kind": "whisper_cpp", "prob": False, "subs": True,
-     "selfcheck": False, "cut": False},
+     "cut": False},
 ]
 
 
@@ -120,7 +131,7 @@ def _custom() -> list[dict[str, Any]]:
         eid = e.get("id") or ("ctc:" + (e.get("lang") or model).split("/")[-1])
         out.append({"id": eid if eid.startswith("ctc:") else "ctc:" + eid,
                     "label": e.get("label") or eid, "lang": e.get("lang") or "?",
-                    "kind": "ctc", "prob": True, "subs": True, "selfcheck": True, "cut": True,
+                    "kind": "ctc", "prob": True, "subs": True, "cut": True,
                     "model": model, "device": e.get("device") or "cuda"})
     return out
 
@@ -181,34 +192,40 @@ def register(name: str, fn: Any) -> None:
     ASR_BACKENDS[name] = fn
 
 
+def _service_words(kind: str, model: str, wav_path: str, opts: dict[str, Any],
+                   what: str, emit: Any) -> list[dict[str, Any]]:
+    """Слова распознавания из сервиса моделей. Сервиса нет — `ReelsiError`: запасного пути нет (30.10).
+
+    Распознавание живёт в сервисе ресурсов: он держит веса между роликами и сам решает,
+    сколько счётов идут разом. Отказ счёта тоже не уходит в этот процесс: повтор того же сбоя
+    здесь занял бы видеопамять второй раз.
+    """
+    from core import model_service
+    emit = wrap_emit(emit)
+    try:
+        words = model_service.asr_words(wav_path, kind, model, opts)
+    except model_service.ServiceUnavailable as ex:
+        raise ReelsiError(umsg("asr_backend_no_service",
+                               "сервис моделей не запустился: {why} — распознавание ({what}) не посчитано",
+                               why=str(ex), what=what)) from ex
+    emit("распознавание {what} — сервис ресурсов", what=what)
+    return words
+
+
 # --------------------------------------------------------------------------- #
 # Whisper (faster-whisper, GPU) — the original hardcoded path
 # --------------------------------------------------------------------------- #
 def _whisper(wav_path: str, **opts: Any) -> list[dict[str, Any]]:
     from core import aicut
     from core import transcribe
-    # emit — чтобы строки запасного пути («не влезло — взяли int8») дошли до лога
-    # задания, а не остались в консоли сервера. Без него аргумент не передаём вовсе:
-    # у `transcribe` свой приёмник по умолчанию, и лишний None его бы перебил.
+    # emit — приёмник журнала задания; у `transcribe` свой приёмник по умолчанию, поэтому
+    # передаём его только когда он есть (см. ниже, где он уходит в сервис).
     emit = opts.pop("emit", None)
-    aicut.unload_ours()                      # free VRAM for Whisper
     aicut.warn_foreign_models()
-    try:
-        # emit передаём ТОЛЬКО когда он есть: у `transcribe` свой приёмник по
-        # умолчанию, и лишний `emit=None` его перебил бы (а заодно поехал бы вызов
-        # у всех, кто подменяет `transcribe` в тестах).
-        if emit is None:
-            return transcribe.transcribe(wav_path, **opts)
-        return transcribe.transcribe(wav_path, **opts, emit=emit)
-    finally:
-        # Выгружаем модель даже при падении транскрипции, иначе занятая VRAM
-        # намертво вешает последующие запуски на Windows вместо OOM
-        try:
-            transcribe.release_model()
-        except ReelsiError: raise
-        except Exception as ex:
-            log.warning("Whisper не выгрузился после транскрипции: %s — "
-                        "видеопамять остаётся занятой", ex)
+    # Веса Whisper — только в сервисе моделей: там они живут между роликами (запасного пути нет, 30.10).
+    size = str(opts.get("model_size") or transcribe.DEFAULT_MODEL_SIZE)
+    return _service_words("whisper", size, wav_path,
+                          {k: v for k, v in opts.items() if k != "model_size"}, "Whisper", emit)
 
 
 register("whisper", _whisper)
@@ -219,42 +236,13 @@ register("whisper", _whisper)
 # акустической модели — тот же принцип, что у GigaAM, forced-align не нужен.
 # --------------------------------------------------------------------------- #
 def _ctc(wav_path: str, model_id: str, device: str = "cuda", **opts: Any) -> list[dict[str, Any]]:
-    """Отдельным процессом (как GigaAM): CUDA OOM / нативный краш в тяжёлой
-    GPU-части не должен убивать Flask. Результат — путь к JSON в stdout."""
+    """CTC: только сервис моделей (веса держатся там). Сервиса нет — `ReelsiError`, запасного пути нет (30.10)."""
     from core import aicut
-    aicut.unload_ours()                      # освободить VRAM (LM Studio и т.п.)
     aicut.warn_foreign_models()
-    # уникальное имя: общий %TEMP% + два параллельных прогона = чужой результат
-    fd, out = tempfile.mkstemp(prefix="_ctc_asr_", suffix=".json")
-    os.close(fd)
-    os.remove(out)                           # ctc_asr.py создаст файл сам
-    cmd = module_cmd("ctc_asr", wav_path,
-                     "--model", model_id, "--device", device, "--out", out)
-    try:
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=1800, env=child_env())
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("CTC (%s): превышен таймаут (30 мин)" % model_id)
-        if r.returncode != 0:
-            raw = (r.stderr or r.stdout or "").strip()
-            err = [l for l in raw.splitlines() if l.strip()]
-            raise RuntimeError(raw if "CTC_ASR_ERROR" in raw else
-                               (err[-1] if err else "CTC-движок завершился с ошибкой"))
-        path: Any = (r.stdout or "").strip().splitlines()
-        path = path[-1] if path else ""
-        if not path or not os.path.isfile(path):
-            raise RuntimeError("CTC (%s): пустой результат" % model_id)
-        words = json.load(open(path, encoding="utf-8"))
-        if not isinstance(words, list):
-            raise RuntimeError("CTC (%s): неожиданный формат результата" % model_id)
-        return words
-    finally:
-        try:
-            os.remove(out)
-        except ReelsiError: raise
-        except OSError:
-            pass  # временный wav уже убран
+    return _service_words("ctc", model_id, wav_path, {"device": device}, "CTC", None)
+
+
+
 
 
 # --------------------------------------------------------------------------- #
@@ -279,49 +267,15 @@ def _widen(words: list[dict[str, Any]], min_dur: float = 0.14, gap: float = 0.02
 
 
 def _gigaam(wav_path: str, model_name: str = "v3_ctc", **opts: Any) -> list[dict[str, Any]]:
-    """GigaAM целиком по файлу -> [{"w","start","end"}] (родные тайминги CTC/RNN-T).
-
-    model_name — голова GigaAM: v3_ctc (быстро, чистая акустика), v3_rnnt
-    (внутренняя языковая модель правит слова), v3_e2e_rnnt (+ пунктуация и
-    нормализация — для субтитров), multilingual_large_ctc (70+ языков).
-
-    Runs GigaAM in a SEPARATE process (see gigaam_subs.py) so a CUDA OOM /
-    native segfault during the heavy GPU work CANNOT kill the Flask server
-    — exactly how the cutting path isolates GigaAM via omni_cut.py. VRAM is
-    freed inside the subprocess, so it exits with a clean GPU.
-    Returns the uniform [{"w","start","end"}] contract xmlbuild.build expects."""
+    """GigaAM: сервис моделей (веса держатся там между вызовами). Сервиса нет — `ReelsiError`:
+    отдельного процесса в обход сервиса нет (запасного пути нет, 30.10)."""
     from core import aicut
-    aicut.unload_ours()                      # free LM Studio VRAM in this process
     aicut.warn_foreign_models()
-    try:
-        # encoding обязателен: сабпроцесс пишет русский лог в stderr, а text=True
-        # без него декодирует консольной cp1252 и валит поток-читатель (stderr=None,
-        # returncode мусорный) — снаружи это выглядело как «GigaAM упал».
-        r = subprocess.run(module_cmd("gigaam_subs", wav_path, model_name),
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=1800, env=child_env())
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("GigaAM: превышен таймаут генерации субтитров (30 мин)")
-    if r.returncode != 0:
-        raw = (r.stderr or r.stdout or "").strip()
-        if "GIGAAM_SUBS_ERROR" in raw:
-            # The subprocess already wrote a concise one-line error as the last
-            # line AND the full traceback above it — surface both for diagnosis.
-            raise RuntimeError(raw)
-        err: Any = raw.splitlines()
-        err = err[-1] if err else "GigaAM subprocess завершился с ошибкой"
-        raise RuntimeError(err)
-    res_path = (r.stdout or "").strip()
-    if not res_path or not os.path.isfile(res_path):
-        raise RuntimeError("GigaAM: пустой результат ('%s')" % r.stdout[:200])
-    try:
-        words = json.load(open(res_path, encoding="utf-8"))
-    except ReelsiError: raise
-    except Exception:
-        raise RuntimeError("GigaAM: не удалось разобрать результат")
-    if not isinstance(words, list):
-        raise RuntimeError("GigaAM: неожиданный формат результата (ожидался список слов)")
+    words = _service_words("gigaam", model_name, wav_path, {}, "GigaAM", None)
     return _widen(words) if model_name.endswith("rnnt") else words
+
+
+
 
 
 register("gigaam", _gigaam)
@@ -334,8 +288,12 @@ register("gigaam", _gigaam)
 def _whisper_cpp(wav_path: str, size: str = "large-v3", **opts: Any) -> list[dict[str, Any]]:
     """Прогнать whisper-cli в отдельном процессе (паттерн _ctc): нативный краш
     не убивает Flask. Возвращает общий контракт [{"w","start","end"}] (сек)."""
-    from core import whisper_cpp
-    return whisper_cpp.transcribe(wav_path, size=size)
+    from core import model_service, whisper_cpp
+    # Аренда: нативный whisper-cli тоже занимает процессор/GPU, а сервис моделей о нём не знал бы.
+    # Ждёт допуска здесь же; «Стоп» задания снимает аренду через `cancel_job` (см. `Lease.__enter__`).
+    # `required`: без сервиса whisper-cli не запускается — иначе шёл бы мимо учёта карты.
+    with model_service.Lease("whisper_cpp", units=1.0, required=True):
+        return whisper_cpp.transcribe(wav_path, size=size)
 
 
 # --------------------------------------------------------------------------- #
@@ -367,7 +325,7 @@ def _omni(wav_path: str, engine: str | None = None, refine: bool = False, **opts
     Запускаем `omni_asr.py` отдельным процессом (устоявшийся паттерн в omni_cut.py),
     чтобы тяжёлый torch/bnb не мешался с ctranslate2 в одном процессе. Фразы
     [{start,end,text}] режем на слова с интерполяцией; при refine=True уточняем
-    словные тайминги через `gigaam_cut.align_full` (если доступно)."""
+    словные тайминги через сервис моделей (`model_service.align_full`)."""
     from core import aicut
     aicut.unload_ours()
     aicut.warn_foreign_models()
@@ -387,7 +345,11 @@ def _omni(wav_path: str, engine: str | None = None, refine: bool = False, **opts
         # не убить даже «Стопом» (CURPROC хранит только omni_cut).
         # stderr захватываем через PIPE, чтобы при ошибке дать пользователю хвост stderr,
         # а stdout оставляем унаследованным, чтобы прогресс обработки доходил до лога.
-        subprocess.run(cmd, check=True, stderr=subprocess.PIPE, timeout=3600, env=child_env())
+        from core import model_service
+        # Аренда под процесс Omni: без неё сервис не знает, что модель Qwen/Omni занимает карту
+        # (torch/bnb, отдельно от CTranslate2), и отдаёт её своим счётам поверх.
+        with model_service.Lease("omni", units=1.0, required=True):
+            subprocess.run(cmd, check=True, stderr=subprocess.PIPE, timeout=3600, env=child_env())
         if not os.path.isfile(out):
             raise RuntimeError("Omni-субтитры: движок не записал результат")
         phrases = json.load(open(out, encoding="utf-8"))
@@ -405,13 +367,22 @@ def _omni(wav_path: str, engine: str | None = None, refine: bool = False, **opts
             pass  # временный wav уже убран
     if refine:
         try:
-            from core import gigaam_cut
+            from core import model_service
+            from core.xml2ae.parse import Cancelled
             full_text = " ".join(
                 (p.get("text") or "").strip()
                 for p in phrases if (p.get("text") or "").strip())
             if full_text:
-                return gigaam_cut.align_full(wav_path, full_text)
+                # Выравнивание — только в сервисе: wav2vec2 там держится между роликами. Сервиса нет —
+                # ошибка задачи: запасного пути нет (30.10), `except ReelsiError` выше пропускает её наружу.
+                try:
+                    return model_service.align_full(wav_path, full_text)
+                except model_service.ServiceUnavailable as ex:
+                    raise ReelsiError(umsg("align_no_service",
+                                           "сервис моделей не запустился: {why} — выравнивание слов не посчитано",
+                                           why=str(ex))) from ex
         except ReelsiError: raise
+        except Cancelled: raise        # «Стоп» — не сбой выравнивания: фразы по словам не раскидываем
         except Exception:
             pass  # пословное выравнивание не удалось — фразы раскидываем по словам ниже
     return _split_phrases(phrases)

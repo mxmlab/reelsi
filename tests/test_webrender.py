@@ -115,7 +115,7 @@ FUNCS85 = (
     "ipvSubRawWAt", "ipvSubsBgAt", "ipvSubsInvalidate", "ipvSubs", "ipvTopLine",
     # Тень AE (Drop Shadow) в CSS: одна дверь на всё превью, зовут её и ipvSubs, и
     # ipvInsPlace, и ipvIntro — без неё в снятых кадрах тени бы не было вовсе.
-    "aeShadowCss",
+    "aeShadowCss", "aeGlowCss",
     "ipvCaption", "ipvDisc", "ipvShade", "ipvIntroChild", "ipvCamChild", "ipvCamShift",
     "ipvCamMatrix", "ipvLmSmooth", "ipvLumetriTone", "ipvLumetriTable", "ipvLumetriFilter",
     # Кадр камеры вынесен в ipvFrameGeom/ipvDrawFrame (одна отрисовка на превью и слой рото):
@@ -136,7 +136,7 @@ FUNCS85 = (
     "ipvInsDraw", "ipvInsSrc", "ipvInsMosaics", "ipvPixelate", "drawMosaic",
     "insVidCache", "insVidKey", "insVidKeep", "insVidFree", "insVidSweep", "insVidDimsMap",
     "insVidDimsGet", "insVidDimsPut", "insVidPlanDims", "insVideoEl", "insVideoFill",
-    "ipvInsDims", "normInsPath", "ipvIntro", "ipvFontFor",
+    "ipvInsDims", "normInsPath", "ipvIntro", "ipvSpanFilter", "ipvFontFor",
     "sfxSync", "sfxPause", "itlPh", "ipvApplyVisual",
 )
 # Переменные состояния отрисовки: они объявлены на верхнем уровне файла, а не внутри

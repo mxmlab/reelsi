@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Maxim Si
 """Тесты параллельной ИИ-нарезки: ширина пула, замок GPU в пайплайне, пул подпроцессов.
 
-3. cut_parallel_width: old → 1; review=True → 1; профиль шага cut на lmstudio → 1;
+3. cut_parallel_width: профиль шага cut на lmstudio → 1;
    облачный (openrouter) без поля → min(4, n); поле concurrency: 2 → 2; n_clips=1 → 1.
 4. Пайплайн: распознавание и вздохи внутри замка, decide_markup — снаружи.
 5. Пул джоба: module_cmd подменён, cut_parallel_width → 3; 5 роликов → не более 3
@@ -40,13 +40,7 @@ from core.aicut.config import cut_parallel_width  # noqa: E402
 # ---- Тест 3: cut_parallel_width ----------------------------------------
 
 class TestCutParallelWidth:
-    """Ширина пула в зависимости от mode, review и профиля."""
-
-    def test_old_mode_returns_1(self) -> None:
-        assert cut_parallel_width("old", False, 10) == 1
-
-    def test_review_returns_1(self) -> None:
-        assert cut_parallel_width("gigaam", True, 10) == 1
+    """Ширина пула в зависимости от профиля."""
 
     def test_local_lmstudio_returns_1(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from core.aicut import config as acfg
@@ -55,7 +49,7 @@ class TestCutParallelWidth:
             "profiles": {"LM Studio": {"provider": "lmstudio",
                                         "base_url": "http://localhost:1234/v1",
                                         "model": "qwen"}}})
-        assert cut_parallel_width("gigaam", False, 10) == 1
+        assert cut_parallel_width(10) == 1
 
     def test_cloud_openrouter_no_concurrency(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from core.aicut import config as acfg
@@ -64,7 +58,7 @@ class TestCutParallelWidth:
             "profiles": {"OR": {"provider": "openrouter",
                                 "base_url": "https://openrouter.ai/api/v1",
                                 "model": "deepseek/deepseek-v4-flash"}}})
-        assert cut_parallel_width("gigaam", False, 10) == min(4, 10)
+        assert cut_parallel_width(10) == min(4, 10)
 
     def test_cloud_with_concurrency_2(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from core.aicut import config as acfg
@@ -73,7 +67,7 @@ class TestCutParallelWidth:
             "profiles": {"OR": {"provider": "openrouter",
                                 "base_url": "https://openrouter.ai/api/v1",
                                 "model": "m", "concurrency": 2}}})
-        assert cut_parallel_width("gigaam", False, 10) == 2
+        assert cut_parallel_width(10) == 2
 
     def test_n_clips_1_returns_1(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from core.aicut import config as acfg
@@ -82,7 +76,7 @@ class TestCutParallelWidth:
             "profiles": {"OR": {"provider": "openrouter",
                                 "base_url": "https://openrouter.ai/api/v1",
                                 "model": "m"}}})
-        assert cut_parallel_width("gigaam", False, 1) == 1
+        assert cut_parallel_width(1) == 1
 
 
 # ---- Тест 4: gpu_lock вокруг распознавания и вздохов в пайплайне --------
@@ -93,29 +87,28 @@ def test_pipeline_gpu_lock_order(monkeypatch: pytest.MonkeyPatch, tmp_path: "pyt
 
     events: list[str] = []
 
-    # Мокаем gpu_lock: записывает enter/exit
-    import contextlib
-    from typing import Any, Generator
+    from typing import Any
 
-    @contextlib.contextmanager
-    def fake_gpu_lock(label: str = "", emit: Any = None) -> Generator[None, None, None]:
-        events.append(f"gpu_enter:{label}")
-        yield
-        events.append(f"gpu_exit:{label}")
+    # Замка GPU в пайплайне больше нет (снят намеренно, 30.10): распознавание и вздохи идут через
+    # сервис моделей, а слоты сервиса делят карту сами. Здесь важно ровно одно — порядок этапов.
+    def fake_transcribe(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        events.append("transcribe")
+        return words
+    monkeypatch.setattr(pipeline.model_service, "transcribe", fake_transcribe)
+    # Без пакета gigaam (в CI его нет) нарезка откатывается на CTC-движок мимо подмены `transcribe`.
+    # Зелёным тест был лишь после соседа по воркеру, который через `model_service._install_subst`
+    # оставил заглушку gigaam в sys.modules.
+    monkeypatch.setattr("core.aicut.config.gigaam_installed", lambda: True)
 
-    monkeypatch.setattr(pipeline, "gpu_lock", fake_gpu_lock)
-    # Вздохи идут ЛОКАЛЬНЫМ путём, под замком: сервисный маршрут (`_breath_stage`
-    # без замка) проверяется отдельно, в tests/test_model_service.py. Здесь важно
-    # ровно одно — порядок замка вокруг распознавания и вздохов.
-    monkeypatch.setattr(pipeline, "breath_detector_ready", lambda: False)
+    def fake_preload_breath() -> None:
+        events.append("breath_load")
+    monkeypatch.setattr(pipeline.model_service, "preload_breath", fake_preload_breath)
 
     text = "первый второй третий"
     words = [{"w": w, "start": float(i), "end": float(i + 1), "prob": 0.99, "space_before": i > 0}
              for i, w in enumerate(text.split())]
 
-    monkeypatch.setattr(pipeline, "transcribe_words_whole",
-                        lambda *a, **k: (text, words))
-    monkeypatch.setattr(pipeline, "decide_markup",
+    monkeypatch.setattr(pipeline, "decide_markup_voted",
                         lambda *a, **k: (set(range(len(words))), set(), "", []))
     monkeypatch.setattr(pipeline, "postprocess", lambda *a, **k: None)
     monkeypatch.setattr(pipeline, "refine_keep",
@@ -131,7 +124,7 @@ def test_pipeline_gpu_lock_order(monkeypatch: pytest.MonkeyPatch, tmp_path: "pyt
         events.append("decide_markup")
         return set(range(len(words))), set(), "", []
 
-    monkeypatch.setattr(pipeline, "decide_markup", fake_decide_markup)
+    monkeypatch.setattr(pipeline, "decide_markup_voted", fake_decide_markup)
     monkeypatch.setattr(pipeline.aicut, "unload_ours", lambda *a, **k: None)
     monkeypatch.setattr(pipeline.aicut, "warn_foreign_models", lambda *a, **k: None)
     monkeypatch.setattr(pipeline.xmlbuild, "build",
@@ -139,33 +132,17 @@ def test_pipeline_gpu_lock_order(monkeypatch: pytest.MonkeyPatch, tmp_path: "pyt
     monkeypatch.setattr(pipeline.draftrender, "clean_tmp", lambda *a, **k: None)
 
     out_xml = str(tmp_path / "out.xml")
-    stages = {"pauses": "off", "asr": True, "sense": True, "dedupe": True,
+    stages = {"voice": False, "pauses": "off", "asr": True, "sense": True, "dedupe": True,
               "refine": False, "breath": True, "draft": False}
     pipeline._run("dummy.wav", ["cam1.mp4"], [0.0], out_xml, 50.4,
                   stages=stages, emit=lambda *a, **k: None)
 
-    # Проверяем порядок: распознавание внутри gpu_lock, decide_markup снаружи,
-    # вздохи внутри gpu_lock
-    assert "gpu_enter:распознавание" in events
-    assert "gpu_exit:распознавание" in events
-    assert "gpu_enter:вздохи" in events
-    assert "gpu_exit:вздохи" in events
-    assert "decide_markup" in events
-
-    # decide_markup ПОСЛЕ gpu_exit:распознавание и ДО gpu_enter:вздохи
-    idx_gpu_exit_asr = events.index("gpu_exit:распознавание")
-    idx_decide = events.index("decide_markup")
-    idx_gpu_enter_breath = events.index("gpu_enter:вздохи")
-    assert idx_gpu_exit_asr < idx_decide < idx_gpu_enter_breath, (
+    # Порядок: распознавание (сервис) → decide_markup → вздохи (загрузка CED, затем подсчёт)
+    assert "transcribe" in events and "decide_markup" in events
+    assert events.index("transcribe") < events.index("decide_markup") < events.index("breath_load"), (
         f"Порядок нарушен: {events}"
     )
-
-    # cut_breaths внутри замка вздохов
-    idx_cut_breaths = events.index("cut_breaths")
-    idx_gpu_exit_breath = events.index("gpu_exit:вздохи")
-    assert idx_gpu_enter_breath < idx_cut_breaths < idx_gpu_exit_breath, (
-        f"cut_breaths должен быть внутри gpu_lock(вздохи): {events}"
-    )
+    assert events.index("breath_load") < events.index("cut_breaths"), f"Порядок нарушен: {events}"
 
 
 # ---- Тест 5: пул джоба — 5 роликов, одновременно не более 3 --------
@@ -221,7 +198,7 @@ def test_parallel_pool_5_clips_max_3(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 
     # Подменить cut_parallel_width → 3
     from core import aicut
-    monkeypatch.setattr(aicut, "cut_parallel_width", lambda m, r, n: 3)
+    monkeypatch.setattr(aicut, "cut_parallel_width", lambda n:3)
 
     log_lines: list[str] = []
 
@@ -300,7 +277,7 @@ def test_stop_kills_pool_processes(monkeypatch: pytest.MonkeyPatch, tmp_path: "p
     monkeypatch.setattr(jobs, "_mark_stopped_waits", lambda: None)
 
     from core import aicut
-    monkeypatch.setattr(aicut, "cut_parallel_width", lambda m, r, n: 3)
+    monkeypatch.setattr(aicut, "cut_parallel_width", lambda n:3)
 
     killed_pids: list[int] = []
     orig_kill_tree = jobs.kill_tree
@@ -417,7 +394,7 @@ def test_sequential_mode_k1(monkeypatch: pytest.MonkeyPatch, tmp_path: "pytest.T
     monkeypatch.setattr(jobs, "emit", lambda *a, **k: None)
 
     from core import aicut
-    monkeypatch.setattr(aicut, "cut_parallel_width", lambda m, r, n: 1)
+    monkeypatch.setattr(aicut, "cut_parallel_width", lambda n:1)
 
     with LOCK:
         JOB["cancel"] = False
@@ -513,7 +490,7 @@ def test_stalled_flag_is_counter_for_pool(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(jobs, "set_stalled", journal_stalled)
 
     from core import aicut
-    monkeypatch.setattr(aicut, "cut_parallel_width", lambda m, r, n: 2)
+    monkeypatch.setattr(aicut, "cut_parallel_width", lambda n:2)
 
     with LOCK:
         JOB["cancel"] = False
@@ -586,7 +563,7 @@ def test_pool_progress_with_real_set_progress(monkeypatch: pytest.MonkeyPatch,
     # item_done/item_fail тоже настоящие: по ним видно, что ролики дошли до «done».
 
     from core import aicut
-    monkeypatch.setattr(aicut, "cut_parallel_width", lambda m, r, n: 2)
+    monkeypatch.setattr(aicut, "cut_parallel_width", lambda n:2)
 
     with LOCK:
         JOB["cancel"] = False
@@ -634,3 +611,41 @@ def test_pool_progress_with_real_set_progress(monkeypatch: pytest.MonkeyPatch,
         f"Итоговый прогресс не 3 из 3: {progress}"
     assert sorted(os.listdir(outdir)) == ["01_cam_0.xml", "02_cam_1.xml", "03_cam_2.xml"], \
         f"Не все XML собраны: {sorted(os.listdir(outdir))}"
+
+
+# ---- Тест 10: /api/omnicut_run передаёт параметры джобу ПО ИМЕНАМ ----------
+
+def test_omnicut_run_passes_params_by_name(monkeypatch: pytest.MonkeyPatch,
+                                           tmp_path: "pytest.TempPathFactory") -> None:
+    """Поток нарезки получает speaker, model, dedupe, draft и stages по своим именам.
+    Раньше вызов был позиционным: перепутанный порядок аргументов тихо отдавал
+    speaker в model (и наоборот), и ни один тест этого не видел."""
+    import api.jobs as jobs
+    from webui import app
+
+    (tmp_path / "cam1.mp4").write_bytes(b"fake")
+    got: dict[str, Any] = {}
+    started = threading.Event()
+
+    def fake_job(*args: Any, **kwargs: Any) -> None:
+        got["args"] = args
+        got["kwargs"] = kwargs
+        started.set()
+
+    monkeypatch.setattr(jobs, "run_omnicut_job", fake_job)
+    monkeypatch.setattr(jobs, "job_start", lambda kind, label: True)
+
+    resp = app.test_client().post("/api/omnicut_run", json={
+        "outdir": str(tmp_path / "out"), "pairs": [["cam1.mp4"]],
+        "camdirs": [str(tmp_path)], "model": "m-model", "speaker": "spk-one",
+        "stages": {"draft": False, "dedupe": True}})
+    assert resp.status_code == 200 and resp.get_json().get("ok") is True, resp.get_json()
+    assert started.wait(5), "поток нарезки не стартовал"
+
+    kw = got["kwargs"]
+    assert kw["outdir"] == str(tmp_path / "out")
+    assert kw["model"] == "m-model", f"model пришёл не из model: {kw}"
+    assert kw["speaker"] == "spk-one", f"speaker пришёл не из speaker: {kw}"
+    assert kw["dedupe"] is True, f"dedupe пришёл не из stages: {kw}"
+    assert kw["draft"] is False, f"draft пришёл не из stages: {kw}"
+    assert kw["stages"] == {"draft": False, "dedupe": True}

@@ -38,7 +38,7 @@ sys.path.insert(0, HERE)
 
 from PIL import Image  # noqa: E402
 from core import xml2ae  # noqa: E402
-from core.xml2ae.layout import HL_DUR, INS_BLUR, INS_ENTER, _blur_keys  # noqa: E402
+from core.xml2ae.layout import HL_DUR, INS_BLUR, INS_ENTER, _blur_keys, box_blur_css_px  # noqa: E402
 
 node = pytest.mark.skipif(not shutil.which("node"),
                           reason="контракт фронта требует node в PATH")
@@ -316,14 +316,20 @@ def test_preview_blurs_photo_insert_entry_and_exit(xml_subs, photo, tmp_path):
     t0 = ins["start"]
     # Вторая вставка — то же окно, но не срезанное катом: у неё видно и ВЫХОД.
     full = dict(ins, noexit=False, end=round(t0 + INS_DUR, 4))
-    full["anim"] = dict(ins["anim"], blur=_blur_keys(full["start"], full["end"], False, 1.0))
+    full_keys = _blur_keys(full["start"], full["end"], False, 1.0)
+    # Превью читает blur_css — сигму Box Blur по ключам .jsx, а не сырой радиус. Времена
+    # ключей общие с .jsx: их и проверяем, значения — по формуле box_blur_css_px.
+    assert [k[0] for k in ins["anim"]["blur_css"]] == [k[0] for k in ins["anim"]["blur"]], \
+        "ключи blur_css идут не по тем же моментам, что ключи .jsx"
+    full["anim"] = dict(ins["anim"], blur=full_keys,
+                        blur_css=[[t, box_blur_css_px(v)] for t, v in full_keys])
     code = (_INS_DOM + _js("aeEase", "bezierT", "bezierY", "keysAt", "ipvCamChild", "ipvInsPlace")
             + "\nconst item=%s;\nconst full=%s;\n" % (json.dumps(ins), json.dumps(full))
             + """
     IPV.plan={w:1080,h:1920,ins_c2x:540,ins_c2y:330,
               zoom:{cx:0.5,cy:0.5,rot:0,pan:[0,0],keys:[[0,100]],ease:[[33.3333,33.3333]]}};
     function shot(it,tm){ipvInsPlace(WRAP,it,tm);
-      const keys=(it.anim&&it.anim.blur)||[];
+      const keys=(it.anim&&it.anim.blur_css)||[];
       return {f:WRAP.firstChild.style.filter||'', op:WRAP.firstChild.style.opacity,
               blur:keysAt(keys,null,tm)};}
     const entry=shot(item,%s), mid=shot(item,%s), out=shot(full,%s), last=shot(full,%s);
@@ -342,9 +348,10 @@ def test_preview_blurs_photo_insert_entry_and_exit(xml_subs, photo, tmp_path):
     # выход: размытие возвращается, к последнему ключу — полное
     assert out["out"]["blur"] > 20 and out["out"]["f"] == \
         f"blur({out['out']['blur']:.2f}px)", f"выход вставки без блюра: {out['out']}"
-    assert out["last"]["blur"] == INS_BLUR and \
-        out["last"]["f"] == f"blur({float(INS_BLUR):.2f}px)", \
-        f"на выходе блюр не вернулся к INS_BLUR: {out['last']}"
+    last_css = box_blur_css_px(INS_BLUR)
+    assert out["last"]["blur"] == last_css and \
+        out["last"]["f"] == f"blur({last_css:.2f}px)", \
+        f"на выходе блюр не вернулся к сигме INS_BLUR: {out['last']}"
 
 
 @node

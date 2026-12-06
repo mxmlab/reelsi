@@ -28,7 +28,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from core import asr_backends
+from core import asr_backends, model_service
 from core.umsg import ReelsiError
 
 
@@ -65,7 +65,7 @@ def test_builtin_engines_catalog() -> None:
 
     # Проверка обязательных полей контракта метаданных
     for e in all_engs:
-        for k in ("id", "label", "lang", "kind", "prob", "subs", "selfcheck", "cut"):
+        for k in ("id", "label", "lang", "kind", "prob", "subs", "cut"):
             assert k in e, f"Ключ {k} отсутствует в метаданных движка {e.get('id')}"
 
 
@@ -355,7 +355,7 @@ def test_transcribe_words_routes_to_whisper_cpp(monkeypatch: pytest.MonkeyPatch)
 def test_transcribe_words_routes_to_registered_custom_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     """Движок из каталога со сторонним kind вызывает зарегистрированный колбэк из ASR_BACKENDS."""
     custom_entry = {"id": "special_asr", "label": "Special", "lang": "ru", "kind": "special",
-                    "prob": False, "subs": True, "selfcheck": False, "cut": False}
+                    "prob": False, "subs": True, "cut": False}
     monkeypatch.setattr(asr_backends, "engines", lambda: [custom_entry])
 
     mock_special = MagicMock(return_value=[{"w": "custom", "start": 0.0, "end": 1.0}])
@@ -418,222 +418,6 @@ def test_transcribe_words_terms_reelsi_error_propagates(monkeypatch: pytest.Monk
 
 
 # --------------------------------------------------------------------------- #
-# Адаптер _whisper
-# --------------------------------------------------------------------------- #
-def test_whisper_calls_unload_and_release(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_whisper освобождает VRAM перед запуском и гарантированно выгружает модель после."""
-    mock_unload = MagicMock()
-    mock_warn = MagicMock()
-    mock_transcribe = MagicMock(return_value=[{"w": "w", "start": 0.0, "end": 1.0}])
-    mock_release = MagicMock()
-
-    monkeypatch.setattr("core.aicut.unload_ours", mock_unload)
-    monkeypatch.setattr("core.aicut.warn_foreign_models", mock_warn)
-    monkeypatch.setattr("core.transcribe.transcribe", mock_transcribe)
-    monkeypatch.setattr("core.transcribe.release_model", mock_release)
-
-    res = asr_backends._whisper("test.wav", model_size="small")
-    assert res == [{"w": "w", "start": 0.0, "end": 1.0}]
-    mock_unload.assert_called_once()
-    mock_warn.assert_called_once()
-    mock_transcribe.assert_called_once_with("test.wav", model_size="small")
-    mock_release.assert_called_once()
-
-
-def test_whisper_releases_model_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_whisper выгружает модель даже при исключении во время транскрипции."""
-    mock_transcribe = MagicMock(side_effect=RuntimeError("CUDA OOM in Whisper"))
-    mock_release = MagicMock()
-
-    monkeypatch.setattr("core.aicut.unload_ours", MagicMock())
-    monkeypatch.setattr("core.aicut.warn_foreign_models", MagicMock())
-    monkeypatch.setattr("core.transcribe.transcribe", mock_transcribe)
-    monkeypatch.setattr("core.transcribe.release_model", mock_release)
-
-    with pytest.raises(RuntimeError) as exc:
-        asr_backends._whisper("test.wav")
-    assert "CUDA OOM in Whisper" in str(exc.value)
-    mock_release.assert_called_once()
-
-
-def test_whisper_release_model_reelsi_error_reraises(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_whisper пробрасывает ReelsiError из release_model."""
-    monkeypatch.setattr("core.aicut.unload_ours", MagicMock())
-    monkeypatch.setattr("core.aicut.warn_foreign_models", MagicMock())
-    monkeypatch.setattr("core.transcribe.transcribe", MagicMock(return_value=[]))
-    monkeypatch.setattr("core.transcribe.release_model", MagicMock(side_effect=ReelsiError("Не удалось закрыть процесс")))
-
-    with pytest.raises(ReelsiError):
-        asr_backends._whisper("test.wav")
-
-
-# --------------------------------------------------------------------------- #
-# Адаптер _ctc
-# --------------------------------------------------------------------------- #
-def test_ctc_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_ctc запускает подпроцесс ctc_asr, читает JSON результат и удаляет временный файл."""
-    mock_aicut = types.ModuleType("aicut")
-    mock_aicut.unload_ours = MagicMock()  # type: ignore[attr-defined]
-    mock_aicut.warn_foreign_models = MagicMock()  # type: ignore[attr-defined]
-    monkeypatch.setitem(os.sys.modules, "core.aicut", mock_aicut)
-
-    created_files: list[str] = []
-
-    def fake_subprocess_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        # cmd: [... "--out", <out_path>]
-        out_idx = cmd.index("--out") + 1
-        out_path = cmd[out_idx]
-        created_files.append(out_path)
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump([{"w": "hola", "start": 0.0, "end": 0.5, "prob": 0.95}], f)
-        return subprocess.CompletedProcess(cmd, 0, stdout=out_path + "\n", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
-
-    words = asr_backends._ctc("audio.wav", "org/mms-spanish", device="cuda")
-    assert words == [{"w": "hola", "start": 0.0, "end": 0.5, "prob": 0.95}]
-    # Проверка, что временный файл удален
-    for f in created_files:
-        assert not os.path.exists(f)
-
-
-def test_ctc_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_ctc выбрасывает понятный RuntimeError при таймауте."""
-    mock_aicut = types.ModuleType("aicut")
-    mock_aicut.unload_ours = MagicMock()  # type: ignore[attr-defined]
-    mock_aicut.warn_foreign_models = MagicMock()  # type: ignore[attr-defined]
-    monkeypatch.setitem(os.sys.modules, "core.aicut", mock_aicut)
-
-    def fake_run(*args: Any, **kw: Any) -> Any:
-        raise subprocess.TimeoutExpired(cmd="ctc_asr", timeout=1800)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    with pytest.raises(RuntimeError) as exc:
-        asr_backends._ctc("audio.wav", "org/model")
-    assert "превышен таймаут" in str(exc.value)
-
-
-def test_ctc_error_reporting(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_ctc поднимает текст ошибки из stderr при ненулевом коде возврата."""
-    mock_aicut = types.ModuleType("aicut")
-    mock_aicut.unload_ours = MagicMock()  # type: ignore[attr-defined]
-    mock_aicut.warn_foreign_models = MagicMock()  # type: ignore[attr-defined]
-    monkeypatch.setitem(os.sys.modules, "core.aicut", mock_aicut)
-
-    def fake_run_ctc_err(*args: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(["ctc_asr"], 1, stdout="", stderr="CTC_ASR_ERROR: Torch not found\n")
-
-    monkeypatch.setattr(subprocess, "run", fake_run_ctc_err)
-
-    with pytest.raises(RuntimeError) as exc:
-        asr_backends._ctc("audio.wav", "org/model")
-    assert "CTC_ASR_ERROR: Torch not found" in str(exc.value)
-
-
-def test_ctc_empty_or_corrupt_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_ctc падает с RuntimeError, если результат подпроцесса не файл или не список."""
-    mock_aicut = types.ModuleType("aicut")
-    mock_aicut.unload_ours = MagicMock()  # type: ignore[attr-defined]
-    mock_aicut.warn_foreign_models = MagicMock()  # type: ignore[attr-defined]
-    monkeypatch.setitem(os.sys.modules, "core.aicut", mock_aicut)
-
-    # Пустой stdout (нет пути к файлу)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(["ctc"], 0, stdout="", stderr=""))
-    with pytest.raises(RuntimeError) as exc1:
-        asr_backends._ctc("audio.wav", "org/model")
-    assert "пустой результат" in str(exc1.value)
-
-    # JSON не является списком
-    def fake_run_dict(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        out_path = cmd[cmd.index("--out") + 1]
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump({"error": "not a list"}, f)
-        return subprocess.CompletedProcess(cmd, 0, stdout=out_path, stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run_dict)
-    with pytest.raises(RuntimeError) as exc2:
-        asr_backends._ctc("audio.wav", "org/model")
-    assert "неожиданный формат результата" in str(exc2.value)
-
-
-# --------------------------------------------------------------------------- #
-# Адаптер _gigaam
-# --------------------------------------------------------------------------- #
-def test_gigaam_ctc_and_rnnt_widen(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    """_gigaam вызывает _widen только для голов rnnt, а для ctc возвращает как есть."""
-    mock_aicut = types.ModuleType("aicut")
-    mock_aicut.unload_ours = MagicMock()  # type: ignore[attr-defined]
-    mock_aicut.warn_foreign_models = MagicMock()  # type: ignore[attr-defined]
-    monkeypatch.setitem(os.sys.modules, "core.aicut", mock_aicut)
-
-    raw_words = [{"w": "в", "start": 0.0, "end": 0.04}]  # короче 0.14
-
-    out_file = tmp_path / "gigaam_res.json"
-    out_file.write_text(json.dumps(raw_words), encoding="utf-8")
-
-    monkeypatch.setattr(subprocess, "run",
-                        lambda *a, **k: subprocess.CompletedProcess(["gigaam_subs"], 0, stdout=str(out_file), stderr=""))
-
-    # Для ctc: слово остаётся 0.04
-    ctc_res = asr_backends._gigaam("audio.wav", model_name="v3_ctc")
-    assert ctc_res[0]["end"] == 0.04
-
-    # Для rnnt: слово расширяется до 0.14
-    rnnt_res = asr_backends._gigaam("audio.wav", model_name="v3_rnnt")
-    assert rnnt_res[0]["end"] == 0.14
-
-
-def test_gigaam_subprocess_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_gigaam поднимает ошибку таймаута."""
-    mock_aicut = types.ModuleType("aicut")
-    mock_aicut.unload_ours = MagicMock()  # type: ignore[attr-defined]
-    mock_aicut.warn_foreign_models = MagicMock()  # type: ignore[attr-defined]
-    monkeypatch.setitem(os.sys.modules, "core.aicut", mock_aicut)
-
-    def fake_timeout(*a: Any, **kw: Any) -> Any:
-        raise subprocess.TimeoutExpired(cmd="gigaam_subs", timeout=1800)
-
-    monkeypatch.setattr(subprocess, "run", fake_timeout)
-    with pytest.raises(RuntimeError) as exc:
-        asr_backends._gigaam("audio.wav", model_name="v3_ctc")
-    assert "превышен таймаут" in str(exc.value)
-
-
-def test_gigaam_subprocess_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_gigaam поднимает ошибку из stderr при returncode != 0."""
-    mock_aicut = types.ModuleType("aicut")
-    mock_aicut.unload_ours = MagicMock()  # type: ignore[attr-defined]
-    mock_aicut.warn_foreign_models = MagicMock()  # type: ignore[attr-defined]
-    monkeypatch.setitem(os.sys.modules, "core.aicut", mock_aicut)
-
-    monkeypatch.setattr(subprocess, "run",
-                        lambda *a, **k: subprocess.CompletedProcess(["gigaam_subs"], 1,
-                                                                   stdout="",
-                                                                   stderr="GIGAAM_SUBS_ERROR: Memory error\nTraceback..."))
-    with pytest.raises(RuntimeError) as exc:
-        asr_backends._gigaam("audio.wav", model_name="v3_ctc")
-    assert "GIGAAM_SUBS_ERROR: Memory error" in str(exc.value)
-
-
-def test_gigaam_invalid_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    """_gigaam падает с ошибкой разбора, если результат некорректный JSON."""
-    mock_aicut = types.ModuleType("aicut")
-    mock_aicut.unload_ours = MagicMock()  # type: ignore[attr-defined]
-    mock_aicut.warn_foreign_models = MagicMock()  # type: ignore[attr-defined]
-    monkeypatch.setitem(os.sys.modules, "core.aicut", mock_aicut)
-
-    bad_file = tmp_path / "bad.json"
-    bad_file.write_text("{not json", encoding="utf-8")
-
-    monkeypatch.setattr(subprocess, "run",
-                        lambda *a, **k: subprocess.CompletedProcess(["gigaam_subs"], 0, stdout=str(bad_file), stderr=""))
-    with pytest.raises(RuntimeError) as exc:
-        asr_backends._gigaam("audio.wav", model_name="v3_ctc")
-    assert "не удалось разобрать результат" in str(exc.value)
-
-
-# --------------------------------------------------------------------------- #
 # Адаптер _whisper_cpp
 # --------------------------------------------------------------------------- #
 def test_whisper_cpp_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -678,11 +462,45 @@ def test_omni_success_and_refine(monkeypatch: pytest.MonkeyPatch) -> None:
     # 2. refine = True: вызывает gigaam_cut.align_full
     refined_words = [{"w": "привет", "start": 0.0, "end": 0.8}, {"w": "всем", "start": 0.9, "end": 1.9}]
     mock_align = MagicMock(return_value=refined_words)
-    monkeypatch.setattr("core.gigaam_cut.align_full", mock_align)
+    monkeypatch.setattr(model_service, "align_full", mock_align)
 
     words_refined = asr_backends._omni("audio.wav", refine=True)
     assert words_refined == refined_words
     mock_align.assert_called_once_with("audio.wav", "привет всем")
+
+
+def test_omni_refine_без_сервиса_ReelsiError(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Выравнивание Omni без сервиса — `ReelsiError`; локальный `gigaam_cut.align_full` в этом процессе не грузит (30.10).
+
+    Мутация: вернуть `gigaam_cut.align_full` на отказе сервиса — тест красный (ошибка подменилась бы
+    локальным выравниванием, а не `ReelsiError`).
+    """
+    mock_aicut = types.ModuleType("aicut")
+    mock_aicut.unload_ours = MagicMock()  # type: ignore[attr-defined]
+    mock_aicut.warn_foreign_models = MagicMock()  # type: ignore[attr-defined]
+    mock_aicut.omni_local_engine = MagicMock(return_value="qwen")  # type: ignore[attr-defined]
+    monkeypatch.setitem(os.sys.modules, "core.aicut", mock_aicut)
+
+    phrases = [{"text": "привет всем", "start": 0.0, "end": 2.0}]
+
+    def fake_omni_run(cmd: list[str], **kw: Any) -> None:
+        out_path = cmd[cmd.index("--out") + 1]
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(phrases, f)
+
+    monkeypatch.setattr(subprocess, "run", fake_omni_run)
+
+    def refused(*args: Any, **kwargs: Any) -> Any:
+        raise model_service.ServiceUnavailable("сервис моделей не запустился")
+
+    monkeypatch.setattr(model_service, "align_full", refused)
+    local = MagicMock(side_effect=AssertionError("выравнивание Omni в процессе клиента"))
+    monkeypatch.setattr("core.gigaam_cut.align_full", local)
+
+    with pytest.raises(ReelsiError) as ei:
+        asr_backends._omni("audio.wav", refine=True)
+    assert "выравнивание слов не посчитано" in str(ei.value)
+    local.assert_not_called()
 
 
 def test_omni_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -716,3 +534,55 @@ def test_omni_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(RuntimeError) as exc3:
         asr_backends._omni("audio.wav")
     assert "движок не записал результат" in str(exc3.value)
+
+
+# --------------------------------------------------------------------------- #
+# whisper.cpp и Omni: без сервиса моделей программа не запускается (аренда required)
+# --------------------------------------------------------------------------- #
+# Настоящий `Lease.open` берём при загрузке модуля: в тестах фикстура `no_lease_service_by_default`
+# подменяет его заглушкой, которая не знает про `required`. Тесты возвращают настоящий.
+_REAL_LEASE_OPEN = model_service.Lease.open
+
+
+def _lease_without_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Настоящая аренда, сервиса нет: `call` отвечает «сервиса нет», никакой процесс не поднимается."""
+    monkeypatch.setattr(model_service.Lease, "open", _REAL_LEASE_OPEN)
+
+    def no_service(*_a: Any, **_k: Any) -> Any:
+        raise model_service.ServiceUnavailable("тест: сервиса нет")
+
+    monkeypatch.setattr(model_service, "call", no_service)
+
+
+def test_whisper_cpp_без_сервиса_не_запускается(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сервиса нет: `ReelsiError(lease_no_service)`, whisper-cli не стартует.
+
+    Мутация: убрать `required=True` у аренды whisper_cpp — ошибки не будет, тест краснеет.
+    """
+    from core import whisper_cpp
+    _lease_without_service(monkeypatch)
+    ran: list[Any] = []
+    monkeypatch.setattr(whisper_cpp, "transcribe", lambda *a, **k: ran.append(a) or [])
+    with pytest.raises(ReelsiError) as e:
+        asr_backends._whisper_cpp("audio.wav", size="large-v3")
+    assert e.value.code == "lease_no_service"
+    assert ran == [], "whisper-cli запустился без сервиса моделей"
+
+
+def test_omni_без_сервиса_не_запускается(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сервиса нет: `ReelsiError(lease_no_service)`, процесс Omni не стартует.
+
+    Мутация: убрать `required=True` у аренды omni — тест краснеет (процесс запущен).
+    """
+    mock_aicut = types.ModuleType("aicut")
+    mock_aicut.unload_ours = MagicMock()  # type: ignore[attr-defined]
+    mock_aicut.warn_foreign_models = MagicMock()  # type: ignore[attr-defined]
+    mock_aicut.omni_local_engine = MagicMock(return_value="qwen")  # type: ignore[attr-defined]
+    monkeypatch.setitem(os.sys.modules, "core.aicut", mock_aicut)
+    _lease_without_service(monkeypatch)
+    ran: list[Any] = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: ran.append(cmd))
+    with pytest.raises(ReelsiError) as e:
+        asr_backends._omni("audio.wav")
+    assert e.value.code == "lease_no_service"
+    assert ran == [], "процесс Omni запустился без сервиса моделей"

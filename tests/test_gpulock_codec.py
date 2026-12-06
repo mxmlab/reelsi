@@ -3,8 +3,9 @@
 # Copyright (c) 2026 Maxim Si
 """Замок видеокарты берут только NVIDIA-участки: остальные кодеки чужой голос не ждут.
 
-Пока идёт обработка голоса, замок видеокарты занят целиком: RoFormer считает на CUDA
-и держит ~3.4 ГБ VRAM (`core/voicefx`, `core/gpulock`). Рядом с ним задача с кодеком
+Пока идёт обработка голоса, RoFormer держит аренду сервиса `roformer` (считает на CUDA и
+занимает ~3.4 ГБ VRAM; `core/voicefx._roformer_slot`), а не файловый замок. Замок `.gpu`
+нужен только NVENC-пути (`codec_gpu_lock`). Рядом с голосом задача с кодеком
 Quick Sync, AMF или «Процессор» карту NVIDIA не занимает вовсе — и ждать ей нечего.
 Жалоба владельца ровно об этом: «выбран другой кодек, а он ждёт и не делает».
 
@@ -225,9 +226,34 @@ def test_codec_gpu_lock_takes_the_lock_only_for_nvidia(monkeypatch):
     assert taken == [], f"не-NVIDIA кодек взял замок видеокарты: {taken}"
 
 
-def test_roformer_bake_still_holds_the_gpu_lock(monkeypatch, tmp_path):
-    """Запекание голоса замок БЕРЁТ — иначе пары «голос + X» проверять не на чем."""
-    from core import voicefx, voicefx_sep
+def test_roformer_bake_goes_under_lease(monkeypatch, tmp_path):
+    """Запекание голоса идёт под арендой сервиса `roformer`; файловый замок `.gpu` не берёт.
+
+    С сервисом шумодав — аренда: open и wait до программы, close после неё (даже при ошибке).
+    Файловый замок тут не нужен и не запасной путь: см. `voicefx._roformer_slot`. Программа —
+    подмена `_run_child`, аренда — записывающая заглушка, порядок событий проверяется целиком.
+    Мутация: убрать аренду из `_roformer_slot` — список событий пуст, тест краснеет.
+    """
+    from core import model_service, voicefx, voicefx_sep
+    events: list[Any] = []
+
+    class RecordingLease:
+        def __init__(self, consumer: str, job: str = "", units: float = 1.0,
+                     meta: Any = None) -> None:
+            events.append(("new", consumer))
+            self.offline = False
+
+        def open(self) -> "RecordingLease":
+            events.append("open")
+            return self
+
+        def wait(self, cancel: Any = None, every: float = 1.0) -> bool:
+            events.append("wait")
+            return True
+
+        def close(self) -> None:
+            events.append("close")
+
     taken: list[str] = []
 
     @contextlib.contextmanager
@@ -235,16 +261,21 @@ def test_roformer_bake_still_holds_the_gpu_lock(monkeypatch, tmp_path):
         taken.append(label)
         yield
 
-    monkeypatch.setattr(voicefx, "gpu_lock", fake_lock)
+    def fake_child(*_a: Any, **_k: Any) -> Any:
+        events.append("program")
+        return voicefx._ChildRun(answers=[], errors=[], returncode=1)
+
+    monkeypatch.setattr(model_service, "Lease", RecordingLease)
+    monkeypatch.setattr(voicefx, "gpu_lock", fake_lock, raising=False)
     monkeypatch.setattr(voicefx_sep, "require", lambda engine: None)
     monkeypatch.setattr(voicefx_sep, "separate_cmd", lambda *a, **k: ["separate"])
-    monkeypatch.setattr(voicefx, "_run_child",
-                        lambda *a, **k: voicefx._ChildRun(answers=[], errors=[],
-                                                          returncode=1))
-    with pytest.raises(ReelsiError):
+    monkeypatch.setattr(voicefx, "_run_child", fake_child)
+    with pytest.raises(ReelsiError):          # программа вернула код 1 — ошибка задачи
         voicefx._denoise_roformer(str(tmp_path / "in.wav"), "roformer", str(tmp_path),
                                   lambda *a, **k: None)
-    assert taken == ["шумодав RoFormer"], f"RoFormer не взял замок видеокарты: {taken}"
+    assert events == [("new", "roformer"), "open", "wait", "program", "close"], \
+        f"аренда roformer вокруг программы не стоит: {events}"
+    assert taken == [], f"RoFormer взял файловый замок вместо аренды: {taken}"
 
 
 # --------------------------------------------------------------------------- #

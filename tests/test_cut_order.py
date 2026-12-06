@@ -60,7 +60,7 @@ def test_parallel_results_carry_queue_order(monkeypatch: pytest.MonkeyPatch, tmp
         f.write(_CHILD)
     monkeypatch.setattr(jobs, "module_cmd",
                         lambda mod, *args: [sys.executable, script] + list(args))
-    monkeypatch.setattr(aicut, "cut_parallel_width", lambda m, r, n: 3)
+    monkeypatch.setattr(aicut, "cut_parallel_width", lambda n: 3)
     monkeypatch.setattr(jobs, "job_finish", lambda: None)
 
     with LOCK:

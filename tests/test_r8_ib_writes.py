@@ -23,13 +23,12 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
 
-from core import align, fileio, omni_cut, speakers, styles, subs, subtitle_xml  # noqa: E402
+from core import align, fileio, speakers, styles, subs, subtitle_xml  # noqa: E402
 
 # Прямые записи, которые переведены на core.fileio (файл: запрещённый текст).
 FORBIDDEN_WRITES = {
     "core/styles.py": ['open(p, "w", encoding="utf-8")', 'open(target, "w", encoding="utf-8")'],
     "core/speakers.py": ['open(path, "w", encoding="utf-8", newline="\\r\\n")'],
-    "core/omni_cut.py": ['open(HALLUC_PHRASES_PATH, "w", encoding="utf-8")'],
     "core/xml2ae/build.py": ['open(jsx_path, "w", encoding="utf-8-sig")',
                              'open(out_jsx, "w", encoding="utf-8-sig")',
                              'open(master_path, "w", encoding="utf-8-sig")'],
@@ -107,19 +106,6 @@ def test_профиль_спикера_пишется_crlf_и_не_усекае�
     with pytest.raises(OSError):
         speakers.save("Студия", {"cut": {}, "folder": "/y"})
     assert Path(path).read_bytes() == before, "профиль спикера усечён"
-
-
-def test_выученные_фразы_не_усекаются(tmp_path, monkeypatch):
-    """`_learn_halluc` дописывает фразы-галлюцинации в файл рядом с копией."""
-    p = tmp_path / "halluc_phrases.json"
-    p.write_text('["старая фраза"]', encoding="utf-8")
-    monkeypatch.setattr(omni_cut, "HALLUC_PHRASES_PATH", str(p))
-
-    _boom_replace(monkeypatch)
-    with pytest.raises(OSError):
-        omni_cut._learn_halluc(["новая фраза"])
-    assert json.loads(p.read_text(encoding="utf-8")) == ["старая фраза"]
-    assert not _leftovers(tmp_path), "временный файл остался"
 
 
 def test_srt_плана_сцены_не_усекается(tmp_path, monkeypatch):

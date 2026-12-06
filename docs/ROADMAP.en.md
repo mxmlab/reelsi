@@ -73,22 +73,20 @@ at the boundaries. IMPORTANT: the final render is After Effects, so AE must appl
 
 ### Stage 2 — cut self-check + draft mp4 as pipeline stages
 
-**Status: partially done** (the draft render `draftrender.py:render_draft` and `/api/draft_render` work; `core/selfcheck.py` exists in the classic path but is off by default in GigaAM — `selfcheck=False` in `api/jobs.py`).
+**Status: the draft render is done** (`draftrender.py:render_draft` and `/api/draft_render`); the seam self-check was **removed on 2026-10-24** together with its code.
 
-> **Self-check status as of 2026-08-11: OFF and removed from the UI.** The main cutting
-> engine is GigaAM, and in it `core/omni_cut.py` returns from the `gigaam_path` branch long before the
-> self-check block: the "self-check" checkbox and the "Self-check engine" select did nothing.
-> The internal self-check loop of `gigaam_cut` (`max_iter`, GigaAM re-listened to the cut
-> and the draft) was removed on 2026-08-10 — by measurement it made the result worse. The current
-> cut without self-check is satisfactory, so the controls were taken out, and `selfcheck` is
-> `False` by default (`api/jobs.py`). The path code is alive in `core/selfcheck.py` and works for the old
-> CLI path. **Bringing it back is a conscious task of this stage: first decide what
-> exactly the GigaAM path re-listens to, then bring the checkbox back.** The mp4 draft
-> (the `draft` stage) has nothing to do with it and works in both branches.
+> **Seam self-check and Omni review: removed 2026-10-24.** The modules core/selfcheck.py,
+> core/omni_review.py, core/ssm.py and the omni_cut flags (--ssm, --no-selfcheck,
+> --selfcheck-model, --omni-review) are deleted: without a call they did nothing (they were
+> reached only through the old `omni_cut.py --mode old` path, removed in `fd2e3b89`; they never
+> worked on the GigaAM path). The owner decided to remove them (2026-10-24). The internal
+> self-check loop of `gigaam_cut` (`max_iter`) was removed on 2026-08-10 — by measurement it made
+> the result worse. The mp4 draft (the `draft` stage) has nothing to do with it, but it is no
+> longer switched on from the interface.
 
-The order for each clip (checkboxes in webui):
+The order for each clip (was the plan; there is no checkbox in webui any more):
 
-1. **self-check** (right after cutting, BEFORE rendering — the draft is rendered from the fixed version):
+1. **self-check** — **removed 2026-10-24** (right after cutting, BEFORE rendering — the draft is rendered from the fixed version):
    join the keep audio (the mechanics already exist in `/api/gen_subs`) → Whisper → compare with
    the expected text (`<src>.words.json` minus the cut intervals) → a list of "word
    clipped at seam t" → auto-extend ONLY the problematic boundaries (+0.05..0.1s, editing
@@ -109,10 +107,10 @@ The order for each clip (checkboxes in webui):
 
 ### Stage 3 — rich LLM context + memory of the user's edits
 
-**Status: done** (`user_overrides` is written in `api/editor.py:327`, read and protects pieces in `core/omni_cut.py:551, 858, 1069`).
+**Status: open.** `user_overrides` is still written in `api/editor.py`; the GigaAM path does not read it on a re-cut. The SSM event was removed together with core/ssm.py on 2026-10-24.
 
 - Add to the keep/drop prompt of omni_cut (`core/omni_cut.py`, decide): the pause duration
-  between intervals + SSM events (breaths, intra-phrase repeats from `core/ssm.py`) — the model
+  between intervals + SSM events (breaths, intra-phrase repeats from core/ssm.py; the module was removed 2026-10-24) — the model
   sees the structure of the takes (an analogue of takes_packed: they have diarisation+events, we have
   a talking head — pauses/events). Cost: ~0, the data is already computed.
 - Edit memory: extend `.project.json` with `user_overrides` (the user brought back something cut /
@@ -123,7 +121,7 @@ The order for each clip (checkboxes in webui):
 
 ### Stage 4 — multimodal checks through Omni (experiment, OFF by default)
 
-**Status: done (experiment)** (the `core/omni_review.py` module, launched from `core/omni_cut.py:1090` by the `--omni-review` flag and the `chk_review` checkbox in `templates/index.html:103`).
+**Status: removed 2026-10-24 together with the code** (the core/omni_review.py module, the --omni-review flag and the chk_review checkbox are deleted; the experiment ran only in the old `omni_cut.py --mode old` path).
 
 Qwen2.5-Omni-7B is already installed locally (`core/omni_asr.py`) and is multimodal — it is used only
 as an ASR. The timeline_view idea from video-use: on demand generate a composite (an ffmpeg tile strip of frames
@@ -139,7 +137,7 @@ Prototype criterion: the camera choice on 1 task is no worse than the current al
 
 **Status: done** (auto-cleaning of `_tmp` before cutting in `api/jobs.py:270`, the `POST /api/clean_tmp` route and button in `api/jobs.py:528`, `draftrender.clean_tmp`).
 
-- All new temporary artefacts (draft mp4, self-check audio joins, Omni composites) go
+- All new temporary artefacts (draft mp4; the self-check audio joins and Omni composites were removed 2026-10-24) go
   into ONE folder `<outdir>/_tmp/` (not %TEMP%), with names based on the input hash.
 - The "Clear temporary" button — the broom in the webui header: show the size, clear
   `_tmp/`; the roto cache `roto/_cache` (this is a CACHE: deleting it = recomputing RVM) is cleared by the
@@ -149,8 +147,7 @@ Prototype criterion: the camera choice on 1 task is no worse than the current al
 
 ### Order
 
-Stage 1 — right away (cheap, sound quality). Stage 2 — the core (self-check and draft_render can be
-done independently). Stage 3 — independent. Stage 4 — research after stage 2.
+Stage 1 — right away (cheap, sound quality). Stage 2 — the core (draft_render; self-check removed 2026-10-24). Stage 3 — independent. Stage 4 — research after stage 2.
 
 ## Parallel cutting of several videos (idea, 2026-09-22)
 

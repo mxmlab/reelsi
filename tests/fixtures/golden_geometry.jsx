@@ -441,9 +441,10 @@
         }
         // фото -> прекомп (унификация размеров), анимация поверх прекомпа
         var pit=imp(ins.media); if(!pit) continue; toBin(pit,"Вставки");
-        var pc=app.project.items.addComp("INS "+fname, W, H, 1.0, Math.max(DUR,1), FPS); toBin(pc,"Вставки");
+        var PH=H; try{ PH=((INS_FX!="white" && pit.width && pit.height) ? Math.max(H, Math.ceil(pit.height*W/pit.width)) : H); }catch(e){}   // высота прекомпа: с фото, если на нём маска (ins_pc_h в plan_ae)
+        var pc=app.project.items.addComp("INS "+fname, W, PH, 1.0, Math.max(DUR,1), FPS); toBin(pc,"Вставки");
         var inner=pc.layers.add(pit);
-        inner.property("ADBE Transform Group").property("ADBE Position").setValue([W/2, H/2]);
+        inner.property("ADBE Transform Group").property("ADBE Position").setValue([W/2, PH/2]);
         try{ var _iw=pit.width; if(_iw){ var _f=W/_iw;   // тянем фото под ширину композа
             inner.property("ADBE Transform Group").property("ADBE Scale").setValue([_f*100,_f*100]); } }catch(e){}
         if(/\.gif$/i.test(fname)){ try{ inner.timeRemapEnabled=true;   // гифки зациклить
@@ -461,7 +462,7 @@
             // Больше самого фото маску не растягиваем — за его краем в прекомпе пусто.
             mw = Math.max(20, Math.min(W,  mw*(ins.mw||100)/100));
             mh = Math.max(20, Math.min(ph, mh*(ins.mh||100)/100));
-            roundMask(L, (W-mw)/2, Math.max(0,(H-mh)/2), (W+mw)/2, Math.min(H,(H+mh)/2), INS_MASK_R); }
+            roundMask(L, (W-mw)/2, Math.max(0,(PH-mh)/2), (W+mw)/2, Math.min(PH,(PH+mh)/2), INS_MASK_R); }
         if (ins.style=="cam1"){                        // вылет из-за спины — привязан к нулу «вставки кам1», нужен ротоскоп
             // ВСЕГДА к insNull1 (нул «вставки кам1», привязан к Null Камеры 1) — все cam1-вставки едут за зумом кам1.
             // ИСКЛЮЧЕНИЕ — вставка попала на перебивку (стиль принудительно «Кам 1»): она висит на своём

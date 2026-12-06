@@ -7,6 +7,12 @@
 общий лок задач подменяются по модулю api.podcast. Конвейер зовём напрямую `_pipeline(dir)`,
 а не через поток, — так тест детерминирован.
 
+Что поменялось в SV7b. Межпроцессный лок задач снят: подкаст больше не берёт и не отпускает
+его, и тесты, которые считали «лок взят / отпущен» и проверяли отказ «тяжёлая задача занята»,
+переписаны. Порядок шагов (расшифровка → разбор камер → выбор) проверяется как раньше, без
+лока; отказ от чужой нарезки больше не случается — такие тесты теперь доказывают, что
+подкаст идёт при занятой нарезке.
+
 Запуск:  py -3.10 -m pytest tests/test_api_podcast.py -q
 """
 import os
@@ -65,35 +71,20 @@ def _file_project(tmp_path, status="downloaded", title="Выпуск"):
     return folder
 
 
-def _fake_cams(monkeypatch, lock=None):
-    """Подмена core.podcast_cams.analyze: без RVM и ffmpeg. Возвращает список вызовов:
-    (папка, снимок лока в момент вызова) — лок нужен, чтобы проверить «под локом»."""
+def _fake_cams(monkeypatch):
+    """Подмена core.podcast_cams.analyze: без RVM и ffmpeg. Возвращает список папок вызовов
+    (раньше к папке писали снимок лока задач — лока больше нет, SV7b)."""
     from core import podcast_cams
     calls = []
 
     def fake(proj_dir, proj, emit=None, cancel=None):
-        calls.append((proj_dir, dict(lock) if lock is not None else None))
+        calls.append(proj_dir)
         return {}
 
     monkeypatch.setattr(podcast_cams, "analyze", fake)
     return calls
 
 
-def _fake_lock(monkeypatch, ok=True):
-    """Общий лок задач: считает, сколько раз взяли и отпустили. ok=False — лок занят."""
-    st = {"taken": 0, "released": 0}
-
-    def acquire():
-        if ok:
-            st["taken"] += 1
-        return ok
-
-    def release():
-        st["released"] += 1
-
-    monkeypatch.setattr(podcast_api, "_cross_lock_acquire", acquire)
-    monkeypatch.setattr(podcast_api, "_cross_lock_release", release)
-    return st
 
 
 # --- проверка дорожек ---
@@ -172,7 +163,6 @@ def test_создание_и_ссылка_и_файл_отказ(tmp_path):
 
 def test_конвейер_файла_расшифровка_и_выбор_по_порядку(tmp_path, monkeypatch):
     folder = _file_project(tmp_path)
-    lock = _fake_lock(monkeypatch)
     calls = []
 
     def fake_transcribe(f, proj, emit=None, cancel=None):
@@ -195,31 +185,50 @@ def test_конвейер_файла_расшифровка_и_выбор_по_�
     podcast_api._pipeline(folder)
 
     assert calls == ["transcribe", "choose"]
-    assert lock == {"taken": 1, "released": 1}
     assert podcast.load_project(folder)["status"] == "ready"
     assert podcast_api.PDJOB["failed"] is False and podcast_api.PDJOB["done"] is True
 
 
-def test_лок_не_взялся_статус_error_и_расшифровки_нет(tmp_path, monkeypatch):
+def test_конвейер_идёт_при_занятой_нарезке(tmp_path, monkeypatch):
+    """Было: лок задач занят нарезкой — конвейер отказывал («Уже выполняется тяжёлая задача»),
+    статус error, расшифровки нет. Стало (SV7b): лока задач нет, подкаст ждёт свою очередь
+    за видеокартой в сервисе ресурсов. Чужой JOB ему не мешает — конвейер проходит до конца."""
+    from api import _core
     folder = _file_project(tmp_path)
-    lock = _fake_lock(monkeypatch, ok=False)
-    called = []
-    monkeypatch.setattr(podcast_api.podcast_ai, "transcribe",
-                        lambda *a, **k: called.append(1) or [])
+    calls = []
 
-    podcast_api._pipeline(folder)
+    def fake_transcribe(f, proj, emit=None, cancel=None):
+        calls.append("transcribe")
+        proj["duration"] = 100.0
+        podcast.save_project(f, proj)
+        return [{"w": "а", "start": 0.0, "end": 1.0}]
+
+    def fake_choose(f, proj, emit=None):
+        calls.append("choose")
+        proj["segments"] = []
+        proj["status"] = "ready"
+        podcast.save_project(f, proj)
+        return []
+
+    monkeypatch.setattr(podcast_api.podcast_ai, "transcribe", fake_transcribe)
+    monkeypatch.setattr(podcast_api.podcast_ai, "choose", fake_choose)
+    _fake_cams(monkeypatch)
+    with _core.LOCK:
+        _core.JOB["running"] = True          # нарезка идёт в этом же процессе
+    try:
+        podcast_api._pipeline(folder)
+    finally:
+        with _core.LOCK:
+            _core.JOB["running"] = False
 
     proj = podcast.load_project(folder)
-    assert called == []
-    assert lock["released"] == 0
-    assert proj["status"] == "error"
-    assert "тяжёлая" in proj["error"]
-    assert podcast_api.PDJOB["failed"] is True
+    assert calls == ["transcribe", "choose"]
+    assert proj["status"] == "ready"
+    assert "тяжёлая" not in (proj.get("error") or "")
 
 
-def test_расшифровка_упала_лок_всё_равно_отпущен(tmp_path, monkeypatch):
+def test_расшифровка_упала_статус_error(tmp_path, monkeypatch):
     folder = _file_project(tmp_path)
-    lock = _fake_lock(monkeypatch)
 
     def boom(*a, **k):
         raise RuntimeError("модель не загрузилась")
@@ -229,7 +238,6 @@ def test_расшифровка_упала_лок_всё_равно_отпуще
     podcast_api._pipeline(folder)
 
     proj = podcast.load_project(folder)
-    assert lock == {"taken": 1, "released": 1}
     assert proj["status"] == "error"
     assert proj["error"] and "модель не загрузилась" in proj["error"]
     assert podcast_api.PDJOB["failed"] is True
@@ -239,7 +247,6 @@ def _cams_cancel_pipeline(tmp_path, monkeypatch, fake_analyze):
     """Конвейер до разбора камер (расшифровка подменена), разбор — fake_analyze."""
     from core import podcast_cams
     folder = _file_project(tmp_path)
-    _fake_lock(monkeypatch)
 
     def fake_transcribe(f, proj, emit=None, cancel=None):
         proj["duration"] = 100.0
@@ -518,15 +525,13 @@ def _fake_convert(monkeypatch, fail_on=None, cancel_on=None, crash_on=None):
     return calls
 
 
-def test_перевод_успех_лок_взят_и_отпущен_статус_converted(tmp_path, monkeypatch):
+def test_перевод_успех_статус_converted(tmp_path, monkeypatch):
     folder = _ready_project(tmp_path)
-    lock = _fake_lock(monkeypatch)
     calls = _fake_convert(monkeypatch)
 
     podcast_api._convert(folder, None)
 
     proj = podcast.load_project(folder)
-    assert lock == {"taken": 1, "released": 1}
     assert calls == [0, 1]
     assert proj["status"] == "converted"
     assert podcast_api.PDJOB["reels"] == [s["reel"] for s in proj["segments"]]
@@ -536,13 +541,11 @@ def test_перевод_успех_лок_взят_и_отпущен_стату�
 
 def test_перевод_падение_второго_куска_первый_рилс_сохранён(tmp_path, monkeypatch):
     folder = _ready_project(tmp_path)
-    lock = _fake_lock(monkeypatch)
     _fake_convert(monkeypatch, fail_on=1)
 
     podcast_api._convert(folder, None)
 
     proj = podcast.load_project(folder)
-    assert lock == {"taken": 1, "released": 1}          # лок отпущен и при ошибке
     assert proj["status"] == "error"
     assert proj["error"] and "ffmpeg упал" in proj["error"]
     assert proj["segments"][0]["reel"].endswith("_01.mp4")   # готовый рилс пережил падение
@@ -552,13 +555,11 @@ def test_перевод_падение_второго_куска_первый_р
 
 def test_перевод_отмена_статус_назад_в_ready_готовые_остаются(tmp_path, monkeypatch):
     folder = _ready_project(tmp_path)
-    lock = _fake_lock(monkeypatch)
     _fake_convert(monkeypatch, cancel_on=1)
 
     podcast_api._convert(folder, None)
 
     proj = podcast.load_project(folder)
-    assert lock == {"taken": 1, "released": 1}
     assert proj["status"] == "ready"
     assert proj["segments"][0]["reel"].endswith("_01.mp4")
     assert podcast_api.PDJOB["cancelled"] is True and podcast_api.PDJOB["failed"] is False
@@ -566,7 +567,6 @@ def test_перевод_отмена_статус_назад_в_ready_готов
 
 def test_перевод_выбранный_кусок_сохраняет_номер_по_всем_кускам(tmp_path, monkeypatch):
     folder = _ready_project(tmp_path)
-    _fake_lock(monkeypatch)
     calls = _fake_convert(monkeypatch)
 
     podcast_api._convert(folder, ["bbb222"])
@@ -577,35 +577,40 @@ def test_перевод_выбранный_кусок_сохраняет_ном�
     assert proj["segments"][1]["reel"].endswith("_02.mp4")
 
 
-def test_перевод_статус_new_ошибка_без_лока_и_без_смены_статуса(tmp_path, monkeypatch):
+def test_перевод_статус_new_ошибка_без_смены_статуса(tmp_path, monkeypatch):
     folder = _ready_project(tmp_path, status="new")
-    lock = _fake_lock(monkeypatch)
     calls = _fake_convert(monkeypatch)
 
     podcast_api._convert(folder, None)
 
-    assert calls == [] and lock == {"taken": 0, "released": 0}
+    assert calls == []
     assert podcast.load_project(folder)["status"] == "new"
     assert podcast_api.PDJOB["failed"] is True
 
 
-def test_перевод_лок_занят_ошибка_и_статус_не_меняется(tmp_path, monkeypatch):
+def test_перевод_при_занятой_нарезке_идёт(tmp_path, monkeypatch):
+    """Было: лок задач занят — перевод отказывал, статус оставался ready, джоб с ошибкой.
+    Стало (SV7b): лока задач нет, перевод идёт и доводит проект до converted."""
+    from api import _core
     folder = _ready_project(tmp_path)
-    lock = _fake_lock(monkeypatch, ok=False)
     calls = _fake_convert(monkeypatch)
+    with _core.LOCK:
+        _core.JOB["running"] = True          # нарезка идёт
+    try:
+        podcast_api._convert(folder, None)
+    finally:
+        with _core.LOCK:
+            _core.JOB["running"] = False
 
-    podcast_api._convert(folder, None)
-
-    assert calls == [] and lock["released"] == 0
-    assert podcast.load_project(folder)["status"] == "ready"
-    assert podcast_api.PDJOB["failed"] is True
+    assert calls == [0, 1]
+    assert podcast.load_project(folder)["status"] == "converted"
+    assert podcast_api.PDJOB["failed"] is False
 
 
 def test_перевод_рилс_на_диске_до_падения_следующего_куска(tmp_path, monkeypatch):
     # Жёсткое падение (не Exception): статус не записывается — первый рилс должен быть
     # в podcast.json уже по своей собственной записи проекта после куска.
     folder = _ready_project(tmp_path)
-    _fake_lock(monkeypatch)
     _fake_convert(monkeypatch, crash_on=1)
 
     with pytest.raises(KeyboardInterrupt):
@@ -621,14 +626,12 @@ def test_перевод_рилс_на_диске_до_падения_следу�
 @pytest.mark.parametrize("status", ["error", "converting"])
 def test_перевод_из_error_и_converting_с_кусками_идёт(tmp_path, monkeypatch, status):
     folder = _ready_project(tmp_path, status=status)
-    lock = _fake_lock(monkeypatch)
     calls = _fake_convert(monkeypatch)
 
     podcast_api._convert(folder, None)
 
     proj = podcast.load_project(folder)
     assert calls == [0, 1]
-    assert lock == {"taken": 1, "released": 1}
     assert proj["status"] == "converted"
     assert podcast_api.PDJOB["failed"] is False
 
@@ -636,12 +639,11 @@ def test_перевод_из_error_и_converting_с_кусками_идёт(tmp_
 @pytest.mark.parametrize("status", ["error", "converting"])
 def test_перевод_из_error_и_converting_без_кусков_отказ(tmp_path, monkeypatch, status):
     folder = _file_project(tmp_path, status=status)
-    lock = _fake_lock(monkeypatch)
     calls = _fake_convert(monkeypatch)
 
     podcast_api._convert(folder, None)
 
-    assert calls == [] and lock == {"taken": 0, "released": 0}
+    assert calls == []
     assert podcast.load_project(folder)["status"] == status     # отказ не меняет статус
     assert podcast_api.PDJOB["failed"] is True
 
@@ -659,7 +661,9 @@ def _no_thread(monkeypatch):
             self._target, self._args = target, args
 
         def start(self):
-            started.append((self._target, self._args))
+            # Поток задания обёрнут меткой (`_podcast_thread`, SV7b): сравниваем с настоящей
+            # функцией задания (`__wrapped__`), а аргументы идут у потока как раньше.
+            started.append((getattr(self._target, "__wrapped__", self._target), self._args))
 
     monkeypatch.setattr(podcast_api, "threading",
                         SimpleNamespace(Thread=_FakeThread, Lock=threading.Lock))
@@ -717,10 +721,9 @@ def test_роут_cancel_ставит_флаг_джобу(monkeypatch):
 
 # --- П11: разбор камер (cams.json) в конвейере и при переводе ---
 
-def test_разбор_камер_после_расшифровки_под_локом(tmp_path, monkeypatch):
+def test_разбор_камер_после_расшифровки_по_порядку(tmp_path, monkeypatch):
     from core import podcast_cams
     folder = _file_project(tmp_path)
-    lock = _fake_lock(monkeypatch)
     order = []
 
     def fake_transcribe(f, proj, emit=None, cancel=None):
@@ -730,7 +733,7 @@ def test_разбор_камер_после_расшифровки_под_лок
         return [{"w": "а", "start": 0.0, "end": 1.0}]
 
     def fake_analyze(proj_dir, proj, emit=None, cancel=None):
-        order.append(("analyze", dict(lock)))
+        order.append("analyze")
         return {}
 
     def fake_choose(f, proj, emit=None):
@@ -746,15 +749,13 @@ def test_разбор_камер_после_расшифровки_под_лок
 
     podcast_api._pipeline(folder)
 
-    assert order == ["transcribe", ("analyze", {"taken": 1, "released": 0}), "choose"]
-    assert lock == {"taken": 1, "released": 1}
+    assert order == ["transcribe", "analyze", "choose"]
     assert podcast.load_project(folder)["status"] == "ready"
 
 
-def test_разбор_камер_сорвался_статус_error_и_лок_отпущен(tmp_path, monkeypatch):
+def test_разбор_камер_сорвался_статус_error(tmp_path, monkeypatch):
     from core import podcast_cams
     folder = _file_project(tmp_path)
-    lock = _fake_lock(monkeypatch)
 
     def fake_transcribe(f, proj, emit=None, cancel=None):
         proj["duration"] = 100.0
@@ -770,7 +771,6 @@ def test_разбор_камер_сорвался_статус_error_и_лок_�
     podcast_api._pipeline(folder)
 
     proj = podcast.load_project(folder)
-    assert lock == {"taken": 1, "released": 1}
     assert proj["status"] == "error"
     assert "трек не загрузился" in proj["error"]
 
@@ -783,19 +783,17 @@ def test_продолжить_без_cams_делает_только_разбор
     podcast.save_project(folder, proj)
     fileio.atomic_json_dump(os.path.join(folder, podcast_api.podcast_ai.WORDS_FILE),
                             [{"w": "а", "start": 0.0, "end": 1.0}])
-    lock = _fake_lock(monkeypatch)
     order = []
     monkeypatch.setattr(podcast_api.podcast_ai, "transcribe",
                         lambda *a, **k: order.append("transcribe") or [])
     monkeypatch.setattr(podcast_api.podcast_ai, "choose",
                         lambda *a, **k: order.append("choose") or [])
     monkeypatch.setattr(podcast_cams, "analyze",
-                        lambda *a, **k: order.append(("analyze", dict(lock))) or {})
+                        lambda *a, **k: order.append("analyze") or {})
 
     podcast_api._pipeline(folder)
 
-    assert order == [("analyze", {"taken": 1, "released": 0})]
-    assert lock == {"taken": 1, "released": 1}
+    assert order == ["analyze"]
     assert podcast_api.PDJOB["failed"] is False
 
 
@@ -804,7 +802,6 @@ def test_продолжить_из_transcribed_сначала_разбор_по�
     folder = _file_project(tmp_path, status="transcribed")
     fileio.atomic_json_dump(os.path.join(folder, podcast_api.podcast_ai.WORDS_FILE),
                             [{"w": "а", "start": 0.0, "end": 1.0}])
-    _fake_lock(monkeypatch)
     order = []
 
     def fake_choose(f, proj, emit=None):
@@ -824,14 +821,13 @@ def test_продолжить_из_transcribed_сначала_разбор_по�
     assert order == ["analyze", "choose"]
 
 
-def test_перевод_без_cams_сначала_разбор_под_локом(tmp_path, monkeypatch):
+def test_перевод_без_cams_сначала_разбор_по_порядку(tmp_path, monkeypatch):
     from core import podcast_cams, podcast_reframe
     folder = _ready_project(tmp_path)
-    lock = _fake_lock(monkeypatch)
     order = []
 
     def fake_analyze(proj_dir, proj, emit=None, cancel=None):
-        order.append(("analyze", dict(lock)))
+        order.append("analyze")
         return {}
 
     def fake_convert(proj_dir, proj, seg, index, emit=None, cancel=None, reels_dir=None):
@@ -848,8 +844,7 @@ def test_перевод_без_cams_сначала_разбор_под_локо�
 
     podcast_api._convert(folder, None)
 
-    assert order == [("analyze", {"taken": 1, "released": 0}), ("convert", 0), ("convert", 1)]
-    assert lock == {"taken": 1, "released": 1}
+    assert order == ["analyze", ("convert", 0), ("convert", 1)]
     assert podcast.load_project(folder)["status"] == "converted"
 
 
@@ -862,7 +857,6 @@ def test_перевод_с_годным_cams_разбор_не_зовётся(tm
         "v": 1, "src": os.path.abspath(proj["source"]), "size": st.st_size, "mtime": st.st_mtime,
         "src_w": 1920, "src_h": 1080, "scene_thr": 0.1, "shots": [], "angles": [],
         "angle_info": {}, "shot_heads": {}})
-    _fake_lock(monkeypatch)
     _fake_convert(monkeypatch)
 
     def no_analyze(*a, **k):
@@ -1137,7 +1131,6 @@ def test_перевод_передаёт_папку_рилсов_в_конвей
     folder = _ready_project(tmp_path)
     cam1 = str(tmp_path / "cam1")
     seen = _fake_convert_dirs(monkeypatch)
-    _lock = _fake_lock(monkeypatch)
     podcast_api._convert(folder, None, cam1)
     assert seen == [cam1, cam1]
     assert all(os.path.dirname(r) == cam1 for r in podcast_api.PDJOB["reels"])
@@ -1145,7 +1138,7 @@ def test_перевод_передаёт_папку_рилсов_в_конвей
 
 # --- «Все рилсы в очередь» ---
 
-def test_все_рилсы_один_лок_готовые_не_переводятся_порядок_по_списку(tmp_path, monkeypatch):
+def test_все_рилсы_один_пакет_готовые_не_переводятся_порядок_по_списку(tmp_path, monkeypatch):
     root = tmp_path / "podcasts"
     first = _ready_folder(root, "Первый", [_seg("a1", 10, 40), _seg("a2", 50, 80)])
     # первый кусок уже с рилсом на диске — переводим только второй
@@ -1156,12 +1149,10 @@ def test_все_рилсы_один_лок_готовые_не_переводя�
     proj["segments"][0]["reel"] = done
     podcast.save_project(first, proj)
     second = _ready_folder(root, "Второй", [_seg("b1", 5, 25)])
-    lock = _fake_lock(monkeypatch)
     seen = _fake_convert_dirs(monkeypatch)
 
     podcast_api._convert_all(str(root), [first, second], "")
 
-    assert lock == {"taken": 1, "released": 1}           # один захват лока на весь пакет
     assert len(seen) == 2                                # Первый: один кусок; Второй: один кусок
     reels = podcast_api.PDJOB["reels"]
     assert reels[0] == done and len(reels) == 3          # все рилсы, по порядку подкастов
@@ -1175,7 +1166,6 @@ def test_все_рилсы_ошибка_одного_подкаста_не_ос�
     root = tmp_path / "podcasts"
     bad = _ready_folder(root, "Первый", [_seg("a1", 10, 40)])
     good = _ready_folder(root, "Второй", [_seg("b1", 5, 25)])
-    _fake_lock(monkeypatch)
     _fake_convert_dirs(monkeypatch, fail_title="Первый")
 
     podcast_api._convert_all(str(root), [bad, good], "")
@@ -1186,14 +1176,15 @@ def test_все_рилсы_ошибка_одного_подкаста_не_ос�
     assert len(podcast_api.PDJOB["reels"]) == 1
 
 
-def test_все_рилсы_лок_занят_статусы_не_меняются(tmp_path, monkeypatch):
+def test_все_рилсы_при_занятой_нарезке_идут(tmp_path, monkeypatch):
+    """Было: лок задач занят — пакет отказывал, статусы не менялись (ready, джоб с ошибкой).
+    Стало (SV7b): лока нет, пакет переводит подкаст до converted."""
     root = tmp_path / "podcasts"
     one = _ready_folder(root, "Первый", [_seg("a1", 10, 40)])
-    _fake_lock(monkeypatch, ok=False)
     _fake_convert_dirs(monkeypatch)
     podcast_api._convert_all(str(root), [one], "")
-    assert podcast.load_project(one)["status"] == "ready"
-    assert podcast_api.PDJOB["failed"] is True
+    assert podcast.load_project(one)["status"] == "converted"
+    assert podcast_api.PDJOB["failed"] is False
 
 
 def test_роут_все_рилсы_запускает_пачку_и_отдаёт_fallback(tmp_path, monkeypatch):

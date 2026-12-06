@@ -66,7 +66,7 @@ PREVIEW_FUNCS = ("vtOf", "vtCam1", "vtSrcAt", "vtNow", "vtAudioCam", "vtPlaying"
                  "vtLiveCmd", "vtLiveSid", "vtLivePlay", "vtLivePause",
                  "vtIsPv", "vtIsEd", "vtEa", "vtMuteHost", "vtStage", "vtHostLive", "vtLivePrep",
                  "vtStatesWait", "vtStatesTake", "vtHostDown", "vtPrep", "vtVoiceShow",
-                 "vtVoiceWatch", "vtVoiceTake", "vtVoiceUse", "vtUse", "vtTick",
+                 "vtVoiceWatch", "vtVoicePoll", "vtVoiceTake", "vtVoiceUse", "vtUse", "vtTick",
                  "vtVoiceLine", "vtVoiceStop")
 
 
@@ -348,7 +348,8 @@ globalThis.fetch=async(url,opt)=>{const u=String(url);
   console.log(JSON.stringify({mid:mid,after:{path:P.vt.path,on:P.vt.on,
     src:oldEl.src,paused:oldEl.paused}}));
 })();
-""" % (json.dumps(FX, ensure_ascii=False), json.dumps(FX, ensure_ascii=False))
+""" % (json.dumps(FX, ensure_ascii=False),
+           json.dumps(dict(FX["denoise"], atten_db=20), ensure_ascii=False))
     res = _run_node(tmp_path, body)
 
     assert res["mid"]["path"] == "C:/cache/old.wav", \
@@ -503,13 +504,15 @@ def test_host_input_is_the_denoise_track_when_it_is_cached(
         w.setframerate(48000)
         w.writeframes(np.zeros((48000, 1), dtype="<i2").tobytes())
     monkeypatch.setattr(voicefx, "VOICEFX_DIR", str(tmp_path / "_voicefx"))
-    fx = voicefx.normalize_fx(FX)
+    # Автозвук выключен: этот тест — про выбор входа хоста при кеше по исходнику. С
+    # автозвуком (по умолчанию) ключ кеша идёт от автозвука, его покрывает test_voice_track_auto.py.
+    fx = voicefx.normalize_fx(dict(FX, auto=False))
     dn = fx["denoise"]
     cache = voicefx.denoise_cache_path(str(src), dn)
 
     tracks: list[tuple[str, str]] = []
 
-    def fake_denoise(s: str, d: dict[str, Any], **kw: Any) -> str:
+    def fake_denoise(s: str, d: dict[str, Any], *a: Any, **kw: Any) -> str:
         tracks.append((s, "on" if d.get("on") else "off"))
         return cache
     monkeypatch.setattr(voicefx, "denoise_track", fake_denoise)
@@ -533,3 +536,71 @@ def test_host_input_is_the_denoise_track_when_it_is_cached(
     assert [t[1] for t in tracks] == ["on"], \
         "с посчитанной дорожкой хост пошёл играть сырой звук: %s" % tracks
     assert ses.track_input == "denoised" and ses.track_ready is True
+
+
+# --------------------------------------------------------------------------- #
+# 6. Итоговый голос помнит, под какие плагины запечён (`st.bakedFx`)
+# --------------------------------------------------------------------------- #
+# Настройки без плагинов: шумодав тот же, плагина нет (владелец выключил VST в профиле).
+FX_NO_VST = {"denoise": FX["denoise"], "vst": []}
+
+
+@node
+def test_plugin_switched_off_with_window_closed_rebakes_the_final_voice(tmp_path: Path) -> None:
+    """Окно закрыто, плагин выключили → итоговый голос ПЕРЕЗАПЕКАЕТСЯ под новые настройки.
+
+    Раньше ранний выход `vtPrep` смотрел только на шумодав и тип трека: шумодав не менялся,
+    тип («итоговый») совпадал, и заказа не было вовсе. Трек с выключенным плагином не
+    перепекался до перезахода в клип. Теперь трек помнит настройки, под которые запечён
+    (`bakedFx`), и при закрытом окне отличие от текущих заставляет заказать голос заново.
+    """
+    body = """
+SPEAKERS={'Мясников':{'voice_fx':%(on)s}};
+const P=P_();
+ED=P;
+VOICEFXLIVE=null;
+(async()=>{
+  await vtPrep(P);
+  SPEAKERS={'Мясников':{'voice_fx':%(off)s}};
+  await vtPrep(P);
+  console.log(JSON.stringify({bakes:VFX_DUMPED.bakes, on:P.vt.on, fin:P.vt.fin, path:P.vt.path}));
+})();
+""" % {"on": json.dumps(FX, ensure_ascii=False),
+       "off": json.dumps(FX_NO_VST, ensure_ascii=False)}
+    res = _run_node(tmp_path, body)
+
+    bakes = res["bakes"]
+    assert len(bakes) == 2, \
+        "плагин выключили при закрытом окне, а голос не перепекли: заказов %d" % len(bakes)
+    assert bakes[1].get("final") is True, bakes[1]
+    assert bakes[1]["fx"]["vst"] == [], \
+        "перепекли не под новые настройки (плагин всё ещё в заказе): %s" % bakes[1]["fx"]
+    assert res["on"] is True and res["fin"] is True, res
+
+
+@node
+def test_plugin_switched_off_with_window_open_does_not_order(tmp_path: Path) -> None:
+    """Окно открыто → правка плагина заказа НЕ вызывает: голос идёт вживую через хост.
+
+    Живой хост подстраивается сам (`voiceFxHostSync`), а дорожка шумодава не зависит от
+    плагинов. Заказ здесь дал бы «прошу голос клипа…» на каждый щелчок по плагину.
+    """
+    body = """
+SPEAKERS={'Мясников':{'voice_fx':%(on)s}};
+const P=P_();
+ED=P;
+VOICEFXLIVE={sid:"1",running:true,window:true,track_ready:true};
+(async()=>{
+  await vtPrep(P);
+  SPEAKERS={'Мясников':{'voice_fx':%(off)s}};
+  await vtPrep(P);
+  console.log(JSON.stringify({bakes:VFX_DUMPED.bakes, on:P.vt.on, fin:P.vt.fin, path:P.vt.path}));
+})();
+""" % {"on": json.dumps(FX, ensure_ascii=False),
+       "off": json.dumps(FX_NO_VST, ensure_ascii=False)}
+    res = _run_node(tmp_path, body)
+
+    assert len(res["bakes"]) == 1, \
+        "при открытом окне правка плагина заказала голос заново: %s" % res["bakes"]
+    assert res["bakes"][0].get("final") is not True, res["bakes"]
+    assert res["fin"] is False, res

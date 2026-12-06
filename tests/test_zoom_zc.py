@@ -182,14 +182,16 @@ def test_to_ae_full_track_caching_and_error_handling(xml_subs, tmp_path, monkeyp
 
     track_calls = []
 
-    def fake_track(video, ranges, emit=None, cancel=None, fps=10):
-        track_calls.append((video, tuple(ranges)))
+    # Трек головы кусков идёт через сервис (`_track_via_service`), а не через `track()` в процессе:
+    # подменяем сам сервисный путь, как в тестах подкаста (запасного пути нет, 30.10).
+    def fake_track(video, merged, fps, cancel, emit, heads=False):
+        track_calls.append((video, tuple(merged)))
         return {
             "v": 1, "fps": 10, "w": 1080, "h": 1920,
             "pts": [[0.0, 0.5], [10.0, 0.5]],
         }
 
-    monkeypatch.setattr(headtrack, "track", fake_track)
+    monkeypatch.setattr(headtrack, "_track_via_service", fake_track)
 
     emitted = []
 
@@ -222,10 +224,13 @@ def test_to_ae_full_track_caching_and_error_handling(xml_subs, tmp_path, monkeyp
     assert len(track_calls) == 2, "После смены mtime трекер не был перезапущен"
 
     # 4. Ошибка трекера: сборка проходит, в emit сообщение
-    def failing_track(video, ranges, emit=None, cancel=None, fps=10):
+    def failing_track(video, merged, fps, cancel, emit, heads=False):
         raise RuntimeError("GPU out of memory")
 
-    monkeypatch.setattr(headtrack, "track", failing_track)
+    monkeypatch.setattr(headtrack, "_track_via_service", failing_track)
+    # Отказ сервиса — не повод считать трек здесь: `track()` грузил бы RVM в процесс клиента (30.10).
+    monkeypatch.setattr(headtrack, "track",
+                        lambda *a, **k: pytest.fail("трек головы считается в процессе клиента"))
     # Удаляем сайдкар, чтобы заставить вызваться failing_track
     if os.path.exists(sidecar_path):
         os.remove(sidecar_path)

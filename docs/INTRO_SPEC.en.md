@@ -161,6 +161,10 @@ Intro words = the first words of the subtitles (they leave the subtitles). The m
 start from the subtitles (the absolute timeline time), so the intro is in sync with the speech. The words of each line
 appear independently. A test in AE is needed (the match-names animator cannot be checked without AE).
 
+## Fading out to the subtitle (rule MH)
+
+An intro group that stands on the subtitle strip (vertically: `intro_hits_subs`) and outlives the next subtitle fades out exactly to it (`intro_sub_window`, knob `intro_sub_fade`). The last group of a clip follows the rule only when the style has no last-group shelf (`intro_last_hold` = 0, the owner's decision of 28.10); with a shelf (> 0) it holds to the end with its own HOLD window.
+
 ## AI markup of the intro and accents — calibration against the manual reference (2026-07-30)
 Step 3, the "AI intro" button → `aicut.cmd_intro`: the model returns `intro_rows` (the first words of the
 video) + `mid_groups` (accents in the middle), the backend filters and lays them out

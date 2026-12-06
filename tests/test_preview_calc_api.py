@@ -80,15 +80,11 @@ def no_gpu(monkeypatch):
     `cached_plan` тоже подменён: настоящий считает план сцены, а он в этих тестах не
     проверяется (у него свой тест — tests/test_preview_calc_core.py).
     """
-    from api import previewcalc
     from core import xml2ae
 
-    calls = {"head": 0, "roto": 0, "plan": 0, "released": 0, "acquired": 0}
+    # Лока задач больше нет (SV7b): счётчики взятия/отпускания лока убраны.
+    calls = {"head": 0, "roto": 0, "plan": 0}
 
-    monkeypatch.setattr(previewcalc, "_cross_lock_acquire",
-                        lambda: (calls.__setitem__("acquired", calls["acquired"] + 1) or True))
-    monkeypatch.setattr(previewcalc, "_cross_lock_release",
-                        lambda: calls.__setitem__("released", calls["released"] + 1))
     monkeypatch.setattr(xml2ae.precompute, "cached_plan",
                         lambda *a, **k: {"roto": [], "head": {"cams": [], "ready": False}})
     monkeypatch.setattr(xml2ae, "scene_plan", lambda *a, **k: _fake_plan(calls))
@@ -163,8 +159,7 @@ def test_задание_ставится_идёт_и_отдаёт_результ
     assert st["roto"] and st["roto"][0]["mask"], st["roto"]
     assert st["roto"][0]["ci"] == 0 and st["roto"][0]["ts"] == 0.0, st["roto"]
     assert no_gpu["head"] == 1 and no_gpu["roto"] == 1, no_gpu
-    assert no_gpu["acquired"] == 1 and no_gpu["released"] == 1, \
-        "задание не заняло/не отпустило лок видеокарты: %r" % (no_gpu,)
+    assert no_gpu["head"] == 1, "задание не выполнило расчёт: %r" % (no_gpu,)
 
 
 def test_стоп_снимает_задание(client, xml_clip, no_gpu, monkeypatch):
@@ -190,19 +185,30 @@ def test_стоп_снимает_задание(client, xml_clip, no_gpu, monkey
     assert st["running"] is False and st["done"] is True, st
 
 
-def test_занятый_лок_отвечает_ошибкой(client, xml_clip, monkeypatch):
-    """Лок видеокарты занят нарезкой/рендером — расчёт не стартует, причина видна."""
-    from api import previewcalc
+def test_нарезка_не_мешает_расчёту_превью(client, xml_clip, monkeypatch):
+    """Было: лок задач занят нарезкой — расчёт отвечал ошибкой «Уже выполняется» и не стартовал.
+    Стало (SV7b): межпроцессного лока нет, расчёт стартует рядом с нарезкой (JOB занят)
+    и доходит до конца; очередь за видеокартой ведёт сервис ресурсов."""
+    from api import _core, previewcalc
     from core import xml2ae
 
-    monkeypatch.setattr(previewcalc, "_cross_lock_acquire", lambda: False)
     monkeypatch.setattr(xml2ae.precompute, "cached_plan",
                         lambda *a, **k: {"roto": [], "head": {"cams": [], "ready": False}})
-    d = client.post("/api/preview_calc", json={"xml": xml_clip, "build": True}).get_json()
+    def stub_run(job):                       # поток расчёта — заглушка, снимает свой флаг
+        with previewcalc.PCLOCK:
+            previewcalc.PCJOB.update(running=False, done=True)
 
-    assert d.get("error"), d
-    with previewcalc.PCLOCK:
-        assert previewcalc.PCJOB["running"] is False, "задание осталось идущим"
+    monkeypatch.setattr(previewcalc, "_run_preview_calc", stub_run)
+    with _core.LOCK:
+        _core.JOB["running"] = True          # нарезка идёт
+    try:
+        d = client.post("/api/preview_calc", json={"xml": xml_clip, "build": True}).get_json()
+    finally:
+        with _core.LOCK:
+            _core.JOB["running"] = False
+
+    assert not d.get("error"), d
+    assert d.get("building") is True, d
 
 
 def test_нет_файла_отвечает_ошибкой(client):
@@ -221,7 +227,6 @@ def test_сбой_старта_потока_отпускает_лок(client, xm
     monkeypatch.setattr(threading.Thread, "start", boom)
     r = client.post("/api/preview_calc", json={"xml": xml_clip, "build": True})
     assert r.status_code == 500
-    assert no_gpu["released"] == 1, "лок видеокарты остался занят после сбоя старта потока"
     with previewcalc.PCLOCK:
         assert previewcalc.PCJOB["running"] is False
 
@@ -241,7 +246,6 @@ def test_повторный_старт_поверх_идущего_не_запу
     assert first["building"] is True
     second = client.post("/api/preview_calc", json={"xml": xml_clip, "build": True}).get_json()
     assert second["building"] is True, second
-    assert no_gpu["acquired"] == 1, "второй расчёт занял лок поверх первого"
     release.set()
     _wait_done(client)
 

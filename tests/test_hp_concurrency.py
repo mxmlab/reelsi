@@ -40,10 +40,7 @@ def clean_state(tmp_path, monkeypatch):
     from api.videogen import VJOB, VLOCK
     from api.gdrive import GDJOB, GDLOCK
     from api.previewproxy import PXJOB, PXLOCK
-    from core import jobstate
 
-    monkeypatch.setattr(jobstate, "JOB_LOCK_PATH", str(tmp_path / "job.lock"))
-    monkeypatch.setattr(jobstate, "_JOB_LOCK_FH", None)
     with _core.LOCK:
         _core.JOB.update(running=False, cancel=False, failed=[], results=[])
         _core.AI_ACTIVE = 0
@@ -58,7 +55,6 @@ def clean_state(tmp_path, monkeypatch):
 
     yield
 
-    _core._cross_lock_release()
     with _core.LOCK:
         _core.JOB["running"] = False
         _core.AI_ACTIVE = 0
@@ -88,7 +84,6 @@ def no_threads(monkeypatch):
 def test_render_run_thread_fail_resets_running(client, tmp_path, clean_state, no_threads):
     """api/render.py: при сбое старта потока RJOB['running'] сбрасывается и лок отпускается."""
     from api.render import RJOB, RLOCK
-    from core import jobstate
 
     render_dir = tmp_path / "renders"
     # Файл набора обязан существовать: api_render_run нормализует набор ДО старта
@@ -101,7 +96,6 @@ def test_render_run_thread_fail_resets_running(client, tmp_path, clean_state, no
     assert r.status_code == 500
     with RLOCK:
         assert RJOB["running"] is False, "RJOB['running'] остался True после сбоя старта"
-    assert jobstate._JOB_LOCK_FH is None, "межпроцессный лок остался занят"
 
 
 def test_describe_routes_removed(client):
@@ -211,9 +205,15 @@ def test_ai_begin_atomic_concurrency(clean_state, monkeypatch):
 # 5. Превью-прокси: лок GPU при сборке
 # =========================================================================== #
 
-def test_preview_proxy_gpu_lock_busy(client, tmp_path, clean_state, monkeypatch):
-    """api/previewproxy.py: когда лок GPU занят, сборка не стартует и возвращается 'busy'."""
+def test_preview_proxy_не_ждёт_чужую_задачу(client, tmp_path, clean_state, monkeypatch):
+    """api/previewproxy.py: идёт нарезка (JOB занят) — сборка прокси всё равно стартует.
+
+    Было: при занятом межзадачном локе сборка отвечала `busy` и не стартовала (тест назывался
+    «gpu_lock_busy»). Стало (SV7b): межпроцессного лока задач нет, видеокарту делит сервис
+    ресурсов, поэтому чужая задача отказа не даёт. Защита от второй сборки — PXJOB["running"]
+    (повторный запрос при идущей сборке отвечает building=true, а не отказом)."""
     from api import _core, previewproxy
+    from core import draftrender
 
     xml = tmp_path / "clip.xml"
     xml.write_text("<xmeml/>", encoding="utf-8")
@@ -221,22 +221,29 @@ def test_preview_proxy_gpu_lock_busy(client, tmp_path, clean_state, monkeypatch)
     # Имитируем план с несозданным прокси
     monkeypatch.setattr(previewproxy, "_preview_proxy_plan",
                         lambda p, h, allintra=False: ([("/path/cam1.mp4", "/path/pv.mp4", False)], str(tmp_path)))
+    built = threading.Event()
+    monkeypatch.setattr(draftrender, "build_preview_proxy", lambda *a, **k: built.set())
 
-    # Занимаем кросс-лок заранее
-    assert _core._cross_lock_acquire() is True
+    with _core.LOCK:
+        _core.JOB["running"] = True          # нарезка идёт в этом же процессе
+    try:
+        r = client.post("/api/preview_proxy", json={"xml": str(xml), "build": True})
+        assert r.status_code == 200
+        d = r.get_json()
+        assert d.get("err") is None, f"сборка прокси получила отказ от нарезки: {d}"
+        assert built.wait(timeout=10), "сборка прокси не стартовала рядом с нарезкой"
+    finally:
+        with _core.LOCK:
+            _core.JOB["running"] = False
 
-    r = client.post("/api/preview_proxy", json={"xml": str(xml), "build": True})
-    assert r.status_code == 200
-    d = r.get_json()
-    assert d.get("err") == "busy"
-    with previewproxy.PXLOCK:
-        assert previewproxy.PXJOB["running"] is False
 
+def test_preview_proxy_сборка_держит_свой_флаг_и_отпускает(client, tmp_path, clean_state, monkeypatch):
+    """api/previewproxy.py: сборка держит СВОЙ флаг PXJOB["running"] и снимает его после работы.
 
-def test_preview_proxy_gpu_lock_acquired_and_released(client, tmp_path, clean_state, monkeypatch):
-    """api/previewproxy.py: свободный лок захватывается и отпускается после сборки."""
+    Было: проверялось, что межзадачный лок занят во время сборки и свободен после. Лока
+    задач больше нет (SV7b); защита самой сборки — PXJOB["running"], она и проверяется."""
     from api import previewproxy
-    from core import draftrender, jobstate
+    from core import draftrender
 
     xml = tmp_path / "clip.xml"
     xml.write_text("<xmeml/>", encoding="utf-8")
@@ -245,12 +252,12 @@ def test_preview_proxy_gpu_lock_acquired_and_released(client, tmp_path, clean_st
                         lambda p, h, allintra=False: ([("/path/cam1.mp4", "/path/pv.mp4", False)], str(tmp_path)))
 
     built = []
-    lock_held_during_build = []
+    running_during_build = []
 
     def mock_build(src, dst, height=720, emit=None, progress=None):
         built.append((src, dst))
-        # Проверяем, что лок занят (повторный acquire возвращает False)
-        lock_held_during_build.append(jobstate._JOB_LOCK_FH is not None)
+        with previewproxy.PXLOCK:
+            running_during_build.append(previewproxy.PXJOB["running"])
 
     monkeypatch.setattr(draftrender, "build_preview_proxy", mock_build)
 
@@ -266,34 +273,35 @@ def test_preview_proxy_gpu_lock_acquired_and_released(client, tmp_path, clean_st
         time.sleep(0.05)
 
     assert len(built) == 1
-    assert lock_held_during_build == [True]
-    # После завершения лок освобождён
-    assert jobstate._JOB_LOCK_FH is None
+    assert running_during_build == [True]
+    # После завершения флаг сборки снят
+    with previewproxy.PXLOCK:
+        assert previewproxy.PXJOB["running"] is False
 
 
-def test_preview_proxy_no_build_does_not_acquire_lock(client, tmp_path, clean_state, monkeypatch):
-    """api/previewproxy.py: запрос без build=True не берёт лок GPU."""
-    from api import _core, previewproxy
+def test_preview_proxy_no_build_does_not_start_build(client, tmp_path, clean_state, monkeypatch):
+    """api/previewproxy.py: запрос без build=True сборку не запускает (ни флага, ни потока).
+
+    Было: проверялось, что лок задач при build=False не берётся (счётчик вызовов
+    `_cross_lock_acquire`). Лока задач больше нет (SV7b), поэтому проверяем самое важное —
+    что сборщик не вызван и сборка не помечена идущей."""
+    from api import previewproxy
+    from core import draftrender
 
     xml = tmp_path / "clip.xml"
     xml.write_text("<xmeml/>", encoding="utf-8")
 
     monkeypatch.setattr(previewproxy, "_preview_proxy_plan",
                         lambda p, h, allintra=False: ([("/path/cam1.mp4", "/path/pv.mp4", False)], str(tmp_path)))
-
-    acquire_called = []
-    orig_acquire = _core._cross_lock_acquire
-
-    def tracking_acquire():
-        acquire_called.append(True)
-        return orig_acquire()
-
-    monkeypatch.setattr(_core, "_cross_lock_acquire", tracking_acquire)
+    built = []
+    monkeypatch.setattr(draftrender, "build_preview_proxy", lambda *a, **k: built.append(a))
 
     r = client.post("/api/preview_proxy", json={"xml": str(xml), "build": False})
     assert r.status_code == 200
     assert r.get_json().get("ok") is True
-    assert len(acquire_called) == 0, "_cross_lock_acquire был вызван при build=False!"
+    assert built == [], "сборка стартовала при build=False!"
+    with previewproxy.PXLOCK:
+        assert previewproxy.PXJOB["running"] is False
 
 
 def test_ai_begin_timeout_behavior(clean_state, monkeypatch):
@@ -321,7 +329,6 @@ def test_ai_begin_timeout_behavior(clean_state, monkeypatch):
 def test_preview_proxy_thread_fail_releases_gpu_lock(client, tmp_path, clean_state, no_threads, monkeypatch):
     """api/previewproxy.py: сбой старта потока отпускает лок GPU и сбрасывает running."""
     from api import previewproxy
-    from core import jobstate
 
     xml = tmp_path / "clip.xml"
     xml.write_text("<xmeml/>", encoding="utf-8")
@@ -333,4 +340,3 @@ def test_preview_proxy_thread_fail_releases_gpu_lock(client, tmp_path, clean_sta
     assert r.status_code == 500
     with previewproxy.PXLOCK:
         assert previewproxy.PXJOB["running"] is False
-    assert jobstate._JOB_LOCK_FH is None, "межпроцессный лок GPU остался занят при сбое старта"

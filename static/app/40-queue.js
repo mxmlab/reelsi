@@ -39,7 +39,10 @@ async function loadCams(){
   }
   if(!val('ai_outdir'))$('ai_outdir').value=d.outdir;
   if(!val('gdrive_dest'))$('gdrive_dest').value=(d.base||'')+'\\gdrive_downloads';
-  $('caminfo').textContent=t('Папки: ')+d.dirs.map(x=>x.name+' ('+x.files.length+')').join(', ');
+  // Сводка папок не на экране (строка шага 1 была лишней): уходит подсказкой кнопки «Пересканировать».
+  // #caminfo теперь только для ошибок — при успехе очищаем, и `:empty` прячет его целиком.
+  $('caminfo').textContent='';
+  const rb=$('rescanbtn');if(rb)rb.dataset.t=t('Папки: ')+d.dirs.map(x=>x.name+' ('+x.files.length+')').join(', ');
   buildCamRows();
 }
 async function makeCams(){
@@ -158,7 +161,7 @@ async function camMatch(){
   const btn=$('cammatch');if(btn)btn.disabled=true;
   uiLog(t('автоподбор по звуку: ')+s0.value+' …');
   try{
-    // папку и имя шлём ПОРОЗНЬ, склеивает сервер (os.path.join) — как в /api/run.
+    // папку и имя шлём ПОРОЗНЬ, склеивает сервер (os.path.join) — как в /api/omnicut_run.
     // Свой разделитель '\\' тут работал только под Windows.
     const d=await (await fetch('/api/cammatch',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({cam1dir:CAMDIRS[0]||'',cam1:s0.value,dirs:dirs})})).json();
@@ -405,15 +408,13 @@ function queueCellName(x){
   if(!isAbsPath(x))return esc(x);
   return '<span title="'+esc(x)+'">'+esc(queueBaseName(x))+'</span> <span class="muted">'+t('подкаст')+'</span>';}
 function renderQueue(){const tb=document.querySelector('#qt tbody');if(!tb)return;
-  // Пустая очередь — не пустая таблица с одной шапкой «# Камеры», а объяснение:
-  // пары добавляются кнопками рядом. Как только пара появилась, таблица возвращается.
-  const qe=$('qtempty'),qt=$('qt');
+  // Пустая очередь — таблица не видна вовсе (не пустая шапка «# Камеры»). Как пары добавляются,
+  // написано в «!» у заголовка «Проект»: отдельного блока-объяснения на экране нет.
+  const qt=$('qt');
   if(!QUEUE.length){tb.innerHTML='';
     if(qt)qt.style.display='none';
-    if(qe)qe.style.display='';
     return;}
   if(qt)qt.style.display='';
-  if(qe)qe.style.display='none';
   tb.innerHTML='';
   QUEUE.forEach((p,i)=>{const tr=document.createElement('tr');
     // tabindex/role: без них пару из очереди нельзя было убрать без мыши
@@ -516,12 +517,9 @@ async function runAI(){
   if(!val('ai_outdir').trim()){toast(t('Не задана папка результата'));return;}
   if(queueNeedsCamDirs()&&CAMDIRS.slice(0,nCams()).some(d=>!(d||'').trim())){toast(t('Не заданы папки камер'));return;}
   cutBusy(true);CUTLABEL=t('ИИ-нарезка');progOpen({title:t('ИИ-нарезка')});
-  // selfcheck не шлём: в режиме GigaAM (дефолт) этот путь не исполняется вовсе,
-  // сервер сам ставит False (см. run_omnicut_job). Убрано 2026-08-11.
   // Общий выбор: новая нарезка/профиль, не клип — здесь собираются параметры НАРЕЗКИ.
   const body={outdir:val('ai_outdir'),pairs:QUEUE,camdirs:camDirsArg(),
-    speaker:val('speaker'),
-    review:$('chk_review')?$('chk_review').checked:false};
+    speaker:val('speaker')};
   let d;try{d=await (await fetch('/api/omnicut_run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();}
   catch(e){toast(t('Сервер не ответил: ')+e);cutBusy(false);hideProg();return;}
   if(d.error){toast(errText(d));cutBusy(false);hideProg();return;}
@@ -533,43 +531,22 @@ async function runCustom(){
   if(!val('ai_outdir').trim()){toast(t('Не задана папка результата'));return;}
   if(queueNeedsCamDirs()&&CAMDIRS.slice(0,nCams()).some(d=>!(d||'').trim())){toast(t('Не заданы папки камер'));return;}
 
-  const pausesVal=(CUT_STAGES&&CUT_STAGES.pauses)||(CUT_DEFAULTS&&CUT_DEFAULTS.pauses)||'speech';
-  const branch=(pausesVal==='loud')?'vad':'gigaam';
-
-  if(branch==='vad'){
-    if(!val('base').trim()){toast(t('Не задана папка проекта'));return;}
-    cutBusy(true);CUTLABEL=t('Кастомная нарезка');progOpen({title:t('Кастомная нарезка')});
-    progUpdate(null,'Whisper + VAD');
-    const body={
-      base:val('base'),
-      outdir:val('ai_outdir'),
-      pairs:QUEUE,
-      camdirs:camDirsArg(),
-      stages:CUT_STAGES,
-      thresholds:CUT_THRESHOLDS
-    };
-    let d;try{d=await (await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();}
-    catch(e){toast(t('Сервер не ответил: ')+e);cutBusy(false);hideProg();return;}
-    if(d.error){toast(errText(d));cutBusy(false);hideProg();return;}
-    cutRunStart();logReset();pollAI();
-  }else{
-    cutBusy(true);CUTLABEL=t('Кастомная нарезка');progOpen({title:t('Кастомная нарезка')});
-    // Общий выбор: новая нарезка/профиль, не клип — здесь собираются параметры НАРЕЗКИ.
-    const body={
-      outdir:val('ai_outdir'),
-      pairs:QUEUE,
-      camdirs:camDirsArg(),
-      speaker:val('speaker'),
-      stages:CUT_STAGES,
-      review:$('chk_review')?$('chk_review').checked:false
-    };
-    let d;try{d=await (await fetch('/api/omnicut_run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();}
-    catch(e){toast(t('Сервер не ответил: ')+e);cutBusy(false);hideProg();return;}
-    if(d.error){toast(errText(d));cutBusy(false);hideProg();return;}
-    cutRunStart();logReset();pollAI();
-  }
+  cutBusy(true);CUTLABEL=t('Кастомная нарезка');progOpen({title:t('Кастомная нарезка')});
+  // Общий выбор: новая нарезка/профиль, не клип — здесь собираются параметры НАРЕЗКИ.
+  const body={
+    outdir:val('ai_outdir'),
+    pairs:QUEUE,
+    camdirs:camDirsArg(),
+    speaker:val('speaker'),
+    stages:CUT_STAGES,
+    // прогонов решения на ЭТОТ запуск: пусто = как в настройках (null), иначе 1..3
+    votes:val('cut_votes_custom')?Number(val('cut_votes_custom')):null
+  };
+  let d;try{d=await (await fetch('/api/omnicut_run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();}
+  catch(e){toast(t('Сервер не ответил: ')+e);cutBusy(false);hideProg();return;}
+  if(d.error){toast(errText(d));cutBusy(false);hideProg();return;}
+  cutRunStart();logReset();pollAI();
 }
-const runClassic=runCustom;
 // ---- единое ядро поллинга джоба: /api/status → лог → прогресс → onDone(d) ----
 // eager: доля «внутри текущего клипа» для бара (0.15 нарезка, 0.3 сборка); null = без бара.
 // В шапку идут только «сколько готово из скольких» и заголовок: имя файла и строка лога
@@ -581,7 +558,12 @@ function jobProg(d,eager,title){
   if(!p||!p.n)return{frac:null,sub:''};
   progQueue(title,Math.max(0,p.i-1),p.n);
   if(eager==null)return{frac:null,sub:''};
-  return{frac:(p.i-1)/p.n+eager/p.n,sub:''};}
+  // Процент — по строкам роликов (progItemsFrac, 55-progress.js). progress.i — номер НАЧАТОГО
+  // клипа: при параллельных клипах он сразу равен N, и прежняя формула давала почти 100 % на
+  // первом же опросе. Без строк — прежняя формула. Держим максимум: процент не идёт назад.
+  const frac=(Array.isArray(d.items)&&d.items.length)?progItemsFrac(d.items,p.n):(p.i-1)/p.n+eager/p.n;
+  PROGFRAC=Math.max(PROGFRAC,frac);
+  return{frac:PROGFRAC,sub:''};}
 // onTick(d) зовётся на КАЖДОМ опросе (не только в конце) — нарезка так отдаёт
 // готовые клипы по одному, не дожидаясь всей очереди.
 // Сбои fetch подряд. Ретраим как раньше, но обрыв связи не должен выглядеть
@@ -594,7 +576,10 @@ let POLLFAIL=0;
 // логи». Ничего не разобралось — этап не показываем вовсе: сырое в шапку не идёт.
 function jobStageText(){
   const last=[...LOGCACHE].reverse().find(l=>fmtLog(l).trim());
-  return PROGEV[progEventOf(last)]||'';}
+  const ev=progEventOf(last);
+  // «Режу» держится весь клип: пока клип на голосе, в шапке честный этап — его голосовой шаг.
+  if(ev==='cut'){const v=progVoiceStepText();if(v)return v;}
+  return PROGEV[ev]||'';}
 async function pollJob(self,title,eager,onDone,onTick){
   // сеть/рестарт сервера не должны молча убивать поллинг (кнопки остались бы залоченными) — ретраим
   let d;try{d=await (await fetch('/api/status?since='+LOGSINCE)).json();}
@@ -1247,7 +1232,7 @@ async function restoreTrashItem(root,id,kind){
   }
 }
 
-// Сводка корзины на ⚙ → «Нарезка»: сухой прогон по обеим папкам, без удаления.
+// Сводка корзины на ⚙ → «Инструменты»: сухой прогон по обеим папкам, без удаления.
 async function trashCountLoad(){
   const sum=$('trashSum'),btn=$('trashEmptyBtn');
   if(!sum||!btn)return;

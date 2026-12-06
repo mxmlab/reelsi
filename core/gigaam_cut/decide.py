@@ -9,12 +9,18 @@
 (`hint`) добавляется через tune._sys.
 """
 from __future__ import annotations
-import re
+import base64
 import difflib
+import os
+import re
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Sequence
 from core import aicut
 from core.app_meta import console_emit, env, wrap_emit
 from .takes import _tok, _words_text
+from .audio_tags import strip_tags
 
 from .tune import _ranges, _sys
 from core.umsg import ReelsiError
@@ -24,8 +30,8 @@ from core.umsg import ReelsiError
 # уносила с ним уникальное продолжение; с medium — все скобки встали на ранние
 # заходы, а чистовые остались целыми. Плата: 130с против 12с на клип.
 # Уровень берём из настроек шага «Нарезка» (UI), env — только для тестов.
-def _decide_reasoning() -> Any:
-    return env("DECIDE_REASONING") or aicut.step_reasoning("cut")
+def _decide_reasoning(step: str = "cut") -> Any:
+    return env("DECIDE_REASONING") or aicut.step_reasoning(step)
 DECIDE_MARKUP_SYS = (
     "Ты — редактор talking-head видео. Тебе дана ПОЛНАЯ пословная расшифровка "
     "ролика (без знаков препинания, как услышала модель). Верни ЭТОТ ЖЕ ТЕКСТ "
@@ -177,21 +183,89 @@ def align_markup(words: Sequence[Any], marked: Sequence[tuple[str, bool]], emit:
     return drop, cover
 
 
-def decide_markup(words: Sequence[Any], full_text: str, model: str | None = None, emit: Callable[..., Any] = console_emit, silence_bounds: Any = None) -> tuple[set[int], set[int], str, list[dict[str, Any]]]:
+# Абзац system про метки звука ⟨…⟩ (замер 25.10, стенд audio_bench.py — дословно).
+AUDIO_SYS = (
+    "\n\nЗВУК. Расшифровка разбита на фразы по паузам (одна фраза — одна строка). После фразы в ⟨ ⟩ "
+    "может стоять, как она ЗВУЧИТ относительно остального ролика: эмоционально, громко/тихо, живая "
+    "интонация/монотонно, быстро/медленно. Метки нет — фраза звучит обычно. Владелец выбирает дубль НА "
+    "СЛУХ: из нескольких заходов одной мысли оставляет тот, что звучит увереннее и живее, без запинки и "
+    "без сбившейся интонации, даже если он не последний. Используй метки, чтобы выбрать заход. Метки ⟨ ⟩ "
+    "и переносы строк в ответ НЕ переписывай: верни только слова со скобками [ ]."
+)
+
+# Абзац system для пути «звук» (замер 25.10, стенд argon_cut.py — дословно). Модель слушает
+# весь клип сама, поэтому метки ⟨ ⟩ здесь не нужны и не шлются: звук уходит целиком.
+AUDIO_NOTE = ("\n\nК расшифровке приложен ЗВУК этого ролика. Слушай его: дубль владелец выбирает на слух — "
+              "оставляет тот заход, что звучит чище и увереннее, без оговорки и запинки. Текст в ответе "
+              "возвращай ДОСЛОВНО по расшифровке (не по тому, что слышишь): те же слова, тот же порядок.")
+
+
+def clip_mp3_b64(wav_path: str, t0: float, t1: float) -> str:
+    """Отрезок wav [t0, t1] как mp3 (моно, 16 кГц, 48 кбит/с) в base64 — звук для модели пути «звук».
+
+    Временный mp3 лежит рядом с wav (в рабочем каталоге ролика) и удаляется сразу после чтения.
+    Звук не логируется: в ошибке только код возврата ffmpeg.
+    """
+    fd, fn = tempfile.mkstemp(suffix=".mp3", dir=os.path.dirname(os.path.abspath(wav_path)))
+    os.close(fd)
+    try:
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, t0):.2f}",
+                            "-t", f"{max(0.0, t1 - t0):.2f}", "-i", wav_path,
+                            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", fn],
+                           capture_output=True, timeout=600)
+        if r.returncode != 0:
+            raise ReelsiError(f"ffmpeg не смог вырезать звук для модели (код {r.returncode})")
+        with open(fn, "rb") as f:
+            return base64.b64encode(f.read()).decode("ascii")
+    finally:
+        try:
+            os.remove(fn)
+        except OSError:
+            # файла уже нет (ffmpeg не создал его) — удалять нечего, это не сбой нарезки
+            pass
+
+
+def _src_name(audio: tuple[str, str] | None) -> str:
+    """Имя решения в логе и cutlog: «звук» на пути со звуком, «27b» — на тексте (как было)."""
+    return "звук" if audio is not None else "27b"
+
+
+def decide_markup(words: Sequence[Any], full_text: str, model: str | None = None, emit: Callable[..., Any] = console_emit, silence_bounds: Any = None, audio_text: str | None = None,
+                  audio: tuple[str, str] | None = None) -> tuple[set[int], set[int], str, list[dict[str, Any]]]:
 
     """Модель возвращает ВЕСЬ текст ролика, заключив в [ ] то, что надо выкинуть.
     Никакой арифметики и никакого поиска цитат: позиция куска задана самим
     текстом, а тайминги мы берём из своих слов. Смысловые решения целиком на
-    модели — код только выравнивает её ответ на наш пословный поток."""
+    модели — код только выравнивает её ответ на наш пословный поток.
+
+    audio_text — расшифровка фразами с метками звука (audio_tags.tagged_text).
+    Задана — модель видит метки и правило AUDIO_SYS; метки из её ответа снимаем
+    до выравнивания. Не задана — запрос тот же, что был до меток.
+
+    audio — путь «звук»: (base64, формат) отрезка клипа. Модель шага cut_audio слушает
+    ролик и читает ту же сплошную расшифровку, что и без меток; правило AUDIO_NOTE.
+    Метки звука на этом пути не считаются. audio и audio_text вместе — ошибка: это разные пути."""
+    if audio is not None and audio_text is not None:
+        raise ValueError("audio и audio_text задаются вместе: это разные пути решения нарезки")
     emit = wrap_emit(emit)
-    user = ("ПОЛНАЯ расшифровка ролика:\n" + " ".join(w["w"] for w in words) +
+    src = _src_name(audio)
+    text_in = " ".join(w["w"] for w in words) if audio_text is None else audio_text
+    user = ("ПОЛНАЯ расшифровка ролика:\n" + text_in +
             "\n\nВерни этот же текст целиком, заключив в [ ] всё, что выкинуть.")
+    if audio is not None:
+        system = _sys(DECIDE_MARKUP_SYS) + AUDIO_NOTE
+    else:
+        system = _sys(DECIDE_MARKUP_SYS) if audio_text is None else _sys(DECIDE_MARKUP_SYS) + AUDIO_SYS
     # бюджет: сам текст (~12 токенов на слово) + место на размышления
-    lvl = _decide_reasoning()
-    data = aicut._ask_json(_sys(DECIDE_MARKUP_SYS), user, DECIDE_MARKUP_SCHEMA, model=model,
+    step = "cut_audio" if audio is not None else "cut"
+    lvl = _decide_reasoning() if audio is None else _decide_reasoning("cut_audio")
+    # Аргументы вызова на пути «текст» — ровно прежние (без audio): тесты и прогоны видят то же.
+    extra: dict[str, Any] = {} if audio is None else {"audio": audio}
+    data = aicut._ask_json(system, user, DECIDE_MARKUP_SCHEMA, model=model,
                            max_tokens=aicut.reason_budget(max(2000, len(words) * 12), lvl),
                            emit=emit, temperature=0.2, reasoning=lvl,
-                           profile=aicut.step_profile("cut"), step="cut-markup")
+                           profile=aicut.step_profile(step), step="cut-audio" if audio is not None else "cut-markup",
+                           **extra)
     # Metadata нужна только для диагностики: источником резов остаётся text.
     groups = []
     raw_groups = data.get("duplicate_groups", []) if isinstance(data, dict) else []
@@ -207,7 +281,10 @@ def decide_markup(words: Sequence[Any], full_text: str, model: str | None = None
         groups.append((takes, kept_take, " ".join(reason.split())[:120]))
     summary = "; ".join(f"{takes}→{kept_take}/{reason}" for takes, kept_take, reason in groups)
     emit(f"duplicate_groups: {len(groups)}{f' ({summary})' if summary else ''}", flush=True)
-    marked = parse_markup(data.get("text", "") if isinstance(data, dict) else "")
+    raw_text = data.get("text", "") if isinstance(data, dict) else ""
+    if audio_text is not None:
+        raw_text = strip_tags(raw_text)
+    marked = parse_markup(raw_text)
     drop, cover = align_markup(words, marked, emit=emit)
     min_cover = MIN_COVER_NO_CUT if not drop else MIN_COVER
     if cover < min_cover:
@@ -218,10 +295,62 @@ def decide_markup(words: Sequence[Any], full_text: str, model: str | None = None
     kept = set(i for i in range(len(words)) if i not in drop)
     cutlog = [{"t0": round(words[a]["start"], 2), "t1": round(words[b]["end"], 2),
                "text": _words_text(words, a, b),
-               "reason": "слова (GigaAM + 27b, разметка)", "source": "27b (разметка)"}
+               "reason": f"слова (GigaAM + {src}, разметка)", "source": f"{src} (разметка)"}
               for a, b in _ranges(sorted(drop))]
-    emit("GigaAM+27b (разметка): выкинуто слов {drop} из {total} "
+    emit("GigaAM+{src} (разметка): выкинуто слов {drop} из {total} "
          "({ranges} диапазонов, совпало {pct:.0f}%). notes: {notes}",
-         drop=len(drop), total=len(words), ranges=len(_ranges(sorted(drop))),
+         src=src, drop=len(drop), total=len(words), ranges=len(_ranges(sorted(drop))),
          pct=100 * cover, notes=data.get('notes', '') if isinstance(data, dict) else '', flush=True)
     return kept, drop, data.get("notes", "") if isinstance(data, dict) else "", cutlog
+
+
+def decide_markup_voted(words: Sequence[Any], full_text: str, model: str | None = None, emit: Callable[..., Any] = console_emit, silence_bounds: Any = None, votes: int = 1, audio_text: str | None = None,
+                        audio: tuple[str, str] | None = None) -> tuple[set[int], set[int], str, list[dict[str, Any]]]:
+    """Голосование прогонов `decide_markup`: слово вырезается, если за вырез проголосовало
+    БОЛЬШЕ половины удачных прогонов (`votes_drop * 2 > n_ok`).
+
+    Зачем: модель решения шумит от прогона к прогону (тот же промпт то оставит кусок,
+    то вырежет). Замер на 70 клипах с эталоном правок: большинство из трёх прогонов даёт
+    ошибок на 12 % меньше. Для двух прогонов это «вырезать, только если оба вырезали».
+    Прогон с ошибкой голоса не даёт; упали все — пробрасываем ошибку первого.
+    votes <= 1 — ровно один вызов `decide_markup`, без потоков и без строки лога.
+    """
+    # Без метки звука вызов остаётся прежним (без лишнего аргумента): тесты и прогоны без меток
+    # видят ровно те же параметры, что раньше.
+    if audio is not None and audio_text is not None:
+        raise ValueError("audio и audio_text задаются вместе: это разные пути решения нарезки")
+    extra: dict[str, Any] = {} if audio_text is None else {"audio_text": audio_text}
+    if audio is not None:
+        extra = {"audio": audio}
+    if votes <= 1:
+        return decide_markup(words, full_text, model=model, emit=emit, silence_bounds=silence_bounds, **extra)
+    emit = wrap_emit(emit)
+    with ThreadPoolExecutor(max_workers=votes) as pool:
+        futs = [pool.submit(decide_markup, words, full_text, model, emit, silence_bounds, **extra)
+                for _ in range(votes)]
+        results: list[tuple[set[int], set[int], str, list[dict[str, Any]]]] = []
+        errors: list[BaseException] = []
+        for fut in futs:
+            try:
+                results.append(fut.result())
+            except Exception as ex:
+                # Упавший прогон голоса не даёт, но виден в логе: иначе «голосование 2 из 3»
+                # выглядело бы как обычная работа, а причина сбоя модели терялась.
+                errors.append(ex)
+                emit("  прогон решения не удался: {err}", err=f"{type(ex).__name__}: {str(ex)[:120]}")
+    if not results:
+        raise errors[0]
+    n_ok = len(results)
+    drop = set(i for i in range(len(words))
+               if sum(1 for r in results if i in r[1]) * 2 > n_ok)
+    kept = set(i for i in range(len(words)) if i not in drop)
+    # cutlog пересобираем из ИТОГОВОГО drop тем же способом, что в decide_markup:
+    # потребители cutlog не должны заметить, голосовали или нет.
+    src = _src_name(audio)
+    cutlog = [{"t0": round(words[a]["start"], 2), "t1": round(words[b]["end"], 2),
+               "text": _words_text(words, a, b),
+               "reason": f"слова (GigaAM + {src}, разметка)", "source": f"{src} (разметка)"}
+              for a, b in _ranges(sorted(drop))]
+    emit("голосование: {ok} из {n} прогонов, выкинуто слов {drop} из {total}",
+         ok=n_ok, n=votes, drop=len(drop), total=len(words), flush=True)
+    return kept, drop, results[0][2], cutlog

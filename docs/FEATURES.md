@@ -12,8 +12,11 @@ The interface is one wizard with three steps: **Cut** → **Markup** → **After
 plus a settings dialog and a separate Video tab. Everything heavy runs on your machine:
 speech recognition, camera sync, the breath detector, rotoscoping and draft rendering.
 
-Only text goes to an API: a text LLM decides what to cut, which words to highlight, where
+Mostly text goes to an API: a text LLM decides what to cut, which words to highlight, where
 inserts go and what the intro says. That LLM can also run locally in LM Studio or Ollama.
+The exception is cutting: by default it takes the "sound" decision path when the cut model
+hears audio, and then the video's audio goes to that model's provider (choose "Text" in ⚙ ›
+**Cut** to send only text).
 Image and video generation always go through a provider API.
 
 ## Before you start
@@ -189,7 +192,19 @@ timings. Then the text model gets the full transcript and returns the same text 
 parts to drop in square brackets; the code aligns that answer back to the words. Silence
 longer than 0.8 s is always cut. The AI model and its reasoning level are set in ⚙ ›
 **Cut**. A draft mp4 is built at the end of every cut.
-**Limitations / price:** only text goes to the provider. VRAM holds one heavy model at a
+The **Decision path** setting in ⚙ › **Cut** chooses between "text" and "sound". On the
+"sound" path a model with audio input listens to the whole video and reads the transcript, and its answer is aligned
+to the GigaAM words the same way (the timings stay GigaAM's). The path has its own model
+and reasoning level (default low). Measured on 10 clips with the owner's edits: Gemini 3.8
+Flash with sound at low made 106 and 116 errors against about 225 on the text path, at
+about $0.006 per clip; a stronger and more expensive audio model did not cut better.
+"Sound" is the default: while the setting is untouched, cutting goes by sound when the
+sound-path model takes audio input by the model catalog, and otherwise by the text, with
+the reason in the job log. An explicit "Sound" with a model that cannot hear fails with a
+clear error before the call; an explicit "Text" always cuts by the text.
+**Limitations / price:** on the text path only text goes to the provider; the "sound" path
+sends the video's audio to its model's provider (about 3.7 times the text path's cost per
+call). To send only text, choose "Text"; a local model without audio input sends nothing. VRAM holds one heavy model at a
 time, so GigaAM is unloaded before the LLM is called.
 **Code:** `core/gigaam_cut/asr.py:49`, `core/gigaam_cut/decide.py:26`,
 `core/gigaam_cut/decide.py:169`, `core/gigaam_cut/pipeline.py:61`
@@ -221,7 +236,7 @@ large-v3-turbo fixed 222 and broke 63. Russian fine-tunes of Whisper did worse t
 
 | Stage | What it does |
 |---|---|
-| **Pauses** | Cut pauses: by words (speech), by sound energy (loud) or off |
+| **Pauses** | Cut pauses: by words (speech) or off |
 | **Speech recognition** | Word timings from ASR; switched on automatically when another stage needs it |
 | **Meaning (AI)** | The LLM marks semantic chunks and drops failed retakes |
 | **Cut editing by code** | Code on top of the AI answer: repeats, restarts, micro islands; helps weak models and hurts smart ones |
@@ -229,12 +244,9 @@ large-v3-turbo fixed 222 and broke 63. Russian fine-tunes of Whisper did worse t
 | **Breaths** | Detect and cut breaths before phrases |
 | **Draft mp4** | Render a quick `.draft.mp4` for previewing the cut |
 
-Choosing **Pauses → by volume** switches to the legacy branch: VAD plus Whisper instead
-of CTC word timings. The VAD thresholds (**Silence threshold (dB)**, **Min pause (s)**,
-**Padding (s)**) appear in the same settings tab.
-**Limitations / price:** the **Draft mp4** stage has no checkbox of its own; it is switched
-on together with **Omni review**.
-**Code:** `core/cutstages.py:16`, `core/cutstages.py:87`, `core/cutstages.py:149`,
+**Limitations / price:** the **Draft mp4** stage is not switched on from the interface
+(the **Omni review** that drove it was removed on 2026-10-24).
+**Code:** `core/cutstages.py:16`, `core/cutstages.py:87`,
 `templates/index.html:801`, `static/app/10-settings.js:243`
 
 ### Breath detector and the disputed-breath strip
@@ -412,7 +424,10 @@ to jump the preview to it.
 **Settings:** the engine is chosen in ⚙ › **Markup** › **Subtitle engine**. The default is
 Whisper large-v3; GigaAM heads are also offered: CTC is pure acoustics and fast, RNN-T
 corrects words with its own language model, e2e RNN-T adds punctuation and casing, and the
-multilingual model covers 70+ languages. Words per row and the maximum number of rows are
+multilingual model covers 70+ languages. GigaAM v4 (Russian and English) adds three heads:
+`gigaam:v4_ctc`, `gigaam:v4_rnnt` and `gigaam:v4_e2e_rnnt` (words with punctuation); they
+need the `gigaam` package 1.0 or newer. Only `v4_ctc` can also be chosen for cutting; the
+default cutting engine stays GigaAM v3 CTC. Words per row and the maximum number of rows are
 style keys with fields in the same tab.
 **Limitations / price:** words longer than the reference blobs allow used to disappear from
 the XML; the template now grows for them, and anything still skipped is reported in the
@@ -602,8 +617,7 @@ only way Latin text and digits are caught), and fuzzy matching with similarity a
 for words of at least 6 letters. Remembered variants appear as chips under the name.
 **Limitations / price:** the list starts empty on purpose — a wrong term is worse than no
 term. Terms are applied inside speech recognition, so every engine benefits and the
-timings are not touched; the self-check disables them, because it compares words one to
-one.
+timings are not touched.
 **Code:** `core/terms.py:203`, `core/terms.py:268`, `core/asr_backends.py:116`,
 `api/presets.py:159`
 
@@ -925,8 +939,9 @@ left in a saved style is dropped when the style loads.
 **Fading out to a subtitle.** An intro group that stands at the subtitle level (by vertical
 position) and would outlive the next subtitle fades out exactly to it: over **Quick fade
 before subtitles, s** (`intro_sub_fade`, 0.15). The rule is on by default and is turned off
-by **Intro fades out to the subtitle** (`intro_sub_cut`). The last group of a clip is not
-touched — it holds to the end as before. An appearance that cannot finish before the fade
+by **Intro fades out to the subtitle** (`intro_sub_cut`). The last group of a clip follows the rule
+only when the style has no last-group shelf (`intro_last_hold` = 0); with a shelf it holds to
+the end as before. An appearance that cannot finish before the fade
 starts is compressed, but not shorter than 0.1 s. **Intro fade-out, s** (`intro_fade`) is
 about something else: it moves the start of the fade, not the moment the group disappears.
 
@@ -1242,13 +1257,13 @@ install them rather than doing it silently.
 ### Command line
 
 **Where:** the CLI entry points.
-**How:** `python reelsi.py --cams 2` cuts from the console, `python -m core.aicut yellow
+**How:** `python -m core.omni_cut --cam1 A.MP4 --cam2 B.MP4 --out cut.xml` cuts from the console, `python -m core.aicut yellow
 file.xml` marks highlights, `python -m core.xml2ae edited.xml out.jsx` builds the AE
 script, `python -m core.gigaam_cut` runs the cutting engine, and `python doctor.py` checks
 the environment.
-**Settings:** `reelsi.py --single` for one camera and `--no-cut` for subtitles only;
-`core.xml2ae` accepts music and a render folder.
-**Code:** `core/cutjob.py:245`, `core/aicut/__init__.py:11`, `core/xml2ae/__main__.py:22`,
+**Settings:** `--no-sense`, `--no-refine`, `--no-breath` and `--no-pauses` switch stages off,
+`--speaker` picks the speaker profile; `core.xml2ae` accepts music and a render folder.
+**Code:** `core/aicut/__init__.py:11`, `core/xml2ae/__main__.py:22`,
 `core/gigaam_cut/__main__.py:1`
 
 ### Build verification (for developers)

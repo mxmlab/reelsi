@@ -68,11 +68,10 @@ def _journal():
 
 
 def _release_job():
-    """Снять JOB и межпроцессный лок — как это делает смерть процесса сервера."""
+    """Снять JOB — как это делает смерть процесса сервера (межзадачного лока больше нет, SV7b)."""
     with _core.LOCK:
         _core.JOB.update(running=False, done=False, items=[], progress=None,
                          kind="", label="", stalled=False)
-    _core._cross_lock_release()
 
 
 def test_journal_start_item_finish():

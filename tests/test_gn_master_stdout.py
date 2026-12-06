@@ -90,10 +90,12 @@ def xml_fixture(tmp_path):
 # Часть 1. Мастер набора читает stdout AE (тест на переполнение OS-буфера)
 # ============================================================================
 
-def test_master_stdout_pipe_does_not_deadlock(tmp_path):
+def test_afx_stdout_pipe_does_not_deadlock(tmp_path):
     """Подставной AfterFX пишет >1 МБ в stdout, затем пишет evalFile ok в aelog.
-    _run_proc_master обязан непрерывно выкачивать stdout фоновым потоком, не допуская
-    дедлока по переполнению буфера OS-трубы, и успешно завершиться."""
+    `run_proc_afx` (единственный путь AfterFX с чтением stdout после удаления мастера)
+    обязан непрерывно выкачивать stdout фоновым потоком, не допуская дедлока по
+    переполнению буфера OS-трубы, и успешно завершиться. Прежний тест проверял
+    `run_proc_master`; тот удалён, а механизм чтения у `run_proc_afx` тот же."""
     outdir = str(tmp_path / "jsx")
     render_dir = str(tmp_path / "exp")
     os.makedirs(outdir, exist_ok=True)
@@ -127,18 +129,13 @@ with open({repr(aelog)}, "w", encoding="utf-8") as f:
 sys.exit(0)
 """, encoding="utf-8")
 
-    good = [("01_C0233", "C0233", jsx1, 100)]
     _reset_job(["01_C0233"])
 
     worker_result = {}
 
     def _run():
         try:
-            rc = render_job.run_proc_master(
-                render.RJOB,
-                sys.executable, str(fake_py),
-                good=good, render_dir=render_dir, aelog_path=aelog,
-            )
+            rc = render_job.run_proc_afx(render.RJOB, [sys.executable, str(fake_py)])
             worker_result["rc"] = rc
         except Exception as e:
             worker_result["err"] = e
@@ -155,7 +152,7 @@ sys.exit(0)
                 render_job.kill_proc(render.RPROC)
             except Exception:
                 pass
-        pytest.fail("Дедлок: _run_proc_master не вернулся за 30 секунд (буфер stdout переполнен)")
+        pytest.fail("Дедлок: run_proc_afx не вернулся за 30 секунд (буфер stdout переполнен)")
 
     assert worker_result.get("rc") == 0, f"Ошибка выполнения: {worker_result}"
     text = _log_text(render.RJOB)

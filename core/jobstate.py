@@ -14,11 +14,13 @@
 замок джоба. `api/_core.py` импортирует перенесённое отсюда и отдаёт модулям роутов
 под прежними именами — те не правятся.
 
-Журнал заданий (`job_state.json`) и межпроцессный лок видеокарты (`job.lock`) —
-тоже состояние, поэтому пути и открытый хэндл лока живут здесь.
+Журнал заданий (`job_state.json`) — тоже состояние, поэтому его путь живёт здесь. Путь
+`job.lock` здесь остаётся ЯКОРЕМ: рядом с ним лежат файлы сервиса ресурсов (`.modelsvc.json`,
+`.resprofile.json`) и замок `.gpu`. Сам межпроцессный лок задач снят (SV7b): задания не
+ждут друг друга, очередь за картой ведёт сервис ресурсов (`core/model_service.py`).
 """
 import json, os, queue, signal, subprocess, threading, time
-from typing import IO, Any, Callable, Iterable, cast
+from typing import Any, Iterable, cast
 
 from core import paths
 from core.fileio import atomic_json_dump, quarantine_unreadable
@@ -237,175 +239,14 @@ def pump_stdout(p: subprocess.Popen[str]) -> queue.Queue[str | None]:
 # --------------------------------------------------------------------------- #
 # Межпроцессный лок задач (одна видеокарта на все копии интерфейса)
 # --------------------------------------------------------------------------- #
-# Межпроцессный лок. LOCK/JOB живут В ПРОЦЕССЕ: два запущенных webui (случайно, или
-# рабочий + тестовый на 5098) — это две копии JOB, и без файлового лока нарезка
-# стартует в обоих сразу. Два Whisper/Omni в видеопамяти, а на Windows это не «упало
-# с OOM», а повисшая машина. Лок держим ОТКРЫТЫМ ХЭНДЛОМ: если процесс умрёт, ОС
-# снимет его сама — никаких зависших lock-файлов после аварии.
+# Межпроцессный лок задач СНЯТ (SV7b). Раньше он делал одну видеокарту защищённой тем, что
+# тяжёлое задание было ровно одно на машину, а второй интерфейс получал отказ «уже выполняется».
+# Теперь задания стартуют независимо и ждут своей очереди за ресурсом в сервисе ресурсов
+# (`core/model_service.py`), а внешние программы и рендер берут аренду. Путь оставлен:
+# от него считаются файлы сервиса (`state_path_for`), профиля машины и замка `.gpu`
+# (`core/gpulock.py`), и сменить его значит раздвоить состояние между копиями интерфейса.
+# Сам файл `job.lock` больше никто не открывает и не блокирует.
 JOB_LOCK_PATH = env("JOB_LOCK") or paths.root("job.lock")
-_JOB_LOCK_FH: IO[bytes] | None = None
-
-# Имя задачи, которая держит лок, и как узнать её прогресс. Нужны ОТКАЗУ «уже
-# выполняется»: он обязан сказать, что именно идёт. Замок берут разные задачи
-# (нарезка, сборка, рендер, сборка прокси превью), и «другая задача» одинаково
-# звучала для всех — а сборка прокси ещё и показывает прогресс в своём окне,
-# куда по сообщению «смотри Логи» человек не попадал.
-# Хранится ДВАЖДЫ: в этом процессе (для своего отказа) и в самом файле лока — его
-# читает вторая копия интерфейса, у которой своего имени владельца нет.
-_JOB_LOCK_TASK: str | None = None
-_JOB_LOCK_HINT: Callable[[], str] | None = None
-# Имя для СЛЕДУЮЩЕГО удачного _cross_lock_acquire() — см. cross_lock_task().
-_PENDING_LOCK_TASK: str | None = None
-_PENDING_LOCK_HINT: Callable[[], str] | None = None
-
-# Имя владельца в файле лока пишем со второго байта: первый заперт самим локом
-# (msvcrt.locking запирает ровно один байт от текущей позиции), и чтение соседним
-# процессом начинается с 1 — запертый байт читать нельзя.
-_LOCK_TASK_OFFSET = 1
-
-
-def cross_lock_task(task: str, hint: Callable[[], str] | None = None) -> None:
-    """Назвать задачу, которая берёт межзадачный лок СЛЕДУЮЩИМ _cross_lock_acquire().
-
-    hint — функция, отдающая строку прогресса («камера 2 из 2, 40 % — прогресс в
-    окне превью»): у сборки прокси превью свой джоб (PXJOB), и его прогресс в
-    чужом отказе нужно назвать словами, а не числом. Отдельная дверь, а не
-    параметр _cross_lock_acquire: часть вызовов лока в тестах подменяется
-    заглушкой без аргументов, и смена сигнатуры ломала бы их молча."""
-    global _PENDING_LOCK_TASK, _PENDING_LOCK_HINT
-    _PENDING_LOCK_TASK = str(task) if task else None
-    _PENDING_LOCK_HINT = hint
-
-
-def cross_lock_owner() -> str | None:
-    """Имя задачи, которая держит лок: своё (в этом процессе) или записанное в
-    файл локом из другой копии интерфейса. None — лок свободен или имя неизвестно
-    (старая версия, авария): отказ тогда скажет «другая задача», как раньше."""
-    if _JOB_LOCK_TASK:
-        return _JOB_LOCK_TASK
-    return _lock_task_from_file()
-
-
-def cross_lock_progress() -> str | None:
-    """Строка прогресса задачи-владельца лока (или None, если она его не даёт).
-
-    Чужой процесс свою подсказку не пишет — там прогресса может не быть вовсе."""
-    hint = _JOB_LOCK_HINT
-    if hint is None:
-        return None
-    try:
-        return hint() or None
-    except ReelsiError: raise
-    except Exception:  # подсказка необязательна: не прочлась — строки прогресса не будет, лок работает
-        return None
-
-
-def _write_lock_task(name: str | None) -> None:
-    """Записать (или стереть) имя владельца в файле лока. Отказ читает его в
-    ДРУГОМ процессе — в своём имя и так лежит в памяти. Сбой записи лок не
-    отменяет: имя нужно отказу, а не работе."""
-    fh = _JOB_LOCK_FH
-    if fh is None:
-        return
-    try:
-        fh.seek(0)
-        fh.truncate(0)
-        if name:
-            # Файл открыт в режиме "a" (O_APPEND): запись всегда идёт в КОНЕЦ, seek её
-            # не двигает. Поэтому байт-маркер и имя пишем двумя записями подряд — имя
-            # встаёт со второго байта, а первый остаётся запертым самим локом
-            # (его вторая копия интерфейса не читает, см. _LOCK_TASK_OFFSET).
-            fh.write(b"\n")
-            fh.write(name.encode("utf-8"))
-        fh.flush()
-    except ReelsiError: raise
-    except Exception:
-        pass  # имя владельца — подсказка отказу, а не работа: сбой записи лок не отменяет
-
-
-def _lock_task_from_file() -> str | None:
-    try:
-        with open(JOB_LOCK_PATH, "rb") as f:
-            f.seek(_LOCK_TASK_OFFSET)      # байт 0 заперт владельцем
-            raw = f.read(256)
-    except ReelsiError: raise
-    except Exception:  # имя владельца — только подпись к занятости: лок держит задание и без неё
-        return None
-    name = raw.decode("utf-8", "replace").strip()
-    return name or None
-
-
-def _cross_lock_acquire() -> bool:
-    global _JOB_LOCK_FH, _JOB_LOCK_TASK, _JOB_LOCK_HINT
-    global _PENDING_LOCK_TASK, _PENDING_LOCK_HINT
-    # Раньше здесь стоял короткий путь «лок уже наш (в этом процессе) — значит взяли».
-    # Он делал межпроцессный лок НЕВИДИМЫМ внутри процесса: рендер (core/render_job.py)
-    # держит его всё время работы, а параллельный job_start нарезки/сборки получал
-    # True и стартовал вторую тяжёлую задачу на той же видеокарте.
-    # ОС лок не реентерабелен и в одном процессе: второй хэндл на тот же файл
-    # получает отказ (замер на Windows: PermissionError), поэтому короткий путь не нужен.
-    task, hint = _PENDING_LOCK_TASK, _PENDING_LOCK_HINT
-    _PENDING_LOCK_TASK = _PENDING_LOCK_HINT = None      # названо — на один захват
-    fh = None
-    try:
-        fh = open(JOB_LOCK_PATH, "a+b")
-        fh.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            # getattr — по той же причине, что в kill_tree: в типах msvcrt объявлен
-            # только для Windows-сборок Python, а mypy проверяет обе ветки.
-            getattr(msvcrt, "locking")(fh.fileno(), getattr(msvcrt, "LK_NBLCK"), 1)
-        else:
-            import fcntl
-            # getattr — по той же причине, что в kill_tree: в типах fcntl объявлен
-            # только для не-Windows сборок Python.
-            getattr(fcntl, "flock")(fh.fileno(),
-                                    getattr(fcntl, "LOCK_EX") | getattr(fcntl, "LOCK_NB"))
-    except ReelsiError: raise
-    except Exception:
-        if fh is not None:
-            try:
-                fh.close()
-            except ReelsiError: raise
-            except Exception:
-                pass  # закрыть не удалось — файл всё равно не наш, дескриптор освободит GC
-        return False
-    _JOB_LOCK_FH = fh
-    _JOB_LOCK_TASK, _JOB_LOCK_HINT = task, hint
-    _write_lock_task(task)
-    return True
-
-
-def _cross_lock_release() -> None:
-    global _JOB_LOCK_FH, _JOB_LOCK_TASK, _JOB_LOCK_HINT
-    fh, _JOB_LOCK_FH = _JOB_LOCK_FH, None
-    _JOB_LOCK_TASK, _JOB_LOCK_HINT = None, None
-    if fh is None:
-        return
-    try:
-        fh.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            getattr(msvcrt, "locking")(fh.fileno(), getattr(msvcrt, "LK_UNLCK"), 1)
-        else:
-            import fcntl
-            getattr(fcntl, "flock")(fh.fileno(), getattr(fcntl, "LOCK_UN"))
-    except ReelsiError: raise
-    except Exception:
-        pass  # явное снятие блокировки не удалось — ниже fh.close() отпускает её сам
-    try:
-        # Имя владельца стираем ВМЕСТЕ с локом: иначе следующий отказ назвал бы
-        # задачу, которой уже нет (лок-то свободен).
-        fh.seek(0)
-        fh.truncate(0)
-    except ReelsiError: raise
-    except Exception:
-        pass  # файл закрывается ниже — мусорное имя там никому не мешает
-    try:
-        fh.close()
-    except ReelsiError: raise
-    except Exception:
-        pass  # дескриптор закроет GC — блокировка уже снята
 
 
 # --------------------------------------------------------------------------- #
@@ -609,6 +450,14 @@ def items_init(job: dict[str, Any], lock: threading.Lock, names: Iterable[str]) 
     journal_touch(job)          # снимок очереди в журнал заданий
 
 
+# Ход работы внутри этапа (служебная строка `STEP=<код>` из дочернего процесса). Чужой код
+# сюда не пускаем: в очередь попадает только то, что интерфейс умеет подписать.
+ITEM_STEPS = frozenset({
+    "voice:check", "voice:restore", "voice:ok", "voice:pauses", "voice:chain",
+    "voice:done", "voice:off", "asr", "decide", "build", "head",
+})
+
+
 def item_set(job: dict[str, Any], lock: threading.Lock, name: str, **kw: Any) -> None:
     """Поменять поля одного элемента очереди. Нет такого имени — молча выйти."""
     with lock:
@@ -629,7 +478,7 @@ def item_done(job: dict[str, Any], lock: threading.Lock, name: str, path: Any,
         job.setdefault(bucket, []).append(path)
         it = _item(job, name)
         if it is not None:
-            it.update(stage="done", path=str(path), pct=None)
+            it.update(stage="done", path=str(path), pct=None, step="")
     journal_touch(job)
 
 
@@ -643,5 +492,5 @@ def item_fail(job: dict[str, Any], lock: threading.Lock, name: str, reason: Any,
         job.setdefault(bucket, []).append({"name": name, "reason": reason})
         it = _item(job, name)
         if it is not None:
-            it.update(stage="error", reason=str(reason))
+            it.update(stage="error", reason=str(reason), step="")
     journal_touch(job)

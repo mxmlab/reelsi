@@ -14,9 +14,9 @@
 передаётся первым аргументом: состояние у джоба одно, а экземпляр его живёт у
 владельца (`api/render.py`).
 
-Межпроцессный лок видеокарты (`_cross_lock_release`), очередь этапов
-(`items_init`/`item_set`/`item_done`/`item_fail`) и журнал заданий берутся из
-`core/jobstate.py` — то же, чем пользуются нарезка и сборка.
+Очередь этапов (`items_init`/`item_set`/`item_done`/`item_fail`) и журнал заданий берутся
+из `core/jobstate.py` — то же, чем пользуются нарезка и сборка. Межпроцессного лока задач
+нет (SV7b): рендер не ждёт нарезку и наоборот, видеокарту делят аренды сервиса ресурсов.
 
 Разбор тела запроса рендера тоже здесь — `prepare_render_task` (выбор движка, папка
 вывода, адрес сервера, заголовок задания): роут принимает запрос и отдаёт ответ, а
@@ -28,24 +28,26 @@
 запись {"t", "v"} потерялась бы, а по ней фронт переводит строку.
 """
 from __future__ import annotations
-import copy, os, queue, re, shutil, subprocess, threading
+import copy, math, os, queue, re, shutil, subprocess, threading, uuid
 import time as _time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
 from core.aerender import (AE_FAST_EXIT_SEC, AE_STALL_KILL_SEC, AE_STALL_WARN_SEC, AE_STALLED,
                            AERENDER_MEM_USAGE,
-                           DEFAULT_AEP_SEC, DEFAULT_RENDER_SEC, ETA_WINDOW, PHASE_AEP_END,
-                           PHASE_JSX_END, TC_DUR, TC_END, TC_START, aep_call_path,
+                           DEFAULT_RENDER_SEC, ETA_WINDOW, PHASE_AEP_END,
+                           TC_DUR, TC_END, TC_START, aep_call_path,
                            aep_updated_by_run, ae_running, calc_phase_bounds, comp_frames,
                            comp_to_stem, default_render_dir, eta_secs, find_ae,
                            finished_comp_name, get_baseline_phase_durations, jsx_call_path,
                            parse_frame_rate, parse_output_to, parse_progress, parse_timecode,
-                           predict_aep_times, remove_stale_aelog, rendered_ok, save_render_stats)
+                           remove_stale_aelog, rendered_ok, save_render_stats)
 from core.jobstate import (item_done, item_fail, item_set, items_init, journal_finish,
                            kill_tree, log_entry, pump_stdout, sysexit_text,
-                           task_popen_kwargs, _cross_lock_release)
-from core import model_service
+                           task_popen_kwargs)
+from core import headtrack, model_service
+from core.fileio import atomic_text_write
 from core.umsg import ReelsiError, umsg
 from core.applog import get_logger
 
@@ -89,6 +91,9 @@ class RenderJob(dict):
         self.lock = lock if lock is not None else threading.Lock()
         self.proc: Any = None
         self.procs: list[Any] = []
+        # Метка задания (`job_scope`) и открытые аренды: «Стоп» снимает их через render_kill.
+        self.tag: str = ""
+        self.leases: list[Any] = []
         self.on_proc = on_proc
         self.emit = emit if emit is not None else self._log_line
         self.convert_inserts = convert_inserts if convert_inserts is not None else _no_convert
@@ -125,26 +130,38 @@ def kill_proc(p: Any) -> None:
 
 
 def render_kill(job: RenderJob) -> None:
-    """«Стоп» из интерфейса (/api/cancel зовёт): флаг джобу + реально убить
-    процессы рендера с деревом.
+    """«Стоп» из интерфейса (/api/cancel зовёт): флаг джобу, процессы рендера по дереву,
+    задание — снять в сервисе моделей, аренды — закрыть.
 
     Это И текущий процесс (AfterFX или aerender — одиночный путь), И весь список
     `job.procs`: у встроенного рендера без AE детей несколько (node-съёмщик со своим
     Chrome, ffmpeg куска, склейка), и регистрирует их он сам (`_child_registrar`).
     Гасим СВОИ процессы по PID — по имени убивать нельзя: на машине открыт браузер
-    человека и может идти чужая сборка."""
+    человека и может идти чужая сборка.
+
+    Аренды и задание: сервис держит ждущие вызовы джоба по метке (`job.tag`), и без
+    `cancel_job` вызов, стоящий в очереди, ждал бы до истечения срока. Ошибка сервиса
+    глушится: процессы уже погашены, а аренды закрываются ниже в любом случае.
+    """
     with job.lock:
         job["cancel"] = True
         p = job.proc
         procs = list(getattr(job, "procs", []))
+        leases = list(getattr(job, "leases", []))
+        tag = getattr(job, "tag", "")
     if p and p.poll() is None:
         kill_proc(p)
     for pr in procs:
         if pr and pr.poll() is None:
             kill_proc(pr)
+    if tag:
+        try:
+            model_service.cancel_job(tag)
+        except Exception:
+            pass  # сервис недоступен — задание сам снимет истечение аренды
+    for lease in leases:
+        lease.close()
 
-
-# --------------------------------------------------------------------------- #
 # Общие помощники запуска процессов
 # --------------------------------------------------------------------------- #
 # Четыре прогона (одиночный aerender, AfterFX -noui, мастер, набор) делают одно и
@@ -479,9 +496,11 @@ def run_render_single(job: RenderJob, norm: Sequence[dict[str, Any]], outdir: st
             job.emit("  {stem}: сборка безголового .jsx…", stem=stem)
             try:
                 comp_name_out: list[str] = []
-                xml2ae.to_ae_full(j["xml_path"], jp, render_dir=render_dir,
-                                  emit=job.emit, cancel=lambda: job["cancel"],
-                                  comp_name_out=comp_name_out, **kw)
+                # Трек головы идёт внутри сборки (`to_ae_full`): ход счёта — в очередь этого клипа.
+                with headtrack.step_scope(_head_step_sink(job, stem)):
+                    xml2ae.to_ae_full(j["xml_path"], jp, render_dir=render_dir,
+                                      emit=job.emit, cancel=lambda: job["cancel"],
+                                      comp_name_out=comp_name_out, **kw)
                 # .mov пишется по ИМЕНИ КОМПОЗИЦИИ (om.file = main.name), а не по стему
                 # .jsx — файл 01_C0233.xml может дать композицию C0233
                 comp_name = comp_name_out[0] if comp_name_out else stem
@@ -611,7 +630,15 @@ def run_render_single(job: RenderJob, norm: Sequence[dict[str, Any]], outdir: st
             # а не «существует».
             aep_mtime = os.path.getmtime(aep) if os.path.isfile(aep) else None
             t_afx = _time.time()
-            rc = run_proc_afx(job, [afx, "-noui", "-r", jsx_call])
+            lease = _lease_acquire(job, "ae_build", 1.0, on_wait=_wait_note(job, "сборку проекта"))
+            if lease is None:
+                job.emit("⏹ Остановлено")
+                _mark_stopped(job)
+                break
+            try:
+                rc = run_proc_afx(job, [afx, "-noui", "-r", jsx_call])
+            finally:
+                _lease_drop(job, lease)
             afx_sec = _time.time() - t_afx
             if job["cancel"]:
                 break
@@ -682,10 +709,18 @@ def run_render_single(job: RenderJob, norm: Sequence[dict[str, Any]], outdir: st
                 job.emit("  короткое имя для {name} не вышло (том без 8.3-имён) — рендерю копию {alt_name}",
                       name=os.path.basename(aep), alt_name=os.path.basename(aep_call))
             t_rnd_start = _time.time()
-            rc = run_proc(job, [aer, "-project", aep_call,
-                                "-mem_usage", str(AERENDER_MEM_USAGE[0]), str(AERENDER_MEM_USAGE[1])],
-                          total_frames=total, item_name=stem,
-                          pct_base=p_aep_end, pct_span=(1.0 - p_aep_end))
+            lease = _lease_acquire(job, "ae_render", 1.0, on_wait=_wait_note(job, "рендер"))
+            if lease is None:
+                job.emit("⏹ Остановлено")
+                _mark_stopped(job)
+                break
+            try:
+                rc = run_proc(job, [aer, "-project", aep_call,
+                                    "-mem_usage", str(AERENDER_MEM_USAGE[0]), str(AERENDER_MEM_USAGE[1])],
+                              total_frames=total, item_name=stem,
+                              pct_base=p_aep_end, pct_span=(1.0 - p_aep_end))
+            finally:
+                _lease_drop(job, lease)
             render_dur = _time.time() - t_rnd_start
             if aep_why:
                 try:
@@ -746,19 +781,305 @@ def run_render_single(job: RenderJob, norm: Sequence[dict[str, Any]], outdir: st
                         pct=(1.0 if job["result"] and not job["failed"] else (job["pct"] or 0)))
 
 
-def run_render_combined(job: RenderJob, batch: Sequence[dict[str, Any]], outdir: str | None, render_dir: str) -> None:
-    """Рендер набора «Один на всё» (решение 2026-09-11): вместо N клиповых .jsx —
-    ОДИН файл Reelsi_all.jsx (build_combined с comps_global=True и префиксами бинов), мастер
-    выполняет ровно его. Предполёт verify_jsx — по общему файлу ОДИН раз (верификатор
-    умеет разбирать «один .jsx на всё» по таймлайнам). Отсеять один непрошедший ролик
-    нельзя — .jsx один на всех: ошибки предполёта останавливают весь набор (нужно
-    исправить файл или убрать ролик из набора и запустить снова). Этап «сборка
-    проекта» отслеживается по строкам «таймлайн ok:» журнала мастера:
-    stage_total = total_n, собранные таймлайны переходят в стадию built, текущий
-    собираемый — в aep, остальные ждут в wait; в конце этапа переводим все ролики
-    набора дальше по очереди этапов."""
+# Потолок частей сборки AE при «auto»: число задаёт сервис аренды (по памяти и простаивающим
+# моделям), а не эта константа. Она — защита от десятков процессов AfterFX, если учёта нет.
+AE_BUILD_AUTO_CEIL = 8
+# Такт опроса конвейера: сборка таймлайнов, части и аренды. Тесты сокращают его.
+PIPELINE_TICK_S = 0.5
+# Разделитель исходников в файле части — тот же, что у общего .jsx (build_combined).
+TIMELINE_SEP = "\n\n// ===== следующий таймлайн =====\n\n"
+
+
+def _ae_build_cfg() -> str:
+    """Настройка ae_build_workers: число или «auto». Сбой чтения конфига — «auto», как по умолчанию."""
+    try:
+        from core.aicut.config import ae_build_workers_cfg
+        return str(ae_build_workers_cfg())
+    # Сбой чтения настройки не должен ронять сборку: берём «auto», как без настройки.
+    except Exception:
+        return "auto"
+
+
+def _wait_note(job: RenderJob, what: str) -> Callable[[], None]:
+    """Колбэк ожидания аренды: этап «ждёт ресурсы» и одна строка журнала на всё ожидание."""
+    def note() -> None:
+        with job.lock:
+            job["stage_label"] = "ждёт ресурсы"
+        job.emit("жду ресурсы под {what} (сервис доделывает вычисления)", what=what)
+    return note
+
+
+def _lease_drop(job: RenderJob, lease: Any) -> None:
+    """Снять аренду с джоба и отпустить её. Сетевые ошибки аренда глушит сама."""
+    with job.lock:
+        if lease in job.leases:
+            job.leases.remove(lease)
+    lease.close()
+
+
+def _lease_acquire(job: RenderJob, consumer: str, units: float,
+                   on_wait: Callable[[], None] | None = None) -> Any:
+    """Открыть аренду и дождаться допуска. Аренда — или None, если «Стоп» пришёл в ожидании.
+
+    Аренду, снятую до допуска (сторожем или сервисом: `cancelled`/`closed`), заводим заново:
+    ожидание в очереди не должно обрываться оттого, что держатель ненадолго пропал.
+    `on_wait` зовётся один раз — когда допуска пришлось ждать."""
+    warned = False
+    while True:
+        if job["cancel"]:
+            return None
+        lease = model_service.Lease(consumer, job=job.tag, units=units).open()
+        with job.lock:
+            job.leases.append(lease)
+        if lease.state == "granted":
+            return lease
+        if on_wait is not None and not warned:
+            warned = True
+            on_wait()
+        if lease.wait(cancel=lambda: job["cancel"]):
+            return lease
+        _lease_drop(job, lease)
+        if job["cancel"]:
+            return None
+        _time.sleep(PIPELINE_TICK_S)
+
+
+def _head_step_sink(job: RenderJob, stem: str) -> Callable[[str], None]:
+    """Приёмник хода трека головы: строка клипа пишет «считаю трекинг», пока счёт идёт.
+
+    Подпись этапа («собираю скрипт») не трогаем: шаг заменяет её на время счёта и снимается
+    сразу после (`item_set`, как прочие шаги очереди). Из кэша трек ничего не сообщает.
+    """
+    def on_step(code: str) -> None:
+        item_set(job, job.lock, stem, step=code)
+    return on_step
+
+
+def _stem_emit(job: RenderJob, stem: str) -> Callable[..., Any]:
+    """Журнал сборки одного таймлайна: каждая строка с приставкой «[стем] ».
+
+    Таймлайны собираются параллельно: без приставки строки разных роликов слиплись бы в
+    журнале в одну кашу. Подстановку {переменных} делаем здесь, приставка идёт целой строкой."""
+    def emit(line: str = "", /, **vars: Any) -> None:
+        text = line
+        if vars:
+            try:
+                text = line.format(**vars)
+            # Битая подстановка (скобка в тексте строки) не должна ронять журнал набора:
+            # строка печатается с ручной заменой переменных.
+            except Exception:
+                text = line
+                for k, v in vars.items():
+                    text = text.replace("{" + str(k) + "}", str(v))
+        job.emit("[" + stem + "] " + text)
+    return emit
+
+
+def _mark_stopped(job: RenderJob) -> None:
+    """«Стоп»: всё, что не доделано (ждёт, собирается, в части), — «остановлено».
+
+    Шире `mark_stopped_waits`: в конвейере ролик может стоять и в стадии `jsx`/`check`/`built`,
+    а очередь должна показать ему честную причину, а не застрявшую стадию."""
+    with job.lock:
+        for it in job.get("items", []):
+            if it.get("stage") not in ("done", "error", "stopped"):
+                it["stage"] = "stopped"
+
+
+def _sync_procs(job: RenderJob, parts: Sequence[dict[str, Any]]) -> None:
+    """Список процессов джоба — по бегущим частям: «Стоп» из интерфейса гасит их по дереву."""
+    with job.lock:
+        job.procs = [p["proc"] for p in parts if p.get("proc") is not None]
+
+
+def _timeline_job(job: RenderJob, tag: str, i: int, j: dict[str, Any], total_n: int,
+                  stem: str, parts_dir: str) -> dict[str, Any]:
+    """Сборка ОДНОГО таймлайна набора в рабочем потоке: исходник на диск и предполёт по нему.
+
+    Поток ошибок не бросает, а возвращает результат: решение «этот ролик выпал» принимает
+    основной цикл — один плохой ролик не должен останавливать набор. Метка задания ставится
+    здесь же: контекстная переменная в новый поток сама не переходит."""
     from core import verify_jsx
     from core import xml2ae
+    from core.xml2ae import build as xbuild   # timeline_source — в модуле сборки, не в пакете
+    res: dict[str, Any] = {"i": i, "stem": stem, "comp": stem, "src": "", "frames": None,
+                           "error": "", "cancelled": False}
+    own: list[str] = []
+    path = os.path.join(parts_dir, "tl_%d.jsx" % i)
+    try:
+        with model_service.job_scope(tag):
+            item_set(job, job.lock, stem, stage="jsx")
+            with headtrack.step_scope(_head_step_sink(job, stem)):
+                src, _nc, _ns = xbuild.timeline_source(
+                    j, i, total_n, emit=_stem_emit(job, stem), cancel=lambda: job["cancel"],
+                    comps_global=True, comp_names_out=own, timeline_filter=None)
+            atomic_text_write(path, src, encoding="utf-8-sig")
+            item_set(job, job.lock, stem, stage="check")
+            rep = verify_jsx.verify(path)
+    except xml2ae.Cancelled:
+        res["cancelled"] = True
+        return res
+    except (ReelsiError, SystemExit) as e:
+        res["error"] = sysexit_text(e)
+        return res
+    # Прочая ошибка сборки ролика — его результат (в res["error"], строкой «ОШИБКА»),
+    # а не падение набора: остальные таймлайны собираются дальше.
+    except Exception as e:
+        res["error"] = str(e)
+        return res
+    errs = [str(e) for e in rep.errors]
+    if errs:
+        res["error"] = "предполётная проверка: " + errs[0]
+        return res
+    res.update(comp=own[0] if own else stem, src=path, frames=comp_frames(src))
+    return res
+
+
+def _live_part_pids(parts: Sequence[dict[str, Any]]) -> set[int]:
+    """PID-ы живых частей конвейера: AfterFX, которые этот набор запустил сам.
+
+    Отсюда `ae_running` отличает свою копию от чужой. Процесс части — это сам AfterFX.exe
+    (Popen без обёртки), так что его pid совпадает с тем, что видит tasklist."""
+    return {p["proc"].pid for p in parts if p.get("proc") is not None and p["proc"].poll() is None}
+
+
+def _start_ae_part(job: RenderJob, afx: str, parts_dir: str, k: int,
+                   clips: Sequence[tuple[Any, ...]], lease: Any,
+                   running_parts: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """Запустить часть набора: склеить исходники её роликов, написать мастер, стартовать AfterFX.
+
+    clips — [(индекс, стем, имя_композиции, путь_исходника, кадры)]. У каждой части свои файлы
+    (`part<k>`): части не делят ни журнал, ни проект. running_parts — части, что уже бегут
+    в этом конвейере: их AfterFX не считаются «открытым After Effects» (SV4g). None — часть
+    не пошла: открыт чужой After Effects, и её ролики уже помечены в failed (лог — тоже)."""
+    from core.xml2ae.build import _write_part_master
+    clips = sorted(clips, key=lambda c: c[0])
+    # Открытая копия AE перехватила бы наш AfterFX -noui (см. run_render_single): стоп ДО старта.
+    # Свои бегущие части исключаем: без этого вторая часть видела бы первую как «открытый AE»
+    # и не шла — на живом прогоне 28.10 из 6 роликов упали 3 именно так.
+    if ae_running(exclude_pids=_live_part_pids(running_parts)):
+        job.emit("After Effects ОТКРЫТ — прогон этой части не начинаю. Закрой After Effects и "
+                 "запусти рендер снова: иначе скрипт уйдёт в открытую копию, перепишет её "
+                 "проект и закроет её.")
+        for c in clips:
+            item_fail(job, job.lock, c[1], "After Effects открыт — закрой его и запусти рендер снова",
+                      bucket="failed")
+        return None
+    src_path = os.path.join(parts_dir, "part%d.src.jsx" % k)
+    texts = []
+    for c in clips:
+        with open(c[3], encoding="utf-8-sig") as fh:
+            texts.append(fh.read())
+    atomic_text_write(src_path, TIMELINE_SEP.join(texts), encoding="utf-8-sig")
+    part_master = os.path.join(parts_dir, "render_master.part%d.jsx" % k)
+    part_aep = os.path.join(parts_dir, "reelsi_batch.part%d.aep" % k)
+    part_aelog = os.path.join(parts_dir, "reelsi_batch.part%d.aelog.txt" % k)
+    # Старый журнал части удаляем ДО запуска: «журнал есть» должно значить «этот прогон шёл».
+    rm_err = remove_stale_aelog(part_aelog)
+    if rm_err:
+        job.emit("  не удалить старый журнал {log}: {err} — файл занят? Часть пропущена.",
+                 log=part_aelog, err=rm_err)
+        for c in clips:
+            item_fail(job, job.lock, c[1], "не удалить старый .aelog.txt (файл занят?)", bucket="failed")
+        return None
+    part_mtime = os.path.getmtime(part_aep) if os.path.isfile(part_aep) else None
+    _write_part_master(src_path, part_master, part_aep, part_aelog, [c[0] for c in clips])
+    master_call, why = jsx_call_path(part_master)
+    if why:
+        job.emit("  короткое имя для {name} не вышло (том без 8.3-имён) — выполняю копию {alt_name}",
+                 name=os.path.basename(part_master), alt_name=os.path.basename(master_call))
+    part: dict[str, Any] = {"k": k, "master_call": master_call, "aep_path": part_aep,
+                            "aelog_path": part_aelog, "aep_mtime": part_mtime,
+                            "clips": clips, "lease": lease}
+    for n, c in enumerate(clips):
+        item_set(job, job.lock, c[1], stage="aep" if n == 0 else "wait")
+    job.emit("--- часть {k}: роликов {n} (AfterFX -m -noui) ---", k=k, n=len(clips))
+    start_part(job, afx, part)
+    return part
+
+
+def _finish_ae_part(job: RenderJob, part: dict[str, Any]) -> bool:
+    """Часть закончилась: дочитать журнал и проверить признаки успеха. True — собрана.
+
+    Признаков четыре, и все нужны: процесс вышел с 0, журнал есть, проект пересохранён ЭТИМ
+    прогоном и каждый ролик части отмечен «таймлайн ok». Иначе ролики части — в failed, а
+    причина пишется в журнал по-русски, как у одиночного пути."""
+    p = part.get("proc")
+    rc = p.wait() if p is not None else -1
+    if p is not None and part.get("q"):
+        drain_emit(job, part["q"])
+    tail_master_log(job, part["aelog_path"], part["seen"], {}, timelines=part["timelines"])
+    k, clips, n = part["k"], part["clips"], len(part["clips"])
+    built = part["timelines"]["built"]
+    aelog_ok = os.path.isfile(part["aelog_path"])
+    aep_ok = aep_updated_by_run(part["aep_path"], part["aep_mtime"])
+    if p is not None and rc == 0 and aelog_ok and aep_ok and built >= n:
+        job.emit("  часть {k} готова ({n} роликов)", k=k, n=n)
+        return True
+    watch = part.get("watch")
+    if watch is not None and watch.stalled:
+        reason = "After Effects не отвечает %d минут — прогон снят" % (AE_STALL_KILL_SEC // 60)
+    elif not aelog_ok:
+        job.emit("  НЕТ {log} — AE не выполнил мастер части {k}. Пробел в имени рвёт аргумент -r, "
+                 "и скрипт не запускается вовсе.", log=part["aelog_path"], k=k)
+        reason = "AE не выполнил мастер-скрипт (.aelog.txt не появился)"
+    elif not aep_ok:
+        if os.path.isfile(part["aep_path"]):
+            job.emit("  {path} остался от прошлого прогона — AfterFX не пересохранил проект этим "
+                     "прогоном (см. строки [aelog] выше).", path=part["aep_path"])
+        job.emit("  НЕТ {path} — часть {k} споткнулась (см. строки [aelog] выше).",
+                 path=part["aep_path"], k=k)
+        reason = "AfterFX не сохранил .aep (смотри .aelog.txt)"
+    elif built < n:
+        reason = "мастер не собрал ролик (см. лог мастера)"
+    else:
+        reason = "часть %d не собралась (AfterFX rc=%s)" % (k, rc)
+    job.emit("  ⚠ часть {k} не собралась (rc={rc}, aep={aep})",
+             k=k, rc=rc, aep=os.path.isfile(part["aep_path"]))
+    for c in clips:
+        item_fail(job, job.lock, c[1], reason, bucket="failed")
+    return False
+
+
+def _abort_pipeline(job: RenderJob, tag: str, parts: Sequence[dict[str, Any]]) -> None:
+    """«Стоп» или сбой посреди конвейера: процессы частей — по дереву, аренды — закрыть,
+    задание — снять в сервисе. Вызывается и при «Стопе», и при исключении, поэтому
+    ни один AfterFX не переживает джоб."""
+    for part in parts:
+        p = part.get("proc")
+        if p is not None and p.poll() is None:
+            kill_proc(p)
+    for lease in list(job.leases):
+        _lease_drop(job, lease)
+    if tag:
+        try:
+            model_service.cancel_job(tag)
+        except Exception as e:
+            # Сервис снимает задание сам по аренде, если это не вышло; сбой «Стопа» — строка журнала.
+            job.emit("сервис ресурсов не снял задание ({err}) — аренды закрыты здесь", err=str(e))
+    with job.lock:
+        job.procs = []
+
+
+def _stop_tail(job: RenderJob, parts_dir: str) -> None:
+    """Конец «Стопа»: журнал, очередь «остановлено», временная папка набора — долой."""
+    job.emit("⏹ Остановлено")
+    _mark_stopped(job)
+    shutil.rmtree(parts_dir, ignore_errors=True)
+
+
+def run_render_combined(job: RenderJob, batch: Sequence[dict[str, Any]], outdir: str | None, render_dir: str) -> None:
+    """Рендер набора «Один на всё» конвейером (SV4).
+
+    Раньше набор шёл стенами: все таймлайны по одному, потом один мастер на весь набор,
+    потом aerender. Теперь:
+    1) таймлайны роликов собираются параллельно (`_timeline_job`); ролик, который не прошёл
+       предполёт или сборку, выпадает ОДИН — остальные идут дальше;
+    2) готовый ролик уходит в часть AE сразу, части идут параллельными копиями AfterFX;
+       потолок — настройка ae_build_workers, при «auto» число решает сервис аренды;
+    3) слияние удачных частей — как раньше, порядок композиций — по порядку роликов;
+    4) aerender стартует, когда сервис выдаст аренду `ae_render`.
+    «Стоп» снимает всё сразу: процессы, аренды, задание в сервисе, ожидание пула."""
     total_n = len(batch)
     t_jsx_base, t_aep_base, t_rnd_base, has_stats = get_baseline_phase_durations(total_n)
     p_jsx_end, p_aep_end = calc_phase_bounds(t_jsx_base, t_aep_base, t_rnd_base)
@@ -777,112 +1098,22 @@ def run_render_combined(job: RenderJob, batch: Sequence[dict[str, Any]], outdir:
             job["eta_phase"] = None
             job["eta_total"] = None
             job["eta_preliminary"] = False
-    # Вставки конвертим ДО сборки (как _run_build_job): иначе
-    # webp-вставка дошла бы до AE и уронила предполёт.
+    # Вставки конвертим ДО сборки (как _run_build_job): webp-вставка уронила бы предполёт.
     for j in batch:
         job.convert_inserts(j.get("inserts") or [], emit=job.emit)
     stems = [os.path.splitext(os.path.basename(j["xml_path"]))[0] for j in batch]
-    # Папка набора — та же, где в режиме «Отдельные .jsx» лежали бы клиповые .jsx
     od = outdir or os.path.dirname(batch[0]["xml_path"])
     os.makedirs(od, exist_ok=True)
     combined_jp = os.path.abspath(os.path.join(od, "Reelsi_all.jsx"))
-    # outdir — параметр СБОРКИ, а не плана сцены: build_combined отдаёт словарь в
-    # to_ae_full(**kw) -> scene_plan, и лишний ключ ронял бы общий .jsx (см. api/build.py)
+    parts_dir = os.path.join(od, "_parts")
+    os.makedirs(parts_dir, exist_ok=True)
     jobs = [{k: v for k, v in j.items() if k != "outdir"} for j in batch]
-    comp_names_out: list[str] = []
-
-    def _combined_progress(done: int, total: int) -> None:
-        # build_combined зовёт progress ПЕРЕД сборкой done-го таймлайна — показываем
-        # «собрано done-1», чтобы счётчик не забегал вперёд
-        with job.lock:
-            job["stage_done"] = max(0, done - 1)
-            job["stage_total"] = total
-            frac = (max(0, done - 1) / float(total)) * p_jsx_end
-            job["pct"] = max(job.get("pct") or 0.0, min(p_jsx_end, frac))
-        if 1 <= done <= total:
-            item_set(job, job.lock, stems[done - 1], stage="jsx")
-
-    t_jsx_start = _time.time()
-    try:
-        path, n = xml2ae.build_combined(jobs, combined_jp, emit=job.emit,
-                                        cancel=lambda: job["cancel"],
-                                        progress=_combined_progress,
-                                        comps_global=True,
-                                        comp_names_out=comp_names_out)
-    except xml2ae.Cancelled:
-        job.emit("⏹ Остановлено — рендер не запускался")
-        return
-    except (ReelsiError, SystemExit) as e:
-        # Падение общее, а не поклиповое (.jsx один на весь набор), поэтому метим failed
-        # КАЖДЫЙ ролик — с понятным текстом из umsg вместо str(e).
-        txt = sysexit_text(e)
-        job.emit("  ОШИБКА сборки: {err}", err=txt)
-        for stem in stems:
-            item_fail(job, job.lock, stem, txt, bucket="failed")
-        return
-    except ReelsiError: raise
-    except Exception as e:
-        job.emit("  ОШИБКА сборки: {err}", err=str(e))
-        for stem in stems:
-            item_fail(job, job.lock, stem, str(e), bucket="failed")
-        return
-    if job["cancel"]:
-        job.emit("⏹ Остановлено")
-        mark_stopped_waits(job)
-        return
-    if not comp_names_out:
-        job.emit("Ничего не собралось — рендер не запускался")
-        return
-    jsx_dur = _time.time() - t_jsx_start
-    job.emit("  -> {path}", path=combined_jp)
-    with job.lock:
-        job["stage_done"] = total_n
-        job["stage_total"] = total_n
-        job["pct"] = max(job.get("pct") or 0.0, p_jsx_end)
-        job["eta"] = None
-        job["eta_phase"] = None
-        job["eta_total"] = None
-    # 2) предполётная проверка — ОДИН раз по общему файлу (verify_jsx разбирает
-    # «один .jsx на всё» по таймлайнам). Непрошедший ролик отсеять нельзя: ошибки
-    # останавливают набор ЦЕЛИКОМ, и это сказано в логе прямо.
-    with job.lock:
-        job["cur"] = ""
-        job["stage_label"] = "проверка файлов"
-    for stem in stems:
-        item_set(job, job.lock, stem, stage="check")
-    rep = verify_jsx.verify(combined_jp)
-    errs = [str(e) for e in rep.errors]
-    if errs:
-        job.emit("Предполётная проверка НЕ пройдена — рендер не запущен:")
-        for e in errs:  # type: ignore[misc]  # variable e reused outside except block
-            job.emit("  ✗ {err}", err=e)  # type: ignore[misc]  # variable e reused outside except block
-        job.emit("Режим «Один на всё»: непрошедший предполёт ролик снимает ВЕСЬ набор — "
-              ".jsx один на всех роликов. Исправь файл или убери ролик из набора и запусти снова.")
-        for stem in stems:
-            item_fail(job, job.lock, stem, errs[0], bucket="failed")
-        return
-    job.emit("Проверка .jsx пройдена — файлов на диске хватает, запускаю AE")
-    # Кадры композиций — по таймлайнам общего файла (порядок таймлайнов = порядок
-    # набора; .mov ждём по ИМЕНИ КОМПОЗИЦИИ из comp_names_out)
-    raw = open(combined_jp, encoding="utf-8-sig").read()
-    blocks = verify_jsx.split_timelines(raw)
-    frames_per = [comp_frames(b) for b in blocks] if len(blocks) == total_n else [None] * total_n
-    good = []
-    for i, stem in enumerate(stems):
-        cn = comp_names_out[i] if i < len(comp_names_out) else stem
-        fr = frames_per[i] if i < len(frames_per) else None
-        good.append((stem, cn, combined_jp, fr))
-    # 3) мастер-скрипт из ОДНОГО общего файла. Мастер и .aep — в папку набора
-    # (где лежит Reelsi_all.jsx), в render_dir уезжает только готовое видео
-    batch_dir = od
-    aep_path = os.path.join(batch_dir, "reelsi_batch.aep")
+    aep_path = os.path.join(od, "reelsi_batch.aep")
     aep_mtime = os.path.getmtime(aep_path) if os.path.isfile(aep_path) else None
-
-    # 4) найти AE
     ae = find_ae()
     if not ae:
         job.emit("After Effects не найден (искал в «C:\\Program Files\\Adobe\\Adobe After Effects *»). "
-              "Проверь установку и запусти снова.")
+                 "Проверь установку и запусти снова.")
         with job.lock:
             job["failed"].append({"name": "AE", "reason": "After Effects не найден"})
         return
@@ -890,222 +1121,225 @@ def run_render_combined(job: RenderJob, batch: Sequence[dict[str, Any]], outdir:
     with job.lock:
         job["ae"] = aename
         job["out_dir"] = render_dir
-        job["stage_label"] = "сборка проекта"
-        job["stage_done"] = 0
-        job["stage_total"] = total_n  # прогресс по таймлайнам набора
-        job["pct"] = max(job.get("pct") or 0.0, p_jsx_end)
-        if has_stats:
-            job["eta"] = t_aep_base
-            job["eta_phase"] = t_aep_base
-            job["eta_total"] = t_aep_base + t_rnd_base
-            job["eta_preliminary"] = True
-        else:
-            job["eta"] = None
-            job["eta_phase"] = None
-            job["eta_total"] = None
-            job["eta_preliminary"] = False
-        job["cur"] = ""
     job.emit("AE: {name}", name=aename)
-
-    # Открытая копия AE перехватывает наш AfterFX -noui — стоп
-    if ae_running():
-        job.emit("After Effects ОТКРЫТ — прогон набора не начинаю. Закрой After Effects и "
-              "запусти рендер снова: иначе мастер уйдёт в открытую копию, перепишет её "
-              "проект и закроет её без вопроса о сохранении.")
-        for stem, _cn, _jp, _fr in good:
-            item_fail(job, job.lock, stem,
-                      "After Effects открыт — закрой его и запусти рендер снова",
+    cfg = _ae_build_cfg()
+    auto = cfg.strip().lower() == "auto"
+    # Потолок частей: «auto» — широкий, дальше решает аренда; число — жёсткий потолок.
+    ceiling = min(AE_BUILD_AUTO_CEIL if auto else resolve_ae_build_workers(total_n, cfg), total_n)
+    tag = job.tag
+    t_jsx_start = _time.time()
+    pool = ThreadPoolExecutor(max_workers=max(2, min(total_n, (os.cpu_count() or 4) // 4)),
+                              thread_name_prefix="reelsi-tl")
+    pending: dict[Any, int] = {}
+    for i, j in enumerate(jobs):
+        pending[pool.submit(_timeline_job, job, tag, i, j, total_n, stems[i], parts_dir)] = i
+    ready: list[dict[str, Any]] = []     # готовые ролики: исходник проверен, в часть ещё не ушли
+    tl: dict[int, dict[str, Any]] = {}   # результат сборки каждого ролика по индексу
+    parts_run: list[dict[str, Any]] = []
+    parts_ok: list[dict[str, Any]] = []
+    waiting: Any = None                  # аренда ae_build, ждущая допуска
+    part_seq = 0
+    jsx_done = 0
+    label_ae = False
+    t_build_end = t_jsx_start
+    finished = False
+    try:
+        while True:
+            if job["cancel"]:
+                break
+            # 1) Сборки таймлайнов: закончившийся ролик — в готовые или в failed.
+            for fut in [f for f in pending if f.done()]:
+                i = pending.pop(fut)
+                try:
+                    res = fut.result()
+                # Сбой одного таймлайна — это его результат, а не падение набора: ошибка уходит
+                # в res и строкой «ОШИБКА» в журнал, остальные ролики собираются дальше.
+                except Exception as e:
+                    res = {"i": i, "stem": stems[i], "error": str(e), "cancelled": False, "src": ""}
+                tl[i] = res
+                jsx_done += 1
+                with job.lock:
+                    job["stage_done"] = jsx_done
+                    frac = (jsx_done / float(total_n)) * p_jsx_end
+                    job["pct"] = max(job.get("pct") or 0.0, min(p_jsx_end, frac))
+                if res.get("cancelled") and job["cancel"]:
+                    continue                     # «Стоп» — обработает общий выход
+                if res.get("error") or res.get("cancelled"):
+                    txt = res.get("error") or "сборка таймлайна снята"
+                    job.emit("  ОШИБКА {stem}: {err}", stem=res["stem"], err=txt)
+                    item_fail(job, job.lock, res["stem"], txt, bucket="failed")
+                else:
+                    item_set(job, job.lock, res["stem"], stage="wait")
+                    ready.append(res)
+            if not pending and not label_ae:
+                # Таймлайны собраны: дальше — этап «сборка проекта» (частями AE).
+                label_ae = True
+                t_build_end = _time.time()
+                with job.lock:
+                    job["stage_label"] = "сборка проекта"
+                    job["stage_done"] = 0
+                    job["stage_total"] = total_n
+                    job["cur"] = ""
+                    if has_stats:
+                        job["eta"] = t_aep_base
+                        job["eta_phase"] = t_aep_base
+                        job["eta_total"] = t_aep_base + t_rnd_base
+                        job["eta_preliminary"] = True
+                    else:
+                        job["eta"] = None
+                        job["eta_phase"] = None
+                        job["eta_total"] = None
+                        job["eta_preliminary"] = False
+                ok_n = sum(1 for r in tl.values() if r.get("src"))
+                job.emit("Сборка таймлайнов окончена: годных {ok} из {n}", ok=ok_n, n=total_n)
+            # 2) Части: тик слежения; закончившаяся — в удачные или в failed.
+            now = _time.time()
+            for part in list(parts_run):
+                poll_part(job, part, {}, now)
+                part["lease"].poll()                 # «я жив» для сервиса на каждом такте
+                if part.get("proc") is None or part["proc"].poll() is not None:
+                    parts_run.remove(part)
+                    if _finish_ae_part(job, part):
+                        parts_ok.append(part)
+                    _lease_drop(job, part["lease"])
+                    _sync_procs(job, parts_run)
+            if label_ae:
+                built_n = (sum(min(p["timelines"]["built"], len(p["clips"])) for p in parts_run)
+                           + sum(len(p["clips"]) for p in parts_ok))
+                with job.lock:
+                    job["stage_done"] = built_n
+                    pct_calc = p_jsx_end + (built_n / float(total_n)) * (p_aep_end - p_jsx_end)
+                    job["pct"] = max(job.get("pct") or 0.0, min(p_aep_end, pct_calc))
+            # 3) Аренда ae_build: допущена — берём пачку готовых; снята — заводим заново.
+            if waiting is not None:
+                st = waiting.poll()
+                if st == "granted":
+                    lease, waiting = waiting, None
+                    if lease.offline and auto:
+                        # Сервиса нет — учёта нет: потолок по памяти, как до конвейера.
+                        ceiling = min(resolve_ae_build_workers(total_n, "auto"), total_n)
+                    if ready:
+                        remaining = len(ready) + len(pending)
+                        k = min(len(ready), max(1, math.ceil(remaining / float(ceiling))))
+                        take = sorted(ready[:k], key=lambda r: r["i"])
+                        del ready[:k]
+                        clips = [(r["i"], r["stem"], r["comp"], r["src"], r["frames"]) for r in take]
+                        started = _start_ae_part(job, afx, parts_dir, part_seq, clips, lease,
+                                                 parts_run)
+                        part_seq += 1
+                        if started is None:
+                            _lease_drop(job, lease)
+                        else:
+                            parts_run.append(started)
+                            _sync_procs(job, parts_run)
+                    else:
+                        _lease_drop(job, lease)
+                elif st in ("cancelled", "closed"):
+                    _lease_drop(job, waiting)
+                    waiting = None
+            # 4) Новая аренда: есть готовые, частей меньше потолка, ждущей аренды нет.
+            if waiting is None and ready and len(parts_run) < ceiling:
+                remaining = len(ready) + len(pending)
+                units = min(len(ready), max(1, math.ceil(remaining / float(ceiling))))
+                waiting = model_service.Lease("ae_build", job=tag, units=float(units)).open()
+                with job.lock:
+                    job.leases.append(waiting)
+            # 5) Конец: все ролики либо в частях, либо упали; ни одной части и аренды не идёт.
+            if not pending and not ready and waiting is None and not parts_run:
+                finished = True
+                break
+            _time.sleep(PIPELINE_TICK_S)
+    finally:
+        if not finished:
+            _abort_pipeline(job, tag, parts_run)
+        pool.shutdown(wait=True, cancel_futures=True)
+    if job["cancel"]:
+        _stop_tail(job, parts_dir)
+        return
+    # Файл для человека: все удачные исходники по порядку роликов (как раньше).
+    ok_tl = [tl[i] for i in sorted(tl) if tl[i].get("src")]
+    if not ok_tl:
+        # Ни один ролик не собрался — пустой общий .jsx не пишем: он ввёл бы в заблуждение.
+        job.emit("Ничего не собралось — рендер не запускался")
+        return
+    texts = []
+    for r in ok_tl:
+        with open(r["src"], encoding="utf-8-sig") as fh:
+            texts.append(fh.read())
+    atomic_text_write(combined_jp, TIMELINE_SEP.join(texts), encoding="utf-8-sig")
+    job.emit("  -> {path}", path=combined_jp)
+    jsx_dur = t_build_end - t_jsx_start
+    if not parts_ok:
+        job.emit("Ни одна часть проекта не собралась — рендер остановлен.")
+        return
+    # Порядок: части — по первому ролику, композиции — по порядку роликов набора.
+    parts_ok.sort(key=lambda p: min(c[0] for c in p["clips"]))
+    good_all = sorted((c for p in parts_ok for c in p["clips"]), key=lambda c: c[0])
+    good = [(c[1], c[2], c[3], c[4]) for c in good_all]
+    # Слияние удачных частей — существующий мастер слияния.
+    from core.xml2ae.build import _write_merge_master
+    job.emit("--- слияние частей проекта ({n} частей) ---", n=len(parts_ok))
+    merge_jsx = os.path.join(od, "render_merge.jsx")
+    merge_aelog = os.path.join(od, "reelsi_batch.merge.aelog.txt")
+    remove_stale_aelog(merge_aelog)
+    _write_merge_master(merge_jsx, aep_path, merge_aelog, [p["aep_path"] for p in parts_ok],
+                        [g[1] for g in good], render_dir)
+    merge_rc = run_proc_merge(job, afx, merge_jsx, merge_aelog, aep_path)
+    if job["cancel"]:
+        _stop_tail(job, parts_dir)
+        return
+    if merge_rc != 0 or not aep_updated_by_run(aep_path, aep_mtime):
+        if os.path.isfile(aep_path) and not aep_updated_by_run(aep_path, aep_mtime):
+            job.emit("  {path} остался от прошлого прогона — слияние не пересохранило проект "
+                     "этим прогоном (см. reelsi_batch.merge.aelog.txt).", path=aep_path)
+        job.emit("  НЕТ {path} — слияние завершилось с ошибкой (rc={rc}). Рендер пропущен.",
+                 path=aep_path, rc=merge_rc)
+        for c in good_all:
+            item_fail(job, job.lock, c[1],
+                      "слияние проектов не выполнилось (см. reelsi_batch.merge.aelog.txt)",
                       bucket="failed")
         return
-
-    workers = resolve_ae_build_workers(len(good))
-
-    if workers <= 1:
-        # 5) один AfterFX -noui -r мастера -> один .aep (N=1)
-        master_path = os.path.join(batch_dir, "render_master.jsx")
-        from core.xml2ae.build import _write_master
-        _write_master([combined_jp], master_path, aep_path, render_dir)
-        job.emit("Мастер-скрипт: {path} ({n} роликов)", path=master_path, n=total_n)
-        master_call, why = jsx_call_path(master_path)
-        if why:
-            job.emit("  короткое имя для {name} не вышло (том без 8.3-имён) — выполняю копию {alt_name}",
-                  name=os.path.basename(master_path), alt_name=os.path.basename(master_call))
-        job.emit("--- сборка общего проекта (AfterFX -noui, мастер) ---")
-        aelog = re.sub(r"\.aep$", ".aelog.txt", aep_path)
-        rm_err = remove_stale_aelog(aelog)
-        if rm_err:
-            job.emit("не удалить старый журнал {log}: {err} — файл занят? Прогон остановлен.",
-                  log=aelog, err=rm_err)
-            for stem, _cn, _jp, _fr in good:
-                item_fail(job, job.lock, stem,
-                          "не удалить старый .aelog.txt (файл занят?)", bucket="failed")
-            return
-        for i, (stem, _cn, _jp, _fr) in enumerate(good):
-            item_set(job, job.lock, stem, stage="aep" if i == 0 else "wait")
-        with job.lock:
-            job["cur"] = good[0][0] if good else ""
-        t_aep_start = _time.time()
-        rc = run_proc_master(job, afx, "-noui", "-r", master_call,
-                              good=good, render_dir=render_dir, aelog_path=aelog,
-                              p_jsx_end=p_jsx_end, p_aep_end=p_aep_end,
-                              t_aep_base=t_aep_base, t_render_base=t_rnd_base,
-                              has_stats=has_stats, whole_file=True)
-        aep_dur = _time.time() - t_aep_start
-        if job["cancel"]:
-            return
-        if not os.path.isfile(aelog):
-            if aep_dur < AE_FAST_EXIT_SEC:
-                job.emit("AfterFX вышел мгновенно (за {sec:.1f} с) — обычно это значит, что "
-                      "мастер-скрипт ушёл в УЖЕ ОТКРЫТУЮ копию After Effects, а не поднял "
-                      "свой экземпляр.", sec=aep_dur)
-            job.emit("  НЕТ {log} — AE не выполнил мастер-скрипт. Проверь путь: пробел в имени рвёт "
-                  "аргумент -r, и скрипт не запускается вовсе. Рендер пропущен.", log=aelog)
-            for stem, _cn, _jp, _fr in good:
-                item_fail(job, job.lock, stem,
-                          "AE не выполнил мастер-скрипт (.aelog.txt не появился)", bucket="failed")
-            return
-        with open(aelog, encoding="utf-8-sig", errors="replace") as fh:
-            for line in fh:
-                line = line.rstrip("\r\n")
-                if line:
-                    job.emit("  [aelog] " + line)
-        if rc != 0:
-            job.emit("  AfterFX завершился с кодом {code} — смотри вывод выше", code=rc)
-        if not aep_updated_by_run(aep_path, aep_mtime):
-            if os.path.isfile(aep_path):
-                job.emit("  {path} остался от прошлого прогона — мастер не пересохранил проект "
-                      "этим прогоном (см. строки [aelog] выше).", path=aep_path)
-            job.emit("  НЕТ {path} — мастер шёл, но споткнулся (см. строки [aelog] выше). "
-                  "Рендер пропущен.", path=aep_path)
-            for stem, _cn, _jp, _fr in good:
-                item_fail(job, job.lock, stem,
-                          "AfterFX не сохранил .aep (смотри .aelog.txt)", bucket="failed")
-            return
-    else:
-        # N>1: параллельная сборка по частям и слияние
-        from core.xml2ae.build import _write_part_master, _write_merge_master
-        parts_dir = os.path.join(batch_dir, "_parts")
-        os.makedirs(parts_dir, exist_ok=True)
-        durations = [float(fr) if fr else 100.0 for stem, cn, jp, fr in good]
-        groups = partition_clips(durations, workers)
-        job.emit("--- параллельная сборка проекта ({n} процессов AfterFX, {c} роликов) ---",
-                 n=len(groups), c=len(good))
-        parts_info: list[dict[str, Any]] = []
-        for k, grp in enumerate(groups):
-            part_master = os.path.join(parts_dir, f"render_master.part{k}.jsx")
-            part_aep = os.path.join(parts_dir, f"reelsi_batch.part{k}.aep")
-            part_aelog = os.path.join(parts_dir, f"reelsi_batch.part{k}.aelog.txt")
-            remove_stale_aelog(part_aelog)
-            _write_part_master(combined_jp, part_master, part_aep, part_aelog, grp)
-            master_call, why = jsx_call_path(part_master)
-            part_mtime = os.path.getmtime(part_aep) if os.path.isfile(part_aep) else None
-            parts_info.append({
-                "k": k,
-                "master_path": part_master,
-                "master_call": master_call,
-                "aep_path": part_aep,
-                "aelog_path": part_aelog,
-                "aep_mtime": part_mtime,
-                "indices": grp,
-                "clips": [good[i] for i in grp],
-            })
-            for i_idx, c_idx in enumerate(grp):
-                stem = good[c_idx][0]
-                item_set(job, job.lock, stem, stage="aep" if i_idx == 0 else "wait")
-        if good:
-            with job.lock:
-                job["cur"] = good[0][0]
-        t_aep_start = _time.time()
-        rcs = run_proc_parts(job, afx, parts_info, good=good, render_dir=render_dir,
-                             p_jsx_end=p_jsx_end, p_aep_end=p_aep_end,
-                             t_aep_base=t_aep_base, t_render_base=t_rnd_base,
-                             has_stats=has_stats)
-        aep_dur = _time.time() - t_aep_start
-        if job["cancel"]:
-            return
-
-        successful_parts: list[dict[str, Any]] = []
-        for part, rc in zip(parts_info, rcs):
-            k = part["k"]
-            part_aep = part["aep_path"]
-            part_aelog = part["aelog_path"]
-            part_ok = (rc == 0 and os.path.isfile(part_aelog) and
-                       aep_updated_by_run(part_aep, part["aep_mtime"]))
-            if part_ok:
-                successful_parts.append(part)
-                job.emit("  часть {k} готова ({n} роликов)", k=k, n=len(part["clips"]))
-            else:
-                job.emit("  ⚠ часть {k} не собралась (rc={rc}, aep={aep})",
-                         k=k, rc=rc, aep=os.path.isfile(part_aep))
-                for stem, _cn, _jp, _fr in part["clips"]:
-                    item_fail(job, job.lock, stem,
-                              f"часть {k} не собралась (AfterFX rc={rc})", bucket="failed")
-
-        if not successful_parts:
-            job.emit("Ни одна часть проекта не собралась — рендер остановлен.")
-            return
-
-        # Слияние готовых частей
-        job.emit("--- слияние частей проекта ({n} частей) ---", n=len(successful_parts))
-        merge_jsx = os.path.join(batch_dir, "render_merge.jsx")
-        merge_aelog = os.path.join(batch_dir, "reelsi_batch.merge.aelog.txt")
-        remove_stale_aelog(merge_aelog)
-        successful_part_aeps = [p["aep_path"] for p in successful_parts]
-        successful_good = [clip for p in successful_parts for clip in p["clips"]]
-        successful_comp_names = [cn for _s, cn, _j, _fr in successful_good]
-        _write_merge_master(merge_jsx, aep_path, merge_aelog, successful_part_aeps,
-                            successful_comp_names, render_dir)
-        merge_rc = run_proc_merge(job, afx, merge_jsx, merge_aelog, aep_path)
-        if job["cancel"]:
-            return
-        if merge_rc != 0 or not aep_updated_by_run(aep_path, aep_mtime):
-            if os.path.isfile(aep_path) and not aep_updated_by_run(aep_path, aep_mtime):
-                job.emit("  {path} остался от прошлого прогона — слияние не пересохранило проект "
-                         "этим прогоном (см. reelsi_batch.merge.aelog.txt).", path=aep_path)
-            job.emit("  НЕТ {path} — слияние завершилось с ошибкой (rc={rc}). Рендер пропущен.",
-                     path=aep_path, rc=merge_rc)
-            for stem, _cn, _jp, _fr in successful_good:
-                item_fail(job, job.lock, stem,
-                          "слияние проектов не выполнилось (см. reelsi_batch.merge.aelog.txt)",
-                          bucket="failed")
-            return
-
-        # Удачная сборка и слияние: чистим временную папку _parts/
-        try:
-            shutil.rmtree(parts_dir, ignore_errors=True)
-        except Exception:
-            pass  # временная папка _parts — сбой очистки не блокирует рендер
-        good = successful_good
-    # 6) один aerender -project: рендерит всю очередь; по мере Finished composition —
-    #    соответствующий элемент в done по ИМЕНИ КОМПОЗИЦИИ
+    shutil.rmtree(parts_dir, ignore_errors=True)
+    aep_dur = _time.time() - t_build_end
+    # aerender — под арендой ae_render: сервис выдаст её, когда рендер влезет в память.
     with job.lock:
-        job["cur"] = ""
-        job["stage_label"] = "рендер"
-        job["stage_done"] = 0
-        job["stage_total"] = len(good)
-        job["pct"] = max(job.get("pct") or 0.0, p_aep_end)
         for it in job.get("items", []):
             if it.get("stage") != "error":
                 it["stage"] = "wait"
-    job.emit("--- рендер набора (aerender -project), композиций: {n} ---", n=len(good))
-    aep_call, aep_why = aep_call_path(aep_path)
-    if aep_why:
-        job.emit("  короткое имя для {name} не вышло (том без 8.3-имён) — рендерю копию {alt_name}",
-              name=os.path.basename(aep_path), alt_name=os.path.basename(aep_call))
-    t_rnd_start = _time.time()
-    rc = run_proc_batch(job, aer, aep_call, [(s, cn, fr) for s, cn, _j, fr in good], render_dir,
-                         p_aep_end=p_aep_end, t_render_base=t_rnd_base, has_stats=has_stats)
-    render_dur = _time.time() - t_rnd_start
+        job["cur"] = ""
+    lease = _lease_acquire(job, "ae_render", float(len(good)), on_wait=_wait_note(job, "рендер"))
+    if lease is None:
+        _stop_tail(job, parts_dir)
+        return
+    try:
+        with job.lock:
+            job["stage_label"] = "рендер"
+            job["stage_done"] = 0
+            job["stage_total"] = len(good)
+            job["pct"] = max(job.get("pct") or 0.0, p_aep_end)
+        job.emit("--- рендер набора (aerender -project), композиций: {n} ---", n=len(good))
+        aep_call, aep_why = aep_call_path(aep_path)
+        if aep_why:
+            job.emit("  короткое имя для {name} не вышло (том без 8.3-имён) — рендерю копию {alt_name}",
+                     name=os.path.basename(aep_path), alt_name=os.path.basename(aep_call))
+        t_rnd_start = _time.time()
+        # Код aerender не нужен: успех каждой композиции — по файлу .mov (rendered_ok), ниже.
+        run_proc_batch(job, aer, aep_call, [(s, cn, fr) for s, cn, _j, fr in good], render_dir,
+                       p_aep_end=p_aep_end, t_render_base=t_rnd_base, has_stats=has_stats)
+        render_dur = _time.time() - t_rnd_start
+    finally:
+        _lease_drop(job, lease)
     if aep_why:
         try:
             os.remove(aep_call)
         except OSError:
             pass  # служебную копию .aep уже убрали
     if job["cancel"]:
-        mark_stopped_waits(job)
+        _stop_tail(job, parts_dir)
         return
     if job["result"] and not job["failed"]:
         save_render_stats(len(good), jsx_dur, aep_dur, render_dur)
+
 
 def get_free_ram_gb() -> float:
     """Свободная оперативная память машины в гигабайтах."""
@@ -1166,180 +1400,58 @@ def resolve_ae_build_workers(n_clips: int, cfg_val: Any = None) -> int:
         return 1
 
 
-def partition_clips(durations: Sequence[float], n_groups: int) -> list[list[int]]:
-    """Разбить клипы на n_groups групп с выравниванием по длительности (LPT greedy).
+def start_part(job: RenderJob, afx: str, part: dict[str, Any]) -> None:
+    """Запустить AfterFX -m -noui -r для одной части; поля proc/q/watch/seen/timelines — в part.
 
-    Клипы с наибольшей длительностью назначаются в группу с наименьшей текущей суммой.
-    Возвращает список групп, где каждая группа содержит отсортированные 0-based индексы клипов.
+    Состояние процесса кладём в сам словарь части, а не в локальные переменные: слежение
+    (poll_part) читает его по частям, и так одну часть можно вести отдельно от остальных.
     """
-    if n_groups <= 1 or not durations:
-        return [list(range(len(durations)))]
-    n_groups = min(n_groups, len(durations))
-    sorted_indices = sorted(range(len(durations)), key=lambda i: durations[i], reverse=True)
-    groups: list[list[int]] = [[] for _ in range(n_groups)]
-    loads: list[float] = [0.0] * n_groups
-    for idx in sorted_indices:
-        min_g = min(range(n_groups), key=lambda g: loads[g])
-        groups[min_g].append(idx)
-        loads[min_g] += float(durations[idx])
-    for g in groups:
-        g.sort()
-    return groups
+    p = spawn_piped(job, [afx, "-m", "-noui", "-r", part["master_call"]])
+    part["proc"] = p
+    part["q"] = pump_stdout(p) if p else None
+    part["watch"] = StallWatch(job, p, "afx") if p else None
+    part["seen"] = set()
+    part["timelines"] = {"stems": [c[1] for c in part["clips"]], "built": 0}
 
 
-def run_proc_parts(job: RenderJob, afx: str, parts_info: list[dict[str, Any]],
-                   good: Sequence[Any], render_dir: str,
-                   p_jsx_end: float = PHASE_JSX_END, p_aep_end: float = PHASE_AEP_END,
-                   t_aep_base: float = DEFAULT_AEP_SEC, t_render_base: float = DEFAULT_RENDER_SEC,
-                   has_stats: bool = False) -> list[int]:
-    """Параллельный запуск N процессов AfterFX -m -noui -r <part.jsx>.
+def poll_part(job: RenderJob, part: dict[str, Any], by_jsx: dict[str, str], now: float) -> int:
+    """Один такт слежения за частью: журнал мастера, stdout, сторож. Вернуть число НОВЫХ собранных таймлайнов.
 
-    Adobe After Effects Command-Line Reference:
-    Флаг -m ("Allows multiple instances of After Effects to run at the same time")
-    запускает отдельный процесс AfterFX для каждой части набора.
-    При этом проверка ae_running() остаётся в силе ДО старта воркеров:
-    если пользователь уже работает в интерактивном After Effects с окном,
-    запуск AfterFX может вмешаться в открытый сеанс или переписать несохранённый проект.
+    Порядок прежний: журнал → stdout → сторож. touch сбрасывает таймер простоя сторожа,
+    поэтому и новая строка журнала, и строка stdout считаются признаком жизни процесса.
     """
-    by_jsx: dict[str, str] = {}
-    for stem, _cn, jp, _fr in good:
-        by_jsx[os.path.abspath(jp).replace("\\", "/")] = stem
+    p = part.get("proc")
+    if not p:
+        return 0
+    q = part.get("q")
+    watch = part.get("watch")
+    seen = part["seen"]
+    timelines = part["timelines"]
+    aelog = part["aelog_path"]
 
-    for part in parts_info:
-        p = spawn_piped(job, [afx, "-m", "-noui", "-r", part["master_call"]])
-        part["proc"] = p
-        part["q"] = pump_stdout(p) if p else None
-        part["watch"] = StallWatch(job, p, "afx") if p else None
-        part["seen"] = set()
-        part["timelines"] = {"stems": [stem for stem, _cn, _jp, _fr in part["clips"]], "built": 0}
+    seen_n = len(seen)
+    new_n = tail_master_log(job, aelog, seen, by_jsx, timelines=timelines)
+    if len(seen) != seen_n or new_n:
+        if watch:
+            watch.touch(now)
 
-    with job.lock:
-        job.procs = [part["proc"] for part in parts_info if part.get("proc")]
-        job["stage_label"] = "сборка проекта"
-        job["stage_done"] = 0
-        job["stage_total"] = len(good)
-        job["pct"] = max(job.get("pct") or 0.0, p_jsx_end)
-        if has_stats:
-            job["eta"] = t_aep_base
-            job["eta_phase"] = t_aep_base
-            job["eta_total"] = t_aep_base + t_render_base
-            job["eta_preliminary"] = True
-        else:
-            job["eta"] = None
-            job["eta_phase"] = None
-            job["eta_total"] = None
-            job["eta_preliminary"] = False
-
-    t_build_start = _time.time()
-    last_clip_time = t_build_start
-    clip_durations: list[float] = []
-    built_n = 0
-    built_times: list[tuple[float, int]] = []
-    default_per = (t_aep_base / len(good)) if len(good) > 0 else DEFAULT_AEP_SEC
-
-    try:
+    if q:
         while True:
-            alive = [part for part in parts_info if part.get("proc") and part["proc"].poll() is None]
-            if not alive:
+            try:
+                line = q.get_nowait()
+            except queue.Empty:
                 break
-            now = _time.time()
-            total_new = 0
-            for part in parts_info:
-                p = part.get("proc")
-                if not p:
-                    continue
-                q = part.get("q")
-                watch = part.get("watch")
-                seen = part["seen"]
-                timelines = part["timelines"]
-                aelog = part["aelog_path"]
-
-                seen_n = len(seen)
-                new_n = tail_master_log(job, aelog, seen, by_jsx, timelines=timelines)
-                if len(seen) != seen_n or new_n:
-                    if watch:
-                        watch.touch(now)
-                if new_n:
-                    total_new += new_n
-
-                if q:
-                    while True:
-                        try:
-                            line = q.get_nowait()
-                        except queue.Empty:
-                            break
-                        if line is None:
-                            break
-                        line = line.rstrip("\r\n")
-                        if line.strip():
-                            if watch:
-                                watch.touch(now)
-                            job.emit(line)
-
-                if watch and watch.check(now):
-                    pass
-
-            if job["cancel"]:
-                for part in parts_info:
-                    if part.get("proc"):
-                        kill_proc(part["proc"])
+            if line is None:
                 break
+            line = line.rstrip("\r\n")
+            if line.strip():
+                if watch:
+                    watch.touch(now)
+                job.emit(line)
 
-            if total_new:
-                built_n += total_new
-                clip_dur = (now - last_clip_time) / float(total_new)
-                for _ in range(total_new):
-                    clip_durations.append(max(0.1, clip_dur))
-                last_clip_time = now
-                built_times.append((now - t_build_start, built_n))
-
-                weights = predict_aep_times(clip_durations, len(good), default_per_clip=default_per)
-                sum_done = sum(weights[:built_n])
-                sum_tot = sum(weights)
-                aep_frac = min(1.0, sum_done / sum_tot) if sum_tot > 0 else (built_n / float(len(good)))
-                pct_calc = p_jsx_end + aep_frac * (p_aep_end - p_jsx_end)
-
-                with job.lock:
-                    job["stage_done"] = built_n
-                    job["pct"] = max(job.get("pct") or 0.0, min(p_aep_end, pct_calc))
-                    if built_n < len(good):
-                        rem_phase = sum(weights[built_n:])
-                        rem_total = rem_phase + t_render_base
-                        if (now - t_build_start) >= 15.0 and len(built_times) >= 2:
-                            job["eta"] = rem_phase
-                            job["eta_phase"] = rem_phase
-                            job["eta_total"] = rem_total
-                            job["eta_preliminary"] = False
-                            job["stage_label"] = "сборка проекта"
-                        elif has_stats:
-                            job["eta"] = rem_phase
-                            job["eta_phase"] = rem_phase
-                            job["eta_total"] = rem_total
-                            job["eta_preliminary"] = True
-                            job["stage_label"] = "сборка проекта"
-                        else:
-                            job["eta"] = None
-                            job["eta_phase"] = None
-                            job["eta_total"] = None
-                            job["eta_preliminary"] = False
-            _time.sleep(0.5)
-
-        for part in parts_info:
-            tail_master_log(job, part["aelog_path"], part["seen"], by_jsx, timelines=part["timelines"])
-    finally:
-        rcs = []
-        for part in parts_info:
-            p = part.get("proc")
-            if p:
-                rc = p.wait()
-                rcs.append(rc)
-                if part.get("q"):
-                    drain_emit(job, part["q"])
-            else:
-                rcs.append(-1)
-        with job.lock:
-            job.procs = []
-    return rcs
+    if watch:
+        watch.check(now)
+    return new_n
 
 
 def run_proc_merge(job: RenderJob, afx: str, merge_jsx: str, merge_aelog: str, aep_path: str) -> int:
@@ -1399,144 +1511,6 @@ def run_proc_merge(job: RenderJob, afx: str, merge_jsx: str, merge_aelog: str, a
         rc = p.wait()
         drain_emit(job, q)
         release_proc(job, p)
-    return rc
-
-
-def run_proc_master(job: RenderJob, afx: str, *args: Any, good: Sequence[Any], render_dir: str, aelog_path: str,
-                     p_jsx_end: float = PHASE_JSX_END, p_aep_end: float = PHASE_AEP_END,
-                     t_aep_base: float = DEFAULT_AEP_SEC, t_render_base: float = DEFAULT_RENDER_SEC,
-                     has_stats: bool = False, whole_file: bool = False) -> int:
-    """AfterFX -noui -r мастера с ЖИВЫМ прогрессом и нелинейной оценкой. ExtendScript буферизует
-    файл-лог до close(), поэтому мастер после КАЖДОГО ролика закрывает лог и открывает
-    заново на дозапись — строки evalFile ok: появляются на диске сразу. Здесь читаем
-    лог в цикле ожидания процесса и по каждой новой строке переводим ролик из aep в
-    готовность к рендеру (stage=check — до предполёта уже пройден; ставим render позже)
-    и пишем строку в общий лог интерфейса. evalFile ОШИБКА: — item_fail ролику.
-    item_done остаётся один и только про рендер — второго источника «готово» нет.
-    whole_file — мастер выполняет ОДИН .jsx на ВЕСЬ набор («Один на всё»):
-    прогресс сборки отслеживается по строкам «таймлайн ok:» в журнале мастера (k-я строка —
-    k-й ролик по порядку набора), stage_total = len(good), собранные ролики получают stage=built."""
-    p = spawn_piped(job, [afx] + list(args))
-    if p is None:
-        return -1
-    with job.lock:
-        job.set_proc(p)
-        job["stage_label"] = "сборка проекта"
-        job["stage_done"] = 0
-        job["stage_total"] = len(good)
-        job["pct"] = max(job.get("pct") or 0.0, p_jsx_end)
-        if has_stats:
-            job["eta"] = t_aep_base
-            job["eta_phase"] = t_aep_base
-            job["eta_total"] = t_aep_base + t_render_base
-            job["eta_preliminary"] = True
-        else:
-            job["eta"] = None
-            job["eta_phase"] = None
-            job["eta_total"] = None
-            job["eta_preliminary"] = False
-    if job["cancel"]:
-        kill_proc(p)
-    # стем -> имя композиции и путь к его .jsx (для лога)
-    by_jsx = {}
-    for stem, _cn, jp, _fr in good:
-        by_jsx[os.path.abspath(jp).replace("\\", "/")] = stem
-    aelog = aelog_path
-    timelines = {"stems": [stem for stem, _cn, _jp, _fr in good], "built": 0} if whole_file else None
-    seen: set[str] = set()
-    t_build_start = _time.time()
-    last_clip_time = t_build_start
-    clip_durations = []
-    built_n = 0              # сколько роликов мастер уже собрал (evalFile ok)
-    built_times = []         # (сек от старта, built_n) — для скользящей скорости сборки
-    default_per = (t_aep_base / len(good)) if len(good) > 0 else DEFAULT_AEP_SEC
-    # Сторож простоя: мастер жив и молчит — предупреждение на
-    # AE_STALL_WARN_SEC, снятие на AE_STALL_KILL_SEC. Отсчёт — от последней НОВОЙ
-    # строки .aelog.txt, а не от старта: тяжёлый ролик собирается минутами.
-    # Построчное чтение stdout в фон: AfterFX -noui пишет ошибки в stdout,
-    # переполняя буфер трубы и блокируя процесс в WriteFile при отсутствии чтения.
-    q = pump_stdout(p)
-    watch = StallWatch(job, p, "afx")
-    try:
-        while True:
-            if p.poll() is not None:
-                break
-            now = _time.time()
-            seen_n = len(seen)
-            new_n = tail_master_log(job, aelog, seen, by_jsx, timelines=timelines)
-            if len(seen) != seen_n or new_n:
-                watch.touch(now)          # любая новая строка лога — процесс жив
-            while True:
-                try:
-                    line = q.get_nowait()
-                except queue.Empty:
-                    break
-                if line is None:
-                    break
-                line = line.rstrip("\r\n")
-                if line.strip():
-                    watch.touch(now)
-                    job.emit(line)
-            if new_n:
-                built_n += new_n
-                clip_dur = (now - last_clip_time) / float(new_n)
-                for _ in range(new_n):
-                    clip_durations.append(max(0.1, clip_dur))
-                last_clip_time = now
-                built_times.append((now - t_build_start, built_n))
-
-                weights = predict_aep_times(clip_durations, len(good), default_per_clip=default_per)
-                sum_done = sum(weights[:built_n])
-                sum_tot = sum(weights)
-                aep_frac = min(1.0, sum_done / sum_tot) if sum_tot > 0 else (built_n / float(len(good)))
-                pct_calc = p_jsx_end + aep_frac * (p_aep_end - p_jsx_end)
-
-                with job.lock:
-                    job["stage_done"] = built_n
-                    job["pct"] = max(job.get("pct") or 0.0, min(p_aep_end, pct_calc))
-                    if built_n < len(good):
-                        rem_phase = sum(weights[built_n:])
-                        rem_total = rem_phase + t_render_base
-                        if (now - t_build_start) >= 15.0 and len(built_times) >= 2:
-                            job["eta"] = rem_phase
-                            job["eta_phase"] = rem_phase
-                            job["eta_total"] = rem_total
-                            job["eta_preliminary"] = False
-                            job["stage_label"] = "сборка проекта"
-                        elif has_stats:
-                            job["eta"] = rem_phase
-                            job["eta_phase"] = rem_phase
-                            job["eta_total"] = rem_total
-                            job["eta_preliminary"] = True
-                            job["stage_label"] = "сборка проекта"
-                        else:
-                            job["eta"] = None
-                            job["eta_phase"] = None
-                            job["eta_total"] = None
-                            job["eta_preliminary"] = False
-            # Сторож простоя: молчание дольше AE_STALL_KILL_SEC — снять процесс и
-            # завершить прогон честной ошибкой, а не висеть вечно.
-            if watch.check(now):
-                break
-            _time.sleep(0.5)
-        tail_master_log(job, aelog, seen, by_jsx, timelines=timelines)
-    finally:
-        rc = p.wait()
-        drain_emit(job, q)
-        release_proc(job, p)
-    with job.lock:
-        job["cur"] = ""
-        job["eta"] = None      # сборка кончилась — оценку гасим
-        job["eta_phase"] = None
-        job["eta_total"] = None
-        job["stage_done"] = len(good)
-        job["pct"] = max(job.get("pct") or 0.0, p_aep_end)
-    # ролики, до которых мастер не дошёл (evalFile не случился) — item_fail
-    fail_reason = ("мастер не выполнил evalFile этого ролика" if not watch.stalled else
-                   "After Effects не отвечает %d минут — прогон снят" % (AE_STALL_KILL_SEC // 60))
-    for stem, _cn, jp, _fr in good:
-        if os.path.abspath(jp).replace("\\", "/") not in seen:
-            item_fail(job, job.lock, stem, fail_reason, bucket="failed")
     return rc
 
 
@@ -1889,7 +1863,26 @@ def run_render_builtin(job: RenderJob, norm: Sequence[dict[str, Any]], outdir: s
     `host` — адрес запущенного сервера (его берёт `request.host` в api/render.py):
     план сцены, тело сборки и прокси живут там, а зашивать адрес нельзя — у
     изолированного профиля и у копии на другом порту он свой.
+
+    Весь рендер идёт под арендой `web_render` (SV6b): кадры снимает Chrome, кодирует ffmpeg,
+    и это та же внешняя нагрузка, что aerender. Без аренды сервис моделей не знал бы о ней и
+    отдавал бы видеопамять своим счётам. Ждём допуска здесь же; «Стоп» в ожидании — не стартуем.
     """
+    lease = _lease_acquire(job, "web_render", float(len(norm)),
+                           on_wait=_wait_note(job, "рендер без AE"))
+    if lease is None:
+        job.emit("⏹ Остановлено")
+        mark_stopped_waits(job)
+        return
+    try:
+        _render_builtin_clips(job, norm, outdir, render_dir, host)
+    finally:
+        _lease_drop(job, lease)
+
+
+def _render_builtin_clips(job: RenderJob, norm: Sequence[dict[str, Any]], outdir: str | None,
+                          render_dir: str, host: str = "") -> None:
+    """Тело встроенного рендера по клипам: вызывается только под арендой `web_render`."""
     from core import encoders, webrender
     from core.gpulock import codec_gpu_lock
     total_n = len(norm)
@@ -1942,7 +1935,7 @@ def run_render_builtin(job: RenderJob, norm: Sequence[dict[str, Any]], outdir: s
                     on_child=_child_registrar(job))
         except ReelsiError:
             raise
-        except (SystemExit,) as e:
+        except SystemExit as e:
             txt = sysexit_text(e)
             job.emit("  ОШИБКА рендера: {err}", err=txt)
             item_fail(job, job.lock, stem, txt, bucket="failed")
@@ -2078,84 +2071,64 @@ def prepare_render_task(engine: str = "", render_dir: str = "", outdir: str = ""
                       host=host, title=_ENGINE_TITLES[eng])
 
 
-def model_service_shutdown(job: RenderJob) -> None:
-    """Выгрузить сервис моделей ПЕРЕД рендером: модели ему не нужны, VRAM нужна ему.
-
-    Рендер — единственный тяжёлый участок, которому сервис не помогает ничем: ни ASR,
-    ни вздохи, ни эмоции в нём не считаются. А видеопамять ему нужна целиком — на
-    Windows переполнение VRAM не даёт честного OOM, оно вешает машину. Поэтому перед
-    стартом рендера сервис гасится, а не ждёт простоя.
-
-    Ошибка выгрузки рендер НЕ роняет: сервиса могло не быть вовсе (`False` — обычное
-    дело), а чужой процесс мог не отозваться. В худшем случае карту займёт чужой
-    сервис, и рендер упадёт сам, с честной причиной, — но не «не запустился, потому
-    что не выгрузился сервис, которого нет». Причина при этом уходит СТРОКОЙ В ЖУРНАЛ
-    рендера: без неё «не выгрузился» было бы не видно нигде.
-    """
-    try:
-        if model_service.shutdown():
-            job.emit("сервис моделей выгружен — видеопамять отдана рендеру")
-    except Exception as e:
-        # Широкий except нарочно: у сервиса десяток своих исключений
-        # (`ServiceUnavailable` — лишь одно из них), и ни одно не повод не рендерить.
-        job.emit("сервис моделей не выгрузился ({err}) — рендер продолжаю", err=str(e))
-
-
 def run_render_job(job: RenderJob, norm: Sequence[dict[str, Any]], outdir: str | None,
                    render_dir: str, engine: str = "ae", host: str = "") -> None:
     """Диспетчер рендера по ДВИЖКУ.
 
     `engine == "builtin"` (встроенный) — рендер без After Effects: кадры снимает наш же
     предпросмотр, звук сводится по плану сцены (см. `run_render_builtin`). Любое другое
-    значение — прежний AE-путь, и он не меняется: набор из ОДНОГО ролика идёт ровно
-    как раньше (`run_render_single`), набор из нескольких — ОДИН проект AE и один общий
-    Reelsi_all.jsx (решение пользователя 2026-09-11; радио multimode на рендер не влияет).
+    значение — AE-путь: набор из ОДНОГО ролика идёт как раньше (`run_render_single`),
+    набор из нескольких — конвейером `run_render_combined` (один общий Reelsi_all.jsx).
 
-    Выгрузка сервиса моделей — ЗДЕСЬ, до развилки по движку, и это единственное её
-    место: она нужна обоим движкам (AE и встроенному) и ровно один раз на прогон.
+    Сервис моделей здесь больше НЕ гасится: рендер берёт аренды `ae_build` и `ae_render`,
+    и сервис сам выгружает простаивающие модели, когда аренде нужна память (SV4). Метка
+    задания (`job.tag`) — одна на прогон: по ней «Стоп» снимает ждущие вызовы сервиса.
     """
-    try:
-        model_service_shutdown(job)
-        if not norm:
-            job.emit("Набор пуст")
-            return
-        items_init(job, job.lock,
-                   [os.path.splitext(os.path.basename(j["xml_path"]))[0] for j in norm])
-        builtin = str(engine or "").strip().lower() == BUILTIN_ENGINE
-        if builtin:
-            run_render_builtin(job, norm, outdir, render_dir, host=host)
-            return
-        if len(norm) <= 1:
-            run_render_single(job, norm, outdir, render_dir)
-            return
-        job.emit("=== Рендер AE: {count} файл(ов) в общий проект, папка вывода: {dir} ===",
-              count=len(norm), dir=render_dir)
-        if job["cancel"]:
-            mark_stopped_waits(job)
-            return
-        run_render_combined(job, norm, outdir, render_dir)
-    except (ReelsiError, SystemExit) as e:
-        # Последний рубеж диспетчера: тот же путь провала, что у Exception ниже, но в
-        # лог и job["failed"] уходит понятный текст из umsg.
-        txt = sysexit_text(e)
-        log.error("Рендер прерван: %s", txt)
-        job.emit("ОШИБКА: {err}", err=txt)
-        with job.lock:
-            job["failed"].append({"name": "рендер", "reason": txt})
-    except ReelsiError: raise
-    except Exception:
-        log.exception("Сбой в потоке рендера")
-        import traceback
-        job.emit("ОШИБКА:\n{tb}", tb=traceback.format_exc().strip().splitlines()[-1])
-        with job.lock:
-            job["failed"].append({"name": "рендер", "reason": "внутренняя ошибка"})
-    finally:
-        with job.lock:
-            job.update(running=False, done=True, cur="",
-                        pct=(1.0 if job["result"] and not job["failed"] else (job["pct"] or 0)))
-        # Журнал заданий: рендер закрыт. Раньше состояние жило только в
-        # памяти, и после перезапуска сервера оборванный рендер выглядел как «не было».
-        journal_finish(job)
-        # Лок задач держим до самого конца рендера — включая «Стоп» и ошибку
-        # (без него поверх рендера стартовала нарезка).
-        _cross_lock_release()
+    tag = "render-" + uuid.uuid4().hex[:12]
+    job.tag = tag
+    # Приёмник журнала — строка «жду ресурсы» в лог рендера, когда его вызов стоит в очереди.
+    with model_service.job_scope(tag, emit=job.emit):
+        try:
+            if not norm:
+                job.emit("Набор пуст")
+                return
+            items_init(job, job.lock,
+                       [os.path.splitext(os.path.basename(j["xml_path"]))[0] for j in norm])
+            builtin = str(engine or "").strip().lower() == BUILTIN_ENGINE
+            if builtin:
+                run_render_builtin(job, norm, outdir, render_dir, host=host)
+                return
+            if len(norm) <= 1:
+                run_render_single(job, norm, outdir, render_dir)
+                return
+            job.emit("=== Рендер AE: {count} файл(ов) в общий проект, папка вывода: {dir} ===",
+                  count=len(norm), dir=render_dir)
+            if job["cancel"]:
+                mark_stopped_waits(job)
+                return
+            run_render_combined(job, norm, outdir, render_dir)
+        except (ReelsiError, SystemExit) as e:
+            # Последний рубеж диспетчера: тот же путь провала, что у Exception ниже, но в
+            # лог и job["failed"] уходит понятный текст из umsg.
+            txt = sysexit_text(e)
+            log.error("Рендер прерван: %s", txt)
+            job.emit("ОШИБКА: {err}", err=txt)
+            with job.lock:
+                job["failed"].append({"name": "рендер", "reason": txt})
+        except ReelsiError: raise
+        except Exception:
+            log.exception("Сбой в потоке рендера")
+            import traceback
+            job.emit("ОШИБКА:\n{tb}", tb=traceback.format_exc().strip().splitlines()[-1])
+            with job.lock:
+                job["failed"].append({"name": "рендер", "reason": "внутренняя ошибка"})
+        finally:
+            # Аренды, что остались открытыми (сбой посреди конвейера), — отпустить.
+            for lease in list(job.leases):
+                _lease_drop(job, lease)
+            with job.lock:
+                job.update(running=False, done=True, cur="",
+                            pct=(1.0 if job["result"] and not job["failed"] else (job["pct"] or 0)))
+            # Журнал заданий: рендер закрыт. Раньше состояние жило только в
+            # памяти, и после перезапуска сервера оборванный рендер выглядел как «не было».
+            journal_finish(job)

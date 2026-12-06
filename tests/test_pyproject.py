@@ -141,7 +141,7 @@ def test_pyproject_scripts():
     scripts = project.get("scripts", {})
 
     expected = {
-        "reelsi": "reelsi:main",
+        "reelsi": "webui:main",
         "reelsi-webui": "webui:main",
         "reelsi-doctor": "doctor:main",
     }

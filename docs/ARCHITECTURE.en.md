@@ -35,8 +35,7 @@ The core is **AI editing**, already wired in and working:
 - **cutting** — the main engine **GigaAM whole-file** (`core/gigaam_cut/`): one model
   listens to the whole video and returns words with timestamps, the LLM (27b)
   decides what to drop, and code finishes the mechanics. One pipeline combines
-  everything the classic path did with separate modules: silence, repeated takes,
-  sighs, coughs and "khe" — plus audio-based cut refinement and camera layout;
+  silence, repeated takes, sighs, coughs and "khe" — plus audio-based cut refinement and camera layout;
 - **markup** — `core/aicut/`: highlight words, inserts (semantic library lookup or
   AI-generated image/video), intro;
 - **assembly** — `xml2ae + styles + roto (RVM)` → `.jsx` for After Effects.
@@ -67,7 +66,9 @@ Blue — Python tools (automatic), yellow — manual work, gray — files:
    in `user_overrides` and respected on re-cut).
 6. **Reelsi · "After Effects" tab** → first the **scene plan** (`/api/scene`,
    all assembly math without `.jsx` and roto), which the step-3 preview draws in the
-   browser and edits by dragging; then
+   browser and edits by dragging. The live preview sends `preview: true`: it does not wait
+   for background removal of inserts (`nobg_pending`, re-requested on a signal); the render
+   page and the build wait — their frames without the cutout would be wrong. Then
    `xml2ae + styles + roto (RVM)` → `.jsx` from the approved plan.
 7. **Render** — headless: the "Render" button assembles the project and drives
    `aerender` (Windows only, engine — `core/aerender.py`); AE does not have to be
@@ -76,26 +77,29 @@ Blue — Python tools (automatic), yellow — manual work, gray — files:
 Only stage 5 (and even that optionally) remains manual — the creative end. The visit
 to After Effects is gone from the pipeline: only the render delivery is left there.
 
-## Two cutting engines
+## Cutting engine
 
-### Engine 1 — GigaAM whole-file (main, package `core/gigaam_cut/`)
-Launched via the "AI Cut" button on page 1, or custom stage selection via the "Custom" modal.
-Entry via `core/omni_cut.py` (default `gigaam`). The ASR engine is selected in settings
-(`active_cut_asr`, only engines with `cut: true`). One pipeline combines everything the
-classic path did with separate modules — details below.
+### GigaAM whole-file (package `core/gigaam_cut/`)
+Launched via the "AI Cut" button on page 1, or custom stage selection via the "Custom" modal
+(cutting without AI — "Custom" with the "Meaning (AI)" stage switched off).
+Entry via `core/omni_cut.py`. The ASR engine is selected in settings
+(`active_cut_asr`, only engines with `cut: true`). One pipeline combines silence, takes,
+sighs, coughs and audio-based refinement — details below.
 
-### Engine 2 — classic (legacy: VAD + Whisper, `process_pair` from `core/cutjob.py`)
-Kept for compatibility and accessible via the VAD branch ("Pauses" stage = `loud`):
-`sync` (audio+sync) → `vad` (pause removal by loudness) →
-optional `transcribe` (Whisper large-v3, cache `<src>.words.<md5>.json`, loaded only
-when deduplication is enabled) → `align` (repeated-take removal, multicam layout) →
-`xmlbuild` (Premiere FCP7 XML). Output: numbered `NN_stem.xml` into `Reelsi_out`.
-Subtitles are not generated during cutting in either branch (built by "Markup all" on the finished XML).
+Without the `gigaam` package cutting does not stop: it switches itself to the CTC model `ctc:ru`
+(wav2vec2 from `data/asr_engines.json`, via `transformers`) and writes a line about it to the log.
+On a live clip the overlap of the kept material with GigaAM is IoU 0.977.
 
-## Model service (`core/model_service.py`)
+Cutting does not make subtitles: they are built by the "Mark all" step on the finished XML.
+
+## Resource service (`core/model_service.py`, `core/resources.py`)
 
 A long-lived process, ONE per machine, that keeps the weights of the local models in
-memory and counts with them on request. Before it, every cut clip was its own process:
+memory and counts with them on request. Since the SV tasks it is a RESOURCE service: it
+takes calls and shares the video card and memory between them and external programs, so
+that the load runs in parallel. The owner's decision (28.10): **any new model goes into the
+resource service**, and an external program runs under a lease. The guard test is
+`tests/test_resource_rule.py`. Before it, every cut clip was its own process:
 its own `import torch`, its own CUDA context, its own read of the weights under the
 `.gpu` file lock — and an unload right after the clip. The benchmark
 (`tools/bench_gpu_cut.py`) measured ten 120-second clips at 147 s in total, with a median
@@ -122,20 +126,92 @@ and a query stays text. A slot costs `embedder.VRAM_MIB` (3 GiB with a margin; t
 picture batch is 2.6 GiB), so the service waits for free VRAM by that price, not by the
 recognition price. Idleness of the service and `unload()` release the model.
 
-**Slots, not a file lock.** A clip takes no `.gpu` lock for recognition or breaths:
-instead of a lock the service counts **slots** — how many jobs run at once. On a card
-they are sized from free VRAM (`free // (512 MiB of weights + 1 GiB of headroom)`,
-1..4), on the CPU from half the logical cores (1..4). A busy card is not a refusal: the
-service WAITS for free VRAM and says so in the log. Other heavy stages (RoFormer,
-subtitle Whisper, render) keep the file lock.
+**Consumers and their keys.** The key is what the planner prices, limits and queues by. A model
+call goes through `admit` (admission); an external program takes a `Lease`:
 
-**Idle and the fallback path.** The service exits after an idle timeout
+| Key | Where it is called | Call / lease |
+|---|---|---|
+| `asr:<head>` | `core/gigaam_cut/pipeline.py` | `model_service.transcribe` |
+| `gigaam_subs:<head>`, `whisper:<size>`, `ctc:<model>` | `core/asr_backends.py`, `core/gigaam_cut/textpass.py` | `asr_words` |
+| `falign` | `core/gigaam_cut/asr.py`, `core/ctc_asr.py`, `core/asr_backends.py` | `align_full` |
+| `ced` | `core/breath.py` (breaths) | `breath_probs` |
+| `emo` | `core/emphasis.py`, `core/gigaam_cut/audio_tags.py` (phrase emotion) | `emotion_probs` |
+| `vad`, `squim`, `sidon` | `core/voice_auto.py` (automatic sound) | `vad_segments`, `squim_pesq`, `sidon_restore` |
+| `rembg:<name>` | `core/rembg_run.py`, `core/insertlib.py`, `api/ai.py` (background removal) | `remove_bg` |
+| `embed` | `core/insertlib.py` (insert library) | `embed_texts`, `embed_images` |
+| `rvm`, `rvm_head` | `core/roto.py`, `core/headtrack.py` (roto, head track) | `rvm_mask`, `rvm_head` |
+| `ae_build`, `ae_render`, `web_render` | `core/render_job.py` (AE build and render, built-in render) | lease |
+| `roformer` | `core/voicefx.py` (denoiser) | lease |
+| `omni`, `whisper_cpp` | `core/asr_backends.py` (external programs) | lease |
+| `lmstudio` | `core/aicut/llm.py` (local LLM in LM Studio) | lease |
+
+**Admission, not a file lock.** A clip takes no `.gpu` lock for recognition or breaths: a model
+call passes the planner's admission (`core/resources.py`, `Scheduler.admit`). The call goes when
+it is the head of the queue (higher priority first, then arrival order) and enough is left
+after its price: `VRAM_RESERVE_MIB` (1 GiB) of video memory and `RAM_RESERVE_MIB` (4 GiB) of RAM.
+The price is the p95 of the consumer's measurements on this machine; the one-off price of
+loading the weights is counted separately so it does not inflate the price of every call. A
+consumer with no measurements yet runs alone. An admitted call has not taken its memory yet,
+so its price counts for `SETTLE_S` (3 s). A head that lacks memory holds the queue: small calls
+do not overtake it, or a heavy render would never get its turn. A busy card is not a refusal:
+the service WAITS, and the job log says "waiting for resources" (see below).
+
+**The price is the service's own process memory.** The card is shared: the price of a call used
+to be the drop in the card's free memory, so another clip cut at the same time landed in it
+(30 Oct: 7776 MB for the background removal). Now the price is the growth of the service
+process's VRAM: the PDH counter `GPU Process Memory` on Windows, NVML elsewhere (`core/device.py`,
+`own_vram_mib`); without it, the old measure. **A price above the card** does not hold the queue
+forever: a measurement or a price larger than the whole card is not written to the profile (it is
+dropped on load), and a head with such a price is admitted alone when nothing runs and at least
+85 % of the card is free.
+
+**Learning the limit.** A consumer's thread limit (`limit`) starts at 1. After `MIN_SAMPLES` (3)
+single-call measurements it tries 2 and compares throughput (units of work per second) at k and
+k−1 simultaneous calls: a gain of at least `PROBE_GAIN` (1.15) raises the limit; less than
+`KEEP_GAIN` (1.05) rolls it back, and the ceiling (`ceiling`) stops it rising again. A shortage
+of video memory (OOM) also lowers the limit and sets a ceiling: on Windows a VRAM overflow gives
+no honest error, so the first sign is enough to learn from.
+
+**Machine profile.** Prices and limits live in `<lock>.resprofile.json` (`resources.Profile`)
+under the machine key (`resources.machine_key`): for CUDA the card name, driver and memory size
+from `nvidia-smi`, for the CPU the core count. If the key changes (card, driver, device), the
+profile is dropped and learned again: old prices from another machine are not applied.
+
+**Leases.** An external program takes a resource with a `Lease` (`model_service.Lease`): `open`
+returns a ticket at once (admission waits in the lease thread), `poll` says whether it is still
+waiting or holding, `close` releases (the measurement goes into the profile). The holder polls the
+lease (`LEASE_KEEPALIVE_S`, 5 s); a lease not polled for longer than `LEASE_TIMEOUT_S` (30 s) is
+removed by the service watchdog, so a hung process does not hold the queue forever. Lease
+consumers are only those in `LEASE_CONSUMERS`; anything else is refused by the service.
+
+**Priorities.** `PRIO_AE_RENDER` (100) > `PRIO_AE_BUILD` (50) > everything else (0). The service
+sets the priority from `LEASE_CONSUMERS`, not the client.
+
+**Job tags and "Stop".** Calls and leases carry the job's tag (`job_scope`; the job thread keeps it
+through `job_thread` in `api/_core.py`). "Stop" calls `cancel_job(tag)`: waiting calls fail, running ones
+see the flag. The control requests of "Stop" and of the status (`cancel`, `status`, closing a
+lease) use a short timeout, `CONTROL_TIMEOUT_S` (5 s): a hung service cannot hold the button for
+a quarter of an hour.
+
+**Render pipeline (SV4).** Project build (`core/render_job.py`): the AfterFX parts each take an
+`ae_build` lease; the render takes `ae_render`; the single render and the built-in one (`web_render`)
+take leases too. The number of parts running at once is capped by the `ae_build_workers` setting
+(a number or "auto", `resolve_ae_build_workers`); the lease holds the actual concurrency. A failed
+part puts its clips into `failed`; the other parts are merged and rendered.
+
+**Idle and failure.** The service exits after an idle timeout
 (`REELSI_MODEL_SERVICE_IDLE`, 300 s) and returns VRAM; `unload()` clears the weights but
 keeps the process, `shutdown()` stops it entirely. It starts lazily on the first
 request: address, `authkey` and the start claim live in one file next to the job lock
 (`<job.lock>.modelsvc.json`, owner-only permissions). A second client connects to the
 living service and does NOT spawn a second one. If the service is missing or refuses,
-cutting counts locally under `gpu_lock` and writes the reason into the log.
+the task fails with `ReelsiError` and the reason. Liveness after a start is waited for up to `START_TIMEOUT_S`, not one ping: a single missed ping is not a refusal. A job is cancelled (`cancel_job`) only by "Stop": one fan-out failing does not drop the tickets of other clips with the same job label. There is no fallback path (owner's decision, 30.10):
+weights are never loaded into the client process, because its copy held the VRAM the service was waiting for,
+and the machine hung. The owner: the
+service records the PID of the server (`REELSI_MODEL_SERVICE_OWNER`, set by `webui.main`, inherited
+by children) and exits together with it, without waiting for idle (checked about every 2 s). A
+request whose client went away (closed the connection) is dropped from the queue and not computed.
+A second UI server on a busy port does not start: `webui.main` asks the port directly.
 
 **Code version in the address file.** The address file carries a fingerprint (`build`)
 — the hash of the content of `core/model_service.py` and of the modules it loads weights
@@ -156,17 +232,40 @@ SEPARATE process. `core/device.model_device()` reads it, and "auto" is resolved 
 `pick_device` (cuda → mps → cpu). The processor is for machines without a card and for
 those giving the card to a local LLM (LM Studio, Ollama).
 
-**Unloaded for renders.** A render needs no models but needs the whole video memory:
-`run_render_job` in `core/render_job.py` calls `model_service.shutdown()` before starting
-a render (both the AE and the built-in engine). A failed unload is a line in the render
-log, not a render failure.
+**No unload before renders.** The service is NOT stopped before a render any more: a render takes
+the `ae_build` and `ae_render` leases and waits for admission in the queue. If the render lacks
+video memory, the planner itself asks the service to unload idle models (`_evict_idle` →
+`unload_models`, at most every `EVICT_GAP_S`, 5 s) — and only when no call is computing right
+now. No manual unload is needed before a render; the weights come back on the next request.
 
-**The ceiling in the UI.** `GET /api/model_cap` (`api/model_svc.py`) returns the device,
-the slot count and whether the mode is "auto" — computed by the same code as the service
-(`model_service.slot_count`). The route does NOT start the service and does not import
-`torch` (free VRAM comes from `nvidia-smi`): the hint under "Clips at once" costs neither
-minutes of weight loading nor an occupied card. The rule is guarded by a subprocess test
-(`sys.modules`).
+**The ceiling in the UI.** `GET /api/model_cap` (`api/model_svc.py`) returns the device, the slot
+count, whether the mode is "auto", and the consumers' measurements (`consumers`: the limit, the
+price in RAM and in video memory) — computed by the same code as the service
+(`model_service.slot_count`). The route does NOT start the service and does not import `torch`
+(free VRAM comes from `nvidia-smi`): the hint under "Clips at once" costs neither minutes of
+weight loading nor an occupied card. The rule is guarded by a subprocess test (`sys.modules`).
+The measurements are in the "!" tooltip of this hint: one line per consumer, numbers rounded to
+10 MB; without a measurement — "not measured yet".
+
+**How to add a new model (checklist).**
+
+1. Pick a consumer key (`head:model` or a short name) and add it to `_consumer_loaded`: by it the
+   planner tells a call that loads weights once from a cheap one.
+2. A handler in the service — a branch of the command in `_Service`: the call goes through
+   `with self._sched.admit(key, job=...) as ticket:`, and `ticket.mark_load()` is called before the
+   weights are loaded.
+3. The weights go into the service cache through `_publish_model`: weights read after `stop()` do
+   not land in the cache. The client is a public function over `call(...)`.
+4. Unloading: clear the model's cache in `unload_models()`, or idleness and renders will not free
+   the video memory.
+5. The module with the weights goes into `_FINGERPRINT_MODULES`, or a change to its code will not
+   stop the old service.
+6. There is no fallback path (owner's decision, 30.10): on `ServiceUnavailable` the client raises
+   `ReelsiError` with the reason and does not load the model here (see `core/voice_auto.py`, `core/asr_backends.py`).
+7. Test: a file that loads weights goes into `ALLOWED` in `tests/test_resource_rule.py` with a
+   reason. An external program is not a model in the service: its priority is in
+   `LEASE_CONSUMERS`, occupying the resource is a `Lease` in the calling code, and in `ALLOWED`
+   the reason is "external program under a lease".
 
 ### How engine 1 cuts
 GigaAM v3-CTC listens to the ENTIRE file and returns word-level timestamps itself
@@ -260,9 +359,8 @@ semantic part (what is garbage, what is off-topic, what is NG). After
   that is about to sound in full). The candidate is moved LEFT before the check: the
   detector latches onto the middle of the repeat ("он сделал" instead of "где он
   сделал"), and the conjunction would otherwise end up inside the matched piece.
-  The gate is shared by all paths — `align.find_restarts` and the SSM text gate
-  (`ssm.text_has_repeat`) use it too, and the rule is duplicated in the cutting
-  prompts;
+  The gate is shared by all paths — `align.find_restarts` uses it too, and the rule
+  is duplicated in the cutting prompts;
 - `drop_micro_keeps` — a ONE-WORD piece shorter than `MIN_KEEP` = 0.6s (two words
   in a row are already content: "во вторых" takes 0.56s) and any piece shorter than
   `MIN_ISLAND` = 0.35s ("а с" = 0.20s — garbage with any number of words).
@@ -404,8 +502,8 @@ the camera would jump right on an inhale in the middle of a phrase (it always gi
 neighboring pieces different cameras). Tests: `tests/test_refine_keep.py` on synthetic sound
 "word · pause · КХЕ · pause · word".
 
-Words returned by the seam repair are passed into `protect`, otherwise the self-check
-iterations loop forever. Tests: `tests/test_gigaam_postprocess.py` — it also holds the
+Words returned by the seam repair are passed into `protect`, otherwise the loop
+iterations cycle forever. Tests: `tests/test_gigaam_postprocess.py` — it also holds the
 user's reference on a real C1355 piece (`fixtures/c1355_takes.json`): four takes in a row,
 manual labeling "drop 32-58 and 68-91, keep 59-67 and 92-100", and three tests check that
 the code arrives at it from any starting state — the model dropped nothing / dropped
@@ -414,9 +512,9 @@ duplicated in `DECIDE_MARKUP_SYS` too — it was in `core/omni_cut.py`/`aicut`, 
 in the move to the word-level path, which is why cutting took the first duplicate.
 
 The self-check loop (GigaAM re-listens to the cut/draft, `max_iter`, `compare_draft` with
-restore/drop) was removed 2026-08-10: in practice it made things worse. Seam self-checking
-remains a separate step `core/selfcheck.py` (job flag `selfcheck`, engine —
-`--selfcheck-model`). Subtitles go the same way: `core/gigaam_subs.py` (subprocess so that an
+restore/drop) was removed 2026-08-10: in practice it made things worse. The separate seam
+self-check core/selfcheck.py and the Omni review were removed 2026-10-24 together with
+their code: without a call they did nothing. Subtitles go the same way: `core/gigaam_subs.py` (subprocess so that an
 OOM does not kill Flask) through `core/asr_backends.py` — a shared registry of engines
 (Whisper of any size / GigaAM / Omni / CTC models of other languages from
 `data/asr_engines.json`).
@@ -627,7 +725,7 @@ by topic, and nothing changed from the outside (`import api`, `from api import b
 | module | what is there |
 |---|---|
 | `api/_core.py` | Blueprint, JOB/LOCK/emit, job_start/finish, interprocess lock, shared paths |
-| `api/jobs.py` | cutting jobs: `/api/run`, `/api/omnicut_run`, `/api/cancel`, `/api/status` |
+| `api/jobs.py` | cutting jobs: `/api/omnicut_run`, `/api/cancel`, `/api/status` |
 | `api/files.py` | cameras, filtering out already cut takes (`/api/newtakes`), native pick dialogs, `/api/media`, `/api/ui_state` |
 | `api/presets.py` | style presets, speaker profiles, terms |
 | `api/ai.py` | provider profiles and keys, model list, single AI calls |
@@ -637,13 +735,13 @@ by topic, and nothing changed from the outside (`import api`, `from api import b
 | `api/videogen.py` | the "Video" tab (its own `VJOB` state, does not touch JOB) |
 | `api/previewproxy.py` | 720p 4:2:0 8-bit preview proxy for 4:2:2 10-bit sources (Sony/Canon) that the browser does not decode and 4K seeks hang: `/api/preview_proxy` + `/api/preview_proxy_status`, its own `PXJOB` state |
 | `api/podcast.py` | podcast → reels: checking YouTube tracks, download, transcription, AI choice of pieces, proxy, conversion to reels; its own job `PDJOB`, the heavy part under the shared lock |
-| `api/gdrive.py` | downloading material from Google Drive via `rclone`: `/api/gdrive_list` (the subfolders of a folder link and the groups of its root files by name prefix, `rclone lsjson`), `/api/gdrive_download` (with `map` — the layout: one command per subfolder `{dir, dest}` and per group of root files `{files, prefix, dest}`, in turn) + `/api/gdrive_status`, its own job (does not take JOB), the progress is parsed from the rclone output; link parsing, the command, the subfolder list and progress parsing are pure functions of `core/rclone.py` |
+| `api/gdrive.py` | downloading material from Google Drive via `rclone`: `/api/gdrive_list` (the subfolders of a folder link and the groups of its root files by name prefix, `rclone lsjson`), `/api/gdrive_download` (with `map` — the layout: one command per subfolder `{dir, dest}` and per group of root files `{files, prefix, dest}`, in turn) + `/api/gdrive_status`, its own job (does not take JOB), the progress is parsed from the rclone output; link parsing, the command, the subfolder list and progress parsing are pure functions of `core/rclone.py`; before `rclone copy` it resumes unfinished `*.partial` files (`_resume_all`): the contiguous filled prefix + `rclone cat --offset`, an md5 check, folder links only |
 | `api/render.py` | a thin HTTP module of ~162 lines: the routes `/api/render_run` and `/api/render_status`, the job instance (`RJOB`, `RLOCK`) and "Stop"; all orchestration was moved out into `core/render_job.py` |
 | `api/previewcalc.py` | the preview door "compute roto and tracking": `/api/preview_calc` (button, background computation via `core/xml2ae/precompute.py`), `/api/preview_calc_status` (progress by pieces and "what is already computed"), `/api/preview_calc_cancel`. Its own `PCJOB` state, a shared task lock (`_cross_lock_acquire`): the heavy GPU stage does not run at the same time as cutting, assembly and render. The body is the same as `/api/scene` and is normalized by the same door, otherwise the plan and the masks would diverge |
 | `api/voicefx.py` | speaker voice: denoiser, VST chain, live host (`/api/voicefx_live`, commands `play`/`seek`/`pause`/`track`/`chain`/`gain`/`dump_states`), plugin window (`/api/voicefx_host`, `_host_edit`, `_host_stop`), baking the final voice (`<stem>.voice.<key8>.wav` + the sidecar `.voice.json`; `/api/voicefx_bake`, `..._status`, `..._cancel`). The sound is computed by `core/voicefx.py`, the live host by `core/voicefx_editor.py` (its own process per clip, only while the plugin window is open) |
 
 The layering rule: `api/` — routes and job state, the engine — in `core/`; `core/` does not import
-`api` and `flask`, `api/` does not import the CLI (`reelsi.py`). Guarded by `tests/test_layers.py` and
+`api` and `flask`, `api/` does not import the CLI (`core/omni_cut.py` is run as a subprocess). Guarded by `tests/test_layers.py` and
 `tests/test_api_no_cli.py`.
 
 There are two places where the split is not mechanical, and this is important to remember when editing:
@@ -1174,25 +1272,21 @@ the common `updateStyleVisibility()` hides them.
 **RULE:** cutting stages are described ONCE — `cutstages.STAGES`; the interface draws the checkboxes from
 the server answer and keeps no copy of the list.
 
-**RULE:** the cutting branch is set by the position of "Pauses", not by a separate engine switch.
-
 **RULE:** the suitability of an ASR engine for cutting is the `cut` flag in `asr_backends`, not a check
 by name or `kind`.
 
-**RULE:** subtitles are made by the "Mark all" step on the finished XML; cutting does not make them in
-either branch.
+**RULE:** subtitles are made by the "Mark all" step on the finished XML; cutting does not make them.
 
 ## Modules
 
 | File | Purpose |
 |---|---|
-| `core/cutstages.py` | **the single registry of cutting stages** (`STAGES`, `DEFAULTS`, `DEFAULT_THRESHOLDS`), normalization and building the options `to_reelsi_opts` |
-| `reelsi.py` | CLI of classic cutting (VAD branch; legacy, see Engine 2): flag parsing and the engine call from `core/cutjob.py` |
-| `core/cutjob.py` | `process_pair` and `CutOptions` — the single source of cutting defaults (VAD + Whisper) for the CLI and the API: field names as in the CLI flags and as in the API `opts` keys, the translation between them is here, not by numbers in place |
+| `core/cutstages.py` | **the single registry of cutting stages** (`STAGES`, `DEFAULTS`), normalization of the stages contract (`normalize`) |
 | `core/cams.py` | camera folders and the videos in them: finding the directories `cameraN`/`камераN` (`find_cam_dirs`) and the list of videos in a folder (`list_videos`) — one source for the UI, the API and the CLI |
-| `core/rclone.py` | pure functions of `rclone`: parsing a Google Drive link (`parse_gdrive_link` — file or folder, `resourcekey`), the config and remote repositories, building the command (including the root-file filter by group), parsing progress and statistics lines, root-file groups (`root_groups`) |
-| `core/omni_cut.py` | CLI/job of AI cutting: `gigaam` by default, legacy `--mode old`; `--speaker`, `--selfcheck-model`, `--no-draft`; entry for both engines |
-| `core/gigaam_cut/` | **Engine 1** (main): `pipeline` (the `run()` orchestrator), `asr` (GigaAM whole-file), `decide` (27b decides markup), `takes` (code post-pass), `tune` (thresholds) |
+| `core/rclone.py` | pure functions of `rclone`: parsing a Google Drive link (`parse_gdrive_link` — file or folder, `resourcekey`), the config and remote repositories, building the command (including the root-file filter by group), parsing progress and statistics lines, root-file groups (`root_groups`), the resume command `resume_cat_cmd` (`rclone cat --offset`) |
+| `core/rclone_resume.py` | resuming unfinished `*.partial` files of Google Drive: pure functions and file reading (no HTTP, no job state) — parsing the `lsjson --hash` listing, finding `.partial`, the contiguous filled prefix (`contiguous_prefix`: `SEEK_HOLE`, on Windows — `FSCTL_QUERY_ALLOCATED_RANGES`), md5; the resume itself is in `api/gdrive.py` (`_resume_all`, `_resume_file`) |
+| `core/omni_cut.py` | CLI/job of cutting, the GigaAM path: `--speaker`, `--no-draft`; the entry of the cutting engine |
+| `core/gigaam_cut/` | **The cutting engine**: `pipeline` (the `run()` orchestrator), `asr` (GigaAM whole-file), `decide` (27b decides markup), `takes` (code post-pass), `tune` (thresholds) |
 | `core/aicut/` | **LLM markup**: `commands` (highlights/inserts/intro), `llm` (stream, cancel, profiles), `prompts` (prompts+schemas), `images` (image generation), `video` (catalog and video generation), `config` (profiles, keys, reasoning), `config_actions` (the `/api/ai_config` actions: one function per action — `set_glitch_glow`, `save_profile` and others; the parsing of the key mask `•••…` = "the key was not changed" is here too, `unmask_ai_key` from `config`; the route stays thin) |
 | `core/omni_asr.py` | Qwen2.5-Omni (locally in a subprocess ~7.5 GB VRAM, or via the cloud in chunks of ~24s) |
 | `api/` | **the common backend**: all `/api/*` routes (Blueprint), JOB/LOCK, jobs — by modules, the layout is in `api/__init__.py` |
@@ -1227,8 +1321,7 @@ either branch.
 | `core/fonts.py` | the list of installed fonts (PostScript name + family) |
 | `core/censor.py` + `xml2ae/layout.py:_censor_windows` | censoring: an asterisk instead of the middle letter in subtitles (`core/censor.py`) + voice mute windows on the same words (`layout.py:_censor_windows`). Two stem lists (substring match): `data/badwords.txt` — what to beep, `data/okwords.txt` — exceptions ("бля" catches "бляшка"). The files in the repository are SHARED; an edit from ⚙ → "Words" (`/api/censor_words`) lands next to them in `badwords.user.txt` / `okwords.user.txt` (in .gitignore, own `REELSI_BADWORDS`/`REELSI_OKWORDS`) and REPLACES the shipped list entirely — otherwise a stem could not be removed. It is re-read by mtime, no restart needed |
 | `core/ytmusic.py` | music from YouTube (`yt-dlp`), `random_track`/`resolve` |
-| `core/selfcheck.py` | cutting self-check → auto-fix of cut joints. Whisper: it listens to the glued keep-audio, the sign is a low word probability at the joint. CTC engines (GigaAM / other languages): their probability is purely acoustic and does not catch the stub "купи" from "купили", so they listen to the SOURCE sound once and look for a cut IN THE MIDDLE of a word (`analyze_straddle`) |
-| `core/asr_backends.py` | the registry of "who listens to the sound": `engines()` (id, language, whether it gives a probability, where to offer it) + `transcribe_words(wav, engine=…)`. Both subtitles (step 2) and the self-check (the main one) take engines from here. It is returned to the UI via `/api/asr_engines`. GigaAM heads: `gigaam`=v3_ctc (acoustics, for cutting), `gigaam:v3_rnnt` (the internal LM corrects words), `gigaam:v3_e2e_rnnt` (+punctuation/normalization — for SUBTITLES), `gigaam:multilingual_large_ctc` (70+ languages). RNN-T returns the frame of token EMISSION, not the boundaries of the sound: short words come out at 0.04s (a flash in the subtitles) → `_widen`; and RNN-T is not allowed into the self-check (`selfcheck: false`) — "a cut in the middle of a word" is not searched by emissions |
+| `core/asr_backends.py` | the registry of "who listens to the sound": `engines()` (id, language, whether it gives a probability, where to offer it) + `transcribe_words(wav, engine=…)`. Subtitles (step 2) take engines from here. It is returned to the UI via `/api/asr_engines`. GigaAM heads: `gigaam`=v3_ctc (acoustics, for cutting), `gigaam:v3_rnnt` (the internal LM corrects words), `gigaam:v3_e2e_rnnt` (+punctuation/normalization — for SUBTITLES), `gigaam:multilingual_large_ctc` (70+ languages). v4 heads (ru+en, `gigaam` package 1.0+): `gigaam:v4_ctc` (usable for cutting; cutting still defaults to v3), `gigaam:v4_rnnt`, `gigaam:v4_e2e_rnnt` (+punctuation) — subtitles only. The v4 heads have two outputs (`raw` — lowercase without punctuation, `e2e` — with punctuation): `head_spec` decides the checkpoint and which output to take from the head's name, `load_head` loads it (`core/gigaam_cut/asr.py`); with the old package choosing v4 gives a clear error. RNN-T returns the frame of token EMISSION, not the boundaries of the sound: short words come out at 0.04s (a flash in the subtitles) → `_widen`; and RNN-T is not allowed into the self-check (`selfcheck: false`) — "a cut in the middle of a word" is not searched by emissions |
 | `core/ctc_asr.py` | a universal CTC-ASR (transformers) for OTHER LANGUAGES: one acoustic model gives text + native timings (CTC frames, forced-align not needed) + word probability (min softmax over letters). The models are listed in `data/asr_engines.json` (id on HuggingFace) — adding a language = adding a line, F5. It is called as a subprocess (an OOM will not kill Flask) |
 | `core/draftrender.py` | the draft `<stem>.draft.mp4` by a virtual EDL (`xml2ae.virtual_edl`), 720p proxies of the cameras (NVDEC+`scale_cuda`, cache in `_tmp`) → assembly → NVENC with a CPU fallback; `_tmp/`+`clean_tmp` |
 | `tools/harvest_good.py` | rebuilding the subtitle template from a reference XML |
@@ -1237,13 +1330,11 @@ either branch.
 | `core/terms.py` | **the dictionary of difficult terms** (names that do not exist in ordinary speech: brands, abbreviations, Latin script). ASR does not know them and substitutes a similar word. `fix_words(words)` is called from `asr_backends.transcribe_words` — one point for all engines. Two stages: (1) VARIANTS — an exact match of the normalized-joined word chain (this is the only way Latin script and digits are caught: "эр тэ икс" → `RTX 5090` is not taken by similarity), (2) SIMILARITY — `SequenceMatcher` over the term itself, threshold `FUZZY_THR=0.82` and from `MIN_FUZZY_LEN=6` letters. Variants accumulate BY THEMSELVES: editing a word in the word panel to a known term (`/api/edit_word` with `was`) goes into `terms.learn`. The list of names is edited in ⚙ → "Words" (`/api/terms`), stored in `terms.json` (in .gitignore, own `REELSI_TERMS`); there is no starting list — a wrong term here is worse than emptiness. It is DISABLED in the self-check (`use_terms=False`): it compares words with the cut one to one, while the dictionary glues several words into one term |
 | `core/insertlib.py` | the library of used inserts: scanning the XML of past projects + folders, the index `insertlib.json`, semantic matching of a file to an AI query (EmbeddingGemma 2 vectors from the model service; a file without text gets the vector of its picture; fallback — name tokens). A record: `desc` (what was intended) + `ru` (Russian caption) + `vis` (what is visible in the picture); `_subject_text(_doc_text(...))` goes into the embedder, schema `g2`. UI: the "📚 Library" modal, auto-match after AI inserts (thresholds `AUTO_COS`=0.30 / `AUTO_LEX`=0.20), a 📚 button on the card (top-5 with previews). Also here: `remove_bg` (rembg) and `nobg_path(media)` — ONE cache of a photo without background for assembly and preview: `<папка>/<стем>.nobg.png`; if it exists and is newer than the source it is returned as is, otherwise `remove_bg` and an atomic write; not an image or a rembg error (including `SystemExit`) — the source path is returned and a message goes to `emit` |
 | `core/breath.py`, `tools/train_breath.py` | the sigh/"кхе" detector (Silero VAD + CED-tiny + acoustics → gradient boosting, `P_CUT`/`P_MARK`); `tools/train_breath.py` retrains it on your own manual fine-tuning |
-| `core/ssm.py` | self-similarity (MFCC) detection of inside-phrase repeats + binding cuts to silence/zero-crossing; the `align.is_enumeration` gate |
 | `core/falign.py`, `core/falign_cli.py` | forced alignment of words (wav2vec2, a separate process) |
 | `core/subtitle_xml.py` | word-level subtitles into an ALREADY edited sequence (subtitles separated from manual cutting) |
 | `core/drp.py` | export to DaVinci Resolve — a real `.drp` (Fusion title); the format byte by byte is in `docs/DRP_SPEC.md` |
 | `core/whisper_cpp.py` | the whisper.cpp engine: a binary + ggml models for `core/asr_backends.py` (fast CPU transcription) |
 | `core/gigaam_subs.py` | the GigaAM subtitle subprocess (a wrapper for `core/asr_backends.py`) |
-| `core/omni_review.py` | EXPERIMENT (off): Omni watches `.draft.mp4` and writes remarks into `.review.json` |
 | `tools/webui_test.py` | an isolated UI profile on port 5098 (`REELSI_*` variables) for debugging |
 | `core/umsg.py` | error codes for translation: any `/api/*` error goes out with a machine code `umsg(...)` + variables, the front end translates by the `ERR_*` key from `static/i18n/en.json`; the dictionary is assembled by `tools/i18n_merge.py`, verified by `tests/test_i18n.py` |
 | `core/app_meta.py`, `core/device.py` | paths/environment (the core hub), device selection (cuda → mps → cpu) |
@@ -1515,9 +1606,6 @@ card uses the same path; there is no separate provider or catalog for it.
 
 **IMAGE GENERATION** — `core/aicut/images.py`: image generation profiles (from `images_profiles.json`),
 request validation, generation: `gen_image` → an API call.
-
-**SELF-CHECK** — `core/selfcheck.py`: Whisper over the glued keep-audio — high word confidence at a joint
-= normal, low = a bad joint; errors go to the log and to `.cuts.json`.
 
 **DRAFT RENDER** — `core/draftrender.py`: 720p without sound, a preview before Premiere.
 
@@ -2466,9 +2554,7 @@ human, and `http://127.0.0.1:1234` (LM Studio) is normal there. The guard is
   At start the server checks the marker `reelsi.<port>.running` (without a port — `reelsi.running`, or
   `$REELSI_RUN_MARKER`): if the previous process on this port crashed abnormally, a warning, the tail of
   the crash log and the Windows EventLog events are output to the log.
-- CLI of AI cutting (the main engine): `python reelsi/omni_cut.py --cam1 A.MP4 --cam2 B.MP4 --out cut.xml --mode gigaam`
-  (modes `old`/`gigaam`, speaker profile — `--speaker`).
-- Classic CLI: `python reelsi/reelsi.py --cams 2|1` (or `--single`, `--no-cut`, `--aggressive`).
+- CLI of cutting: `python -m core.omni_cut --cam1 A.MP4 --cam2 B.MP4 --out cut.xml` (speaker profile — `--speaker`).
 - Contract tests: `python -m pytest tests -q` (parse_full, set_highlights/
   edit_word + .bak, /api/status, /api/ui_state). Run after edits to xml2ae/api.
 - **As in CI — `python -m pytest tests -q -n auto --dist loadgroup -m "not perf"`.**
@@ -2624,7 +2710,9 @@ Base URL autofill, a datalist of model hints, "Check", "Refresh list")
 sets `active` — now it is a FALLBACK profile (a step without its own binding takes it).
 The `model` field was REMOVED from the JS fetches — the server resolves the profile of the STEP
 itself; the `model` parameter in the endpoints remained as an optional override (CLI/compatibility).
-By default only text (words+timings) goes to the cloud.
+Text (words+timings) goes to the cloud; the exception is cutting: the "sound" decision path is the
+default when the `cut_audio` step's model takes audio by the catalog, and then the video's audio
+goes to its provider ("Text" in ⚙ → Cut keeps it to text only).
 
 **The model is also PER STEP** (like "smarts", 2026-07-23). It is stored in
 `ai_config.step_profiles` (`{cut,yellow,inserts,intro}` → profile name), empty/none =
@@ -2793,7 +2881,7 @@ skipped, a move error does NOT fail the assembly. Moves are written to `<баз�
 `JOB["insmoved"]` and returned in `/api/status`); the synchronous `tojsx` and
 `tojsx_multi` were removed 2026-07-28 as dead duplicates, the front end did not call them.
 The same audit removed `xml2srt` (the `.srt` is already written during subtitle generation —
-`core/subtitle_xml.py`, and in the CLI `reelsi.py --srt`) and `pickfile` (a dialog for choosing one
+`core/subtitle_xml.py`) and `pickfile` (a dialog for choosing one
 XML; the front end calls `pickfiles`). The front end fixes the paths in ITS three places by the mapping —
 `c.inserts`, `c.job.ins` and the live `INS` (`applyInsMoved`, path comparison without regard to case or
 slashes), otherwise the next assembly would look for the file at the old address.
@@ -2996,7 +3084,6 @@ checkbox) generation of the remainder; it is called from all four paths: "Match 
 
 **JOBS** (`api/jobs.py`):
 - `POST /api/omnicut_run` — AI cutting (a subprocess).
-- `POST /api/run` — cutting (the custom panel / classic, parameters from `cutstages`).
 - `GET /api/cutstages` — the list of available cutting stages, defaults and thresholds.
 - `POST /api/draft_render` — draft render.
 - `POST /api/status` — incremental log polling (`since=N`).
@@ -3084,7 +3171,7 @@ checkbox) generation of the remainder; it is called from all four paths: "Match 
 - `POST /api/gdrive_download`, `GET /api/gdrive_status` — material by a Google Drive link
   via `rclone`, its own job (it does not take the cutting JOB). The `map` element:
   `{dir, dest}` — a subfolder (`dir: ""` — the root files whole) or `{files, prefix, dest}` —
-  a group of root files (an `--include` filter from the link root). An empty `dest` — do not download.
+  a group of root files (an `--include` filter from the link root). An empty `dest` — do not download. Before the download it resumes unfinished `*.partial` files of a folder link (`rclone cat --offset`, an md5 check).
 
 **VIDEO** (`api/videogen.py`):
 - `POST /api/video_gen` — start generation; `POST /api/video_cancel` — cancel.
@@ -3109,5 +3196,5 @@ checkbox) generation of the remainder; it is called from all four paths: "Match 
 
 - `README.md` — launch, dependencies, a brief description of the modules.
 - `docs/ROADMAP.md` — open directions (`geologica`, the video-use stages) and the history of decisions.
-- `docs/CUTTING_SPEC.md` — the FULL cutting architecture (both engines, all stages, VRAM, edit memory).
+- `docs/CUTTING_SPEC.md` — the FULL cutting architecture (the engine, all stages, VRAM, edit memory).
 - `docs/HIGHLIGHT_SPEC.md`, `docs/INSERTS_SPEC.md`, `docs/INTRO_SPEC.md` — point specs of the blocks.

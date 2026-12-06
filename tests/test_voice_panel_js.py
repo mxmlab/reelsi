@@ -437,13 +437,15 @@ def test_single_switch_is_the_only_decision(tmp_path: Path) -> None:
     """
     body = _panel({}) + """
 const steps={};
-steps.empty=voiceFxRead(host);                 // ничего не включено — писать нечего
+steps.empty=voiceFxRead(host);                 // автозвук стоит по умолчанию — писать нечего
+const au=vfxEl(host,'auto');au.checked=false;  // снимаем автозвук: проверяем только выключатели
 const dn=vfxEl(host,'dn_on');
 dn.checked=true;vstFxDn(dn);                   // включили шумодав
 steps.byDenoise=voiceFxRead(host);
 steps.liveAfterDenoise=voiceFxLive(steps.byDenoise);
-dn.checked=false;vstFxDn(dn);                  // выключили — и обработки нет
+dn.checked=false;vstFxDn(dn);                  // выключили — и обработки нет (снятый автозвук пишется явно)
 steps.afterDenoiseOff=voiceFxRead(host);
+steps.liveAfterDenoiseOff=voiceFxLive(steps.afterDenoiseOff);
 VSTLIST=[{path:'C:/p.vst3',name:'',title:'Plugin'}];
 const pick=vfxEl(host,'pick');pick.value='0';
 vstFxAdd(vfxEl(host,'pick'));                  // включили плагин — обработка есть
@@ -462,7 +464,9 @@ console.log(JSON.stringify({steps:steps,tuned:TUNED,
     assert steps["empty"] is None, "панель пишет профиль, когда ничего не включено"
     assert steps["byDenoise"]["denoise"]["on"] is True, steps["byDenoise"]
     assert steps["liveAfterDenoise"] is True, "включённый шумодав не считается обработкой"
-    assert steps["afterDenoiseOff"] is None, "выключенный шумодав оставил обработку"
+    assert steps["afterDenoiseOff"]["denoise"]["on"] is False and steps["afterDenoiseOff"]["auto"] is False, \
+        steps["afterDenoiseOff"]
+    assert steps["liveAfterDenoiseOff"] is False, "выключенный шумодав оставил обработку"
     assert steps["byPlugin"] and steps["byPlugin"]["vst"][0]["on"] is True, steps["byPlugin"]
     assert steps["onByPlugin"] is True, "включённый плагин не считается обработкой"
     assert steps["pluginOffLive"] is False, "снятая галка плагина оставила обработку"

@@ -26,7 +26,8 @@ from typing import Any
 from core import voicefx  # noqa: F401  (контракт сборки: voicefx есть у build)
 
 from .layout import (INTRO_F_DUR, SUB_GLITCH_BLUR, SUB_GLITCH_DUR,
-                     SUB_GLITCH_END_KEYS, SUB_GLITCH_OP_KEYS, css_blur_px, _ins_box)
+                     SUB_GLITCH_END_KEYS, SUB_GLITCH_OP_KEYS, box_blur_css_px, css_blur_px,
+                     _ins_box)
 from .plan_audio import AudioPlan
 from .plan_camera import CameraPlan
 from .plan_decor import DecorPlan, shadows_plan
@@ -70,6 +71,30 @@ INTRO_ANIMS: dict[str, Any] = {
         "ease": [10, 95],
     },
 }
+
+
+def _shade_css(shade: Any) -> Any:
+    """Затемнение для превью: числа плана + размытие сигмой CSS (Box Blur, layout.box_blur_css_px).
+
+    Возвращается КОПИЯ: исходный словарь уходит в подстановку INTRO_SHADE .jsx
+    (plan_intro_tpl.shade_js), и лишний ключ изменил бы байты сборки (golden).
+    """
+    if shade is None:
+        return None
+    return dict(shade, blur_css=box_blur_css_px(shade.get("blur", 0)))
+
+
+def _ins_blur_css(x: Any) -> Any:
+    """Вставка для превью: ключи Box Blur переведены в сигму CSS (layout.box_blur_css_px).
+
+    Копия по той же причине, что у затемнения: INSERTS .jsx сериализуется раньше, в
+    plan_inserts (inserts_js), и поля в нём быть не должно.
+    """
+    anim = x.get("anim") if isinstance(x, dict) else None
+    if not isinstance(anim, dict) or not anim.get("blur"):
+        return x
+    keys = [[kt, box_blur_css_px(kv)] for kt, kv in anim["blur"]]
+    return dict(x, anim=dict(anim, blur_css=keys))
 
 
 @dataclass(frozen=True)
@@ -176,7 +201,7 @@ def plan_scene(inp: SceneInputs) -> ScenePlan:
     "intro": _intro.intro,
     # затемнение под интро: None при выключенной галке, иначе готовые
     # числа слоя-фигуры (x/y/scale/w/h/ox/oy/blur/op) — их же рисует предпросмотр
-    "shade": shade_plan,
+    "shade": _shade_css(shade_plan),
     # общий масштаб интро, в процентах как в стиле: превью множит на него
     # положение и размер блока; поля групп (dx/dy/ds/y) читает оно же — не переименовывать
     "intro_scale": float(stv.intro_scale),
@@ -214,7 +239,7 @@ def plan_scene(inp: SceneInputs) -> ScenePlan:
             "ease": list(INTRO_ANIMS["reveal"]["ease"]),
         },
     },
-    "inserts": inserts_plan,
+    "inserts": [_ins_blur_css(x) for x in inserts_plan],
     # Переход видеовставок (Quick 2): файл, сдвиг TR_IN и размер исходника — те же
     # числа, что уехали в .jsx подстановками trans/tr_in. Превью рисует ИМИ слой
     # перехода: он начинается за TR_IN до стыка (tl.startTime=cut-TR_IN в шаблоне),
@@ -258,6 +283,16 @@ def plan_scene(inp: SceneInputs) -> ScenePlan:
         "glow_hl": stv.intro_hl_glow, "glow_comp": stv.intro_comp_glow,
         "glow_thr": stv.intro_word_glow_thr, "glow_rad": stv.intro_word_glow_rad,
         "glow_int": stv.intro_word_glow_int,
+        # Тень слов для превью: числа — те же ключи стиля, что уезжают подстановками
+        # INTRO_SHADOW_* / BACK_SHADOW_* (plan_intro_tpl). Направление и дистанция общие
+        # для обычной строки и заднего плана (в AE у них одна переменная на обе); цвет
+        # не задан — чёрный, как у Drop Shadow по умолчанию.
+        "shadow": {"op255": stv.intro_shadow_op, "dir": stv.intro_shadow_dir,
+                   "dist": stv.intro_shadow_dist, "soft": stv.intro_shadow_soft,
+                   "color": [0.0, 0.0, 0.0]},
+        "back_shadow": {"op255": stv.back_shadow_op, "dir": stv.intro_shadow_dir,
+                        "dist": stv.intro_shadow_dist, "soft": stv.back_shadow_soft,
+                        "color": [0.0, 0.0, 0.0]},
     },
     "intro_comp_shadow": {"dir": stv.intro_comp_shadow_dir,
                           "dist": stv.intro_comp_shadow_dist,
@@ -316,6 +351,9 @@ def plan_scene(inp: SceneInputs) -> ScenePlan:
     # размытие на старте: превью рисует CSS-фильтр с той же кривой;
     # 0 = выключено, план тогда несёт ноль и превью фильтр не вешает
     "start_blur": stv.start_blur, "start_blur_dur": stv.start_blur_dur,
+    # Тот же блюр в сигме CSS (layout.css_blur_px): превью рисует его, а «Blurriness»
+    # Gaussian Blur в AE — другое число; .jsx по-прежнему получает start_blur как есть.
+    "start_blur_css": css_blur_px(stv.start_blur),
     # точка покоя cam2-вставки (уезжает в стиль insert_c2_x/y, долями кадра)
     "ins_c2x": round(meta["w"] * stv.insert_c2_x),
     "ins_c2y": round(meta["h"] * stv.insert_c2_y),

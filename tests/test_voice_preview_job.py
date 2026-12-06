@@ -24,6 +24,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -109,6 +110,13 @@ def bakers(monkeypatch: pytest.MonkeyPatch) -> Any:
     процесса умеет «мгновенно» — медленную включают точечно тесты очереди.
     """
     from core import voicefx_sep
+
+    # Место под RoFormer — аренда сервиса моделей; в тестах сервиса нет, а шумодав подменён целиком,
+    # поэтому место пустое: запекание идёт без сервиса (без подмены — ошибка «сервис не запустился»).
+    @contextlib.contextmanager
+    def _slot(emit: Any, cancelled: Any) -> Any:
+        yield
+    monkeypatch.setattr(voicefx, "_roformer_slot", _slot)
 
     calls = {"run": 0, "child": 0}
     real_run = subprocess.run
@@ -219,9 +227,9 @@ def _wait_status(xml: str, *keys: str, timeout: float = 10.0) -> dict[str, Any]:
 # 1. Превью играет трек из КЕША: имя по содержимому настроек, файл не перезаписывается
 # --------------------------------------------------------------------------- #
 FX_A: dict[str, Any] = {"denoise": {"on": True, "engine": "roformer", "mix": 40},
-                        "vst": []}
+                        "vst": [], "auto": False}
 FX_B: dict[str, Any] = {"denoise": {"on": True, "engine": "roformer", "mix": 90},
-                        "vst": []}
+                        "vst": [], "auto": False}
 
 
 def test_preview_voice_path_carries_the_settings_key(tmp_path: Path, bakers: Any) -> None:

@@ -5,24 +5,38 @@
 В _tmp сосуществуют два кэша:
 - pv_*.mp4 — превью-прокси плеера (build_preview_proxy);
 - proxy_<hash>.mp4 — 720p-прокси черновика (_proxy_path).
-Авто-очистка clean_tmp(outdir, proxies=False) перед новой нарезкой обязана беречь оба кэша,
-иначе каждая нарезка сбрасывала бы кэш черновика и замедляла последующие рендеры на десятки секунд.
-При ручной уборке clean_tmp(outdir, proxies=True) удаляются оба кэша.
-Функция proxy_size(outdir) должна суммировать размер обоих видов прокси.
+Авто-очистка clean_tmp(outdir, proxies=False) перед новой нарезкой обязана беречь ЖИВЫЕ
+прокси обоих видов (у них есть паспорт, и исходник на месте), иначе каждая нарезка сбрасывала
+бы кэш черновика и замедляла последующие рендеры на десятки секунд. Сироты (без паспорта)
+уходят — это и есть уборка. При ручной уборке clean_tmp(outdir, proxies=True) удаляются все.
+Размер живых прокси — classify_tmp(outdir)["live"]["bytes"] (он включает паспорта).
 """
 from core import draftrender
 
 
+def _live_proxy(tdir, name, src, data):
+    """Прокси с паспортом, как его пишет сборщик: иначе это сирота и тест проверял бы не то."""
+    p = tdir / name
+    p.write_bytes(data)
+    draftrender._write_passport(str(p), str(src))
+    return p
+
+
+def _src(tmp_path):
+    s = tmp_path / "cam.mp4"
+    s.write_bytes(b"\0" * 1024)
+    return s
+
+
 def test_clean_tmp_keeps_both_proxy_types(tmp_path):
-    """По умолчанию clean_tmp оставляет и pv_*.mp4, и proxy_*.mp4, удаляя остальной мусор."""
+    """По умолчанию clean_tmp оставляет живые pv_*.mp4 и proxy_*.mp4 (и их паспорта), удаляя остальной мусор."""
     tdir = tmp_path / "_tmp"
     tdir.mkdir()
+    src = _src(tmp_path)
 
-    pv = tdir / "pv_a.mp4"
-    pv.write_bytes(b"preview_data_123")  # 16 bytes
+    pv = _live_proxy(tdir, "pv_a.mp4", src, b"preview_data_123")  # 16 bytes
 
-    draft = tdir / "proxy_0123456789ab.mp4"
-    draft.write_bytes(b"draft_proxy_data_456")  # 20 bytes
+    draft = _live_proxy(tdir, "proxy_0123456789ab.mp4", src, b"draft_proxy_data_456")  # 20 bytes
 
     junk = tdir / "junk.wav"
     junk.write_bytes(b"junk_audio_bytes")  # 16 bytes
@@ -31,23 +45,24 @@ def test_clean_tmp_keeps_both_proxy_types(tmp_path):
 
     assert pv.is_file(), "pv_a.mp4 должен сохраниться"
     assert draft.is_file(), "proxy_*.mp4 должен сохраниться при авто-уборке"
+    assert (tdir / "pv_a.mp4.src.json").is_file(), "паспорт живого прокси должен сохраниться"
     assert not junk.exists(), "junk.wav должен быть удалён"
     assert freed == 16
 
 
 def test_clean_tmp_removes_all_proxies_when_proxies_true(tmp_path):
-    """При явной уборке (proxies=True) удаляются оба вида прокси и весь _tmp."""
+    """При явной уборке (proxies=True) удаляются оба вида прокси, их паспорта и весь _tmp."""
     tdir = tmp_path / "_tmp"
     tdir.mkdir()
+    src = _src(tmp_path)
 
-    pv = tdir / "pv_a.mp4"
-    pv.write_bytes(b"preview_data_123")  # 16 bytes
+    pv = _live_proxy(tdir, "pv_a.mp4", src, b"preview_data_123")  # 16 bytes
 
-    draft = tdir / "proxy_0123456789ab.mp4"
-    draft.write_bytes(b"draft_proxy_data_456")  # 20 bytes
+    draft = _live_proxy(tdir, "proxy_0123456789ab.mp4", src, b"draft_proxy_data_456")  # 20 bytes
 
     junk = tdir / "junk.wav"
     junk.write_bytes(b"junk_audio_bytes")  # 16 bytes
+    pp = sum((tdir / n).stat().st_size for n in ("pv_a.mp4.src.json", "proxy_0123456789ab.mp4.src.json"))
 
     freed = draftrender.clean_tmp(str(tmp_path), emit=lambda *a, **k: None, proxies=True)
 
@@ -55,22 +70,22 @@ def test_clean_tmp_removes_all_proxies_when_proxies_true(tmp_path):
     assert not draft.exists(), "proxy_*.mp4 должен быть удалён при proxies=True"
     assert not junk.exists(), "junk.wav должен быть удалён"
     assert not tdir.exists(), "папка _tmp должна быть очищена полностью"
-    assert freed == 16 + 20 + 16
+    assert freed == 16 + 20 + 16 + pp
 
 
-def test_proxy_size_counts_both_proxy_types(tmp_path):
-    """proxy_size должен учитывать и pv_*.mp4, и proxy_*.mp4, но не сторонние файлы."""
+def test_live_size_counts_both_proxy_types(tmp_path):
+    """Живые прокси обоих видов считаются вместе; сторонние файлы и сироты — нет."""
     tdir = tmp_path / "_tmp"
     tdir.mkdir()
+    src = _src(tmp_path)
 
-    pv = tdir / "pv_a.mp4"
-    pv.write_bytes(b"a" * 100)
+    _live_proxy(tdir, "pv_a.mp4", src, b"a" * 100)
 
-    draft = tdir / "proxy_0123456789ab.mp4"
-    draft.write_bytes(b"b" * 250)
+    _live_proxy(tdir, "proxy_0123456789ab.mp4", src, b"b" * 250)
 
-    junk = tdir / "junk.wav"
-    junk.write_bytes(b"c" * 500)
+    (tdir / "junk.wav").write_bytes(b"c" * 500)
+    (tdir / "pv_sirota.mp4").write_bytes(b"d" * 700)  # без паспорта — сирота, не живой
+    pp = sum((tdir / n).stat().st_size for n in ("pv_a.mp4.src.json", "proxy_0123456789ab.mp4.src.json"))
 
-    size = draftrender.proxy_size(str(tmp_path))
-    assert size == 350, f"proxy_size должен вернуть 350 (100+250), а вернул {size}"
+    live = draftrender.classify_tmp(str(tmp_path))["live"]["bytes"]
+    assert live == 350 + pp, f"живые прокси должны весить 350 + паспорта {pp}, а вышло {live}"

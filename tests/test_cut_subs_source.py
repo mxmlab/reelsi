@@ -3,11 +3,11 @@
 # Copyright (c) 2026 Maxim Si
 """Субтитры нарезки по словам исходника: правка блоков на шаге 1 не теряет слова.
 
-ПОЧЕМУ эти тесты существуют. При включённом втором движке текста субтитры пишутся в XML
-сразу при нарезке — только для оставленных кусков. Правка блоков пересобирала XML по
-субтитрам с текущего таймлайна: вернувшийся кусок приходил без слов (слова исходника
-нигде не сохранялись). Теперь слова исходника лежат в `<stem>.srcwords.json`, и каждая
-пересборка субтитров идёт через `core.cut_subs.subs_for_keep` — ровно как первая нарезка.
+ПОЧЕМУ эти тесты существуют. Правка блоков на шаге 1 пересобирает субтитры XML. Слова
+исходника лежат в `<stem>.srcwords.json` (их пишет нарезка со вторым проходом текста), и
+правка берёт из них слова вернувшихся кусков. Сама нарезка субтитров в XML не пишет
+(решение владельца 27.10): субтитры считает шаг 2. Флаг `text_subs` — старый признак клипов,
+нарезанных до этого решения; правка таких клипов работает по-старому.
 
 Фикстуры обезличены: слова придуманы, медиа-файлов нет (ffprobe подменён).
 Запуск: py -3.10 -m pytest tests/test_cut_subs_source.py -q -p no:cacheprovider
@@ -296,8 +296,12 @@ def pipe(monkeypatch, tmp_path):
     monkeypatch.setattr(pipeline.aicut, "warn_foreign_models", lambda *a, **k: None)
     monkeypatch.setattr(pipeline.draftrender, "clean_tmp", lambda *a, **k: None)
     monkeypatch.setattr(xml2ae, "write_srt_for", lambda *a, **k: None)
-    monkeypatch.setattr(pipeline.xmlbuild, "build", lambda cams, keep, offsets, out, **kw: {
-        "total_s": 3.0, "segments": len(keep)})
+    built: list[dict] = []
+
+    def fake_build(cams, keep, offsets, out, **kw):
+        built.append(kw)                      # аргументы сборки: что ушло в XML (sub_words)
+        return {"total_s": 3.0, "segments": len(keep)}
+    monkeypatch.setattr(pipeline.xmlbuild, "build", fake_build)
     ctc_words = [
         {"w": "первый", "start": 0.0, "end": 1.0, "prob": 0.99, "space_before": False},
         {"w": "второй", "start": 1.0, "end": 2.0, "prob": 0.99, "space_before": True},
@@ -305,16 +309,18 @@ def pipe(monkeypatch, tmp_path):
     ]
     text = " ".join(w["w"] for w in ctc_words)
     monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text, ctc_words))
-    monkeypatch.setattr(pipeline, "decide_markup", lambda *a, **k: (set(range(3)), set(), "", []))
+    # Слова нарезки — голова GigaAM через сервис (запасного пути нет, 30.10): подменяем сервис.
+    monkeypatch.setattr(pipeline.model_service, "transcribe", lambda wav, head, **k: ctc_words)
+    monkeypatch.setattr(pipeline, "decide_markup_voted", lambda *a, **k: (set(range(3)), set(), "", []))
     monkeypatch.setattr(pipeline, "_silence_bounds", lambda *a, **k: [])
-    stages = {"pauses": "speech", "sense": False, "dedupe": False,
+    stages = {"voice": False, "pauses": "speech", "sense": False, "dedupe": False,
               "refine": False, "breath": False, "draft": False}
     out = str(tmp_path / "out.xml")
 
     def run():
         pipeline.run("dummy.wav", ["cam1.mp4"], [0.0], out, 50.4,
                      stages=stages, emit=lambda *a, **k: None)
-    return {"run": run, "out": out}
+    return {"run": run, "out": out, "built": built}
 
 
 SUB_SRC = [
@@ -324,7 +330,9 @@ SUB_SRC = [
 ]
 
 
-def test_пайплайн_сохраняет_слова_исходника_и_флаг(monkeypatch, pipe):
+def test_пайплайн_со_вторым_проходом_пишет_srcwords_без_субтитров_и_флага(monkeypatch, pipe):
+    """Второй проход текста даёт слова исходника (для правок), но субтитров в XML нет:
+    решение владельца 27.10 — их считает шаг 2. Флага `text_subs` новая нарезка не ставит."""
     monkeypatch.setattr(pipeline.aicut, "cut_text_asr_engine", lambda *a, **k: "whisper:large-v3-turbo")
     monkeypatch.setattr(textpass, "text_pass",
                         lambda wav, words, engine, emit: (words, SUB_SRC))
@@ -332,8 +340,34 @@ def test_пайплайн_сохраняет_слова_исходника_и_ф
 
     with open(cut_subs.src_words_path(pipe["out"]), encoding="utf-8") as f:
         assert json.load(f) == SUB_SRC
+    assert pipe["built"], "сборка XML не вызывалась"
+    assert all(kw.get("sub_words") is None for kw in pipe["built"])
     with open(os.path.splitext(pipe["out"])[0] + ".project.json", encoding="utf-8") as f:
-        assert json.load(f).get("text_subs") is True
+        assert "text_subs" not in json.load(f)
+    stem = os.path.splitext(pipe["out"])[0]
+    assert not os.path.exists(stem + ".words.json")
+    assert not os.path.exists(stem + ".srt")
+
+
+@pytest.mark.parametrize("second_pass", [False, True])
+def test_старые_субтитры_снимаются_при_нарезке(monkeypatch, pipe, second_pass):
+    """Прошлая нарезка оставила .words.json и .srt. Новая XML без субтитров — их надо снять,
+    иначе шаг 2 или редактор примут их за свои субтитры к новому XML."""
+    stem = os.path.splitext(pipe["out"])[0]
+    with open(stem + ".words.json", "w", encoding="utf-8") as f:
+        f.write("[]")
+    with open(stem + ".srt", "w", encoding="utf-8") as f:
+        f.write("1\n")
+    if second_pass:
+        monkeypatch.setattr(pipeline.aicut, "cut_text_asr_engine", lambda *a, **k: "whisper:large-v3-turbo")
+        monkeypatch.setattr(textpass, "text_pass",
+                            lambda wav, words, engine, emit: (words, SUB_SRC))
+    else:
+        monkeypatch.setattr(pipeline.aicut, "cut_text_asr_engine", lambda *a, **k: "")
+    pipe["run"]()
+
+    assert not os.path.exists(stem + ".words.json")
+    assert not os.path.exists(stem + ".srt")
 
 
 def test_пайплайн_без_второго_прохода_ни_слов_ни_флага(monkeypatch, pipe):
@@ -374,3 +408,45 @@ def test_карта_слов_исходника_по_кускам():
     subs = cut_subs.subs_for_keep(SRC, KEEP_CUT)
     assert _n([x["w"] for x in subs]) == TEXTS_CUT
     assert cut_subs.subs_for_keep([], KEEP_CUT) is None
+
+
+# --------------------------------------------------------------------------- #
+# 9. Нарезка без субтитров (новый клип): правка блоков не пишет пустые сайдкары
+# --------------------------------------------------------------------------- #
+def test_правка_клипа_без_субтитров_не_пишет_сайдкары(tmp_path, client, fake_probe):
+    """XML без субтитров и без флага: правка не падает и не создаёт .words.json/.srt
+    (их пишет только шаг 2 и правка клипов со старым флагом)."""
+    xml = _first_cut(tmp_path, text_subs=False)
+    r = client.post("/api/clear_subs", json={"xml": xml}, headers=H)
+    assert r.get_json().get("ok"), r.get_json()
+    assert _subs_count(client, xml) == 0
+
+    d = _save(client, xml, [list(k) for k in KEEP_CUT])
+
+    assert d["note"] == ""
+    assert _subs_count(client, xml) == 0
+    assert not os.path.exists(os.path.splitext(xml)[0] + ".words.json")
+    assert not os.path.exists(os.path.splitext(xml)[0] + ".srt")
+
+
+# --------------------------------------------------------------------------- #
+# 10. Перенарезка (omni_cut): флаг прошлой нарезки не переносится
+# --------------------------------------------------------------------------- #
+def test_перенарезка_не_переносит_флаг_text_subs(tmp_path):
+    """Прошлый project.json с text_subs: true перезаписывается без флага. Иначе правка блоков
+    пересобрала бы субтитры, которых в XML нет. Сборку сайдкара вынесли в write_cut_project;
+    сам main (тяжёлый путь с моделями) тут не гоняем."""
+    from core import omni_cut
+    xml = str(tmp_path / "01_cam1.xml")
+    proj_path = os.path.splitext(xml)[0] + ".project.json"
+    write_project(proj_path, {"cams": ["cam1.mp4"], "offsets": [0.0], "fps": 60,
+                              "cam_return": 2, "scale": 50.4, "keep": [[0.0, 1.2]],
+                              "text_subs": True})
+
+    omni_cut.write_cut_project(xml, ["cam1.mp4"], [0.0], 2, 50.4,
+                               [(0.0, 1.2), (3.9, 5.1)], None)
+
+    with open(proj_path, encoding="utf-8") as f:
+        data = json.load(f)
+    assert "text_subs" not in data
+    assert data["keep"] == [[0.0, 1.2], [3.9, 5.1]]

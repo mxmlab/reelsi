@@ -215,8 +215,7 @@ no measurement was made, and the gain depends on the density of yellows in the c
 **Symptom.** Not a defect but a verification boundary: the pipeline is designed for several cameras (in the
 interface and in the CLI you choose from one to four), but was run live on two.
 
-**What is known.** The camera count is a parameter, not a constant: `build_queue(base, n_cams)` and
-`process_pair(cams, ...)` in `core/cutjob.py` accept a list of cameras (the docstring promises 1..4),
+**What is known.** The camera count is a parameter, not a constant: the pair queue accepts a list of cameras (the docstring promises 1..4),
 `core/align.py` lays the segments out over the cameras, and the XML and `.jsx` are assembled by the number of inputs.
 That is, the code is designed for three or four cameras, but has been verified on exactly two — the reference was taken on them,
 and on them the preview matches the build.
@@ -314,15 +313,25 @@ by hand: move the folder back to the podcast's place.
 
 ---
 
-## Pillow and filelock vulnerabilities with no fix yet
+## Pillow, filelock and rembg vulnerabilities with no fix yet
 
-**Symptom.** pip-audit in the `scan` job finds 43 advisories: 37 in pillow 12.3.0 and 6 in filelock 4.1.0. Without exceptions the step is red. Both packages are now excluded by name (`--ignore-vuln`), and the step is green.
+**Symptom.** pip-audit in the `scan` job finds 89 advisories in three packages: 42 in pillow 12.3.0, 44 in filelock 4.1.0 and 3 in rembg 2.0.69. Without exceptions the step is red. All of them are now excluded by name (`--ignore-vuln`), and the step is green.
 
-**What is known.** pillow 12.3.0 is fixed in 13.0.0, filelock 4.1.0 in 4.2.1. On PyPI as of 2026-10-24 those versions do not exist (the latest are pillow 12.3.0 and filelock 4.1.0), so there is nothing to upgrade to. filelock is pulled in transitively (it is not listed in requirements.txt); pillow is listed as `pillow>=10.0`, and the resolver picks 12.3.0.
+**What is known.** On PyPI as of 2026-12-05 there are no fixed releases for Python 3.10: pillow is fixed in 13.0.0 (the latest is 12.3.0), filelock in 4.2.1, 4.2.12 and 4.3.0 (the latest is 4.1.0), rembg in 2.0.75 and 2.0.82 (the latest for Python 3.10 is 2.0.69). filelock is pulled in transitively (it is not listed in requirements.txt); pillow is listed as `pillow>=10.0`, and the resolver picks the version. All the rembg advisories are in rembg's built-in HTTP server (`rembg s`); Reelsi does not start it and calls rembg as a library. The exception list is by name: every new entry in the advisory database turns the step red again. The project is no longer maintained, so the `scan` step in CI will turn red over time — this is expected.
 
-**Not checked.** Whether Reelsi calls the vulnerable code of each of the 43 advisories has not been checked: the exception covers the list as a whole. The audit was run separately (pip-audit -r requirements.txt -f json in a clean python:3.10); pip-audit was not run in this change.
+**Not checked.** Whether Reelsi calls the vulnerable code of each pillow and filelock advisory has not been checked: the exception covers the list as a whole. For rembg it was checked by reading the code: the rembg server is never started.
 
 **What to do when the fixes ship.** Remove `--ignore-vuln` for these IDs from the pip-audit line of the `scan` job in `.github/workflows/ci.yml` and from the `PIP_AUDIT_IGNORES` tuple in `tests/test_ci_scan.py` (the two must match; `tools/slice_check.py` reads the ci.yml line itself). If needed, raise `pillow>=` in `requirements.txt`.
+
+---
+
+## GigaAM v4 cuts worse than v3 on the edits benchmark
+
+**Symptom.** With `gigaam:v4_ctc` chosen as the cutting engine, cutting makes more mistakes than on GigaAM v3 CTC. Measured on 05.12.2026 on 60 clips with the owner's edits (three speakers, 20 clips each), the "Voice and pauses" stage with the general model: error cost 4.73 per minute of output with v4 words against 4.20 with v3 words (+12 %); owner cuts that go through a word, 505 against 424; recognition 129 s against 96 s. That is why the default cutting engine stays GigaAM v3 CTC.
+
+**What is known.** The general model of the "Voice and pauses" stage was trained on v3 timings — this is part of the reason. The old heads behave as before under the new `gigaam` 1.0.0 package: v3 CTC gives the same text in 56 clips of 60 (one word differs in each of the other four), and the "Voice" stage makes the same errors.
+
+**Not checked.** Retraining the stage's model on v4 words. The `gigaam:v4_rnnt` head for subtitles on a large set.
 
 ---
 
@@ -339,8 +348,9 @@ to say in the README that one path is verified than to pretend that all three ar
 ## Technical debt
 
 Not defects but debt: today it does not go off, but it determines how much the next edit costs.
-Below is what remained open; the numbers were counted from the code on 2026-09-23, and the method of counting is named in
-the item itself. What was closed after the external review of 2026-09-22 — one line per item at the end of
+Below is what remained open; the numbers were counted from the code on 2026-09-23, and the sections
+Long functions and Frontend were counted from the code on 2026-10-24;
+the method of counting is named in the item itself. What was closed after the external review of 2026-09-22 — one line per item at the end of
 the section.
 
 ### Preview sound: the graph and the Firefox limitation
@@ -365,22 +375,49 @@ is Chromium-based (Chrome, Edge, Brave). The guard — `tests/test_preview_audio
 behaves on a very long clip. The live plug-in host on a mono device is still
 not checked (see the section above).
 
-### `scene_plan` — 885 lines
+### Long functions
 
-**Symptom.** One function assembles the whole scene: to fix any part of it, you have to read
-it entirely.
+**Symptom.** To fix any part of such a function, you have to read it entirely.
 
-**What is known.** The function was split into nine `plan_*` modules (subtitles and highlights, intro,
-intro data for the template, inserts, music and transitions, camera, word preparation, asset folders and
-fonts, frame decoration — the plate, the progress bar, the caption, the disclaimer), and at the same time the overflow
-of style parameters went away: the style is read ONCE into a structure (`core/xml2ae/plan_style.py`,
-`read_style`), and the blocks then take ready values. Currently `scene_plan`
-(`core/xml2ae/build.py`, lines 393–1277) is 885 lines, down from 1213; the lines starting with
-`if`/`elif`/`for`/`while`/`except` number 28, down from 60 (the same count over the function's text). Each extraction was
-verified by a byte-for-byte comparison of the assembled `.jsx` and the plan on real videos.
+**What is known.** The numbers were counted on 2026-10-24. Length is counted from the `def` line to the
+last line of the function, including nested functions, by AST, over all `.py` files in git, except
+`tests/`. Longer than 200 lines — 26 functions; longer than 400 — 5. Complexity: ruff `C901` with the
+default threshold of 10 — 243 functions in the whole repository, 200 without `tests/`. The five longest:
 
-**What has NOT been checked.** It was not split further: the remainder is the assembly of the template substitutions, and the cost of
-the next step has not been measured.
+| Function | File | Lines |
+|---|---|---|
+| `plan_intro_tpl` | `core/xml2ae/plan_intro_tpl.py` | 848 |
+| `plan_subs` | `core/xml2ae/plan_subs.py` | 611 |
+| `plan_intro` | `core/xml2ae/plan_intro.py` | 527 |
+| `scene_plan` | `core/xml2ae/build.py` (from line 326) | 499 |
+| `main` | `core/omni_cut.py` | 492 |
+
+The history of `scene_plan`: the function was split into nine `plan_*` modules (subtitles and highlights,
+intro, intro data for the template, inserts, music and transitions, camera, word preparation, asset folders
+and fonts, frame decoration — the plate, the progress bar, the caption, the disclaimer), and at the same time
+the overflow of style parameters went away: the style is read ONCE into a structure (`core/xml2ae/plan_style.py`,
+`read_style`), and the blocks then take ready values. Now `scene_plan` (`core/xml2ae/build.py`, from line 326)
+is 499 lines, down from 1213; the lines starting with `if`/`elif`/`for`/`while`/`except` number 13, down
+from 60 (the same count over the function's text). Each extraction was verified by a byte-for-byte
+comparison of the assembled `.jsx` and the plan on real videos.
+
+**What has NOT been checked.** It was not split further: the remainder is the assembly of the template
+substitutions, and the cost of the next step has not been measured.
+
+### Frontend: one shared scope, no modules
+
+**Symptom.** 21 files `static/app/*.js` are loaded in the order of their names into one shared browser
+scope; any name is visible to all the files, and the dependency graph between the files is recorded nowhere.
+
+**What is known.** 20,312 lines, more than 1600 top-level names, 0 `import`/`export`, 156 `innerHTML`,
+256 `onclick=` attributes. What holds it: `node --check` of each file in CI (syntax only) and
+`tests/test_js_toplevel_names.py` — one top-level name in two places (a silent override of `function`, or
+a `SyntaxError` on loading the second file with the same `let`/`const`) and the names in inline `on…="…"`
+handlers that are not among the declarations (the click silently does nothing).
+
+**What has NOT been checked.** There are no types. `tsc --checkJs`: files without `import`/`export` are
+treated by TypeScript as scripts in a shared scope — exactly as the browser loads them; how many errors it
+gives at startup has not been measured.
 
 ### Routes and functions without tests
 
@@ -398,7 +435,7 @@ the video card (`tests/test_omni_asr_units.py`); the two defects the tests found
 bypassing the retries and an undeletable temporary wav — have been fixed.
 Line coverage (pytest-cov, `api/`, `core/`, `tools/`) — 78.5 %; in CI the `test` job fails below
 77 %. It was 74 %: tests were added for `core/asr_backends.py` (47 → 95 %), `core/ctc_asr.py` (0 → 98 %),
-`core/cutjob.py` (43 → 100 %) and the pure logic of `tools/` (7 → 32 %). The tests found two defects — both
+the classic cutjob module (43 → 100 %, removed together with the classic path) and the pure logic of `tools/` (7 → 32 %). The tests found two defects — both
 fixed: word alignment was silently discarded (`emit(..., line=...)` raised a TypeError) and the counter
 of empty accents in `tools/intro_rules.py` was overstated by 1.
 
@@ -429,6 +466,31 @@ measurement over the 34 functions of the template (`tests/test_jsx_stand_cover.p
 **Two pid tests of the model service fail under a venv on Windows.** The full suite in a new environment is
 green except for these two. The cause is a quirk of the venv launcher on Windows (noted during the torch
 update, commit 8c7d0f67).
+
+### Open 2026-12-05: some tests depend on the run order
+
+**Symptom.** Some of the cutting tests are green only in the full run. If a file is run in a separate
+process on a machine without the `gigaam` package (which is how CI is set up), the tests turn red: the
+cut falls back to the CTC engine, bypassing the substituted recognition (`model_service.transcribe`),
+and fails with "the service does not start".
+
+**What is known.** `model_service._install_subst` puts a `gigaam` stub into `sys.modules` and does not
+restore it. After that `gigaam_installed()` answers "installed" for all the following tests of the same
+worker. The places found are closed by substituting `core.aicut.config.gigaam_installed` in the tests
+themselves: `tests/test_r11_la_cut_guard.py`, `tests/test_r11_lj_cover.py`, `tests/test_pipeline_stages.py`,
+`tests/test_voice_stage.py`, `tests/test_parallel_cut.py`. The root cause is not removed. For the same
+reason (a worker neighbour changes `sys.path`), `tests/test_nulls_on_top.py` now adds `tools/` to the path
+itself. Rare failures of `tests/test_omni_asr_units.py` on Linux in the full run were of the same kind
+(`test_ensure_weights_повтор_после_обрыва`, `test_cloud_429_ждёт_и_потом_сдаётся`): a background thread
+left by a neighbouring test called the patched `time.sleep`, and its pauses got into the test's list.
+Closed in the `no_sleep` fixture (it records only its own thread's pauses); which test leaves the thread
+was not looked for. On 2026-12-05 one Linux run out of eight lost two pytest workers
+(`node down: Not properly terminated`) and hung until the timeout; the cause was not found, it did not
+reproduce, and unrelated work was running on the same machine at the time.
+
+**What has NOT been checked.** Isolating this substitution in conftest or in the service itself. Other
+tests that may rely on the same side effect: the search was done by running each file in a separate
+process on Linux; the order of tests inside a file was not varied.
 
 ### Closed after the 2026-09-22 review
 
@@ -524,3 +586,13 @@ update, commit 8c7d0f67).
   executed them (`tests/test_clip_speaker.py`, `tests/test_two_speakers.py`, `tests/test_ui_static.py`,
   `tests/test_ui_behavior.py`). The guard — `tests/test_gen_btn.py`: the lines `function aiInsertsRun`,
   `function aiInsertsMore`, `function spkInsTarget` are in no `static/app/*.js`.
+
+### Closed 2026-10-24
+
+- **No lock file** — closed: `constraints.txt` with the exact versions of the whole dependency closure.
+  It is generated by `tools/make_constraints.py` from the verified environment (`--check` compares the
+  file with the environment). The installers `install.ps1`/`install.sh`, CI and the Linux-check image
+  use it; pip-audit checks exactly these versions. The guard — `tests/test_constraints.py`. `torch` is
+  not in the file: the installers install it for the video card.
+
+- **Two cutting engines** — closed: the classic path (the stage-run route of the job API, the cutjob module, the reelsi.py CLI, "by loudness") and `omni_cut.py --mode old` are removed, one engine remains; without the gigaam package — a fallback to `ctc:ru` (IoU 0.977 with GigaAM on a live clip); the `reelsi` command starts the interface.

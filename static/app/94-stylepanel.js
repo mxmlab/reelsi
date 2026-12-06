@@ -387,6 +387,50 @@ function toggleExpanded(id) {
   return next;
 }
 
+// Панель в окне превью (#aewstyle): там она прокручивается сама, и только тут действуют
+// аккордеон слоёв и докрутка к раскрытому. На главной странице панель не трогаем — там
+// прокручивается страница.
+function stInAew() {
+  const host = document.getElementById('stpanel');
+  return !!(host && typeof host.closest === 'function' && host.closest('#aewstyle'));
+}
+
+// Аккордеон в превью: открыли слой — остальные слои сворачиваются. Раскрытость групп ВНУТРИ
+// слоёв не трогаем: она помнится как раньше.
+function stCollapseOtherLayers(keepId) {
+  for (const l of ((STSCHEMA && STSCHEMA.layers) || [])) {
+    if (l.id === keepId || !isExpanded(l.id)) continue;
+    toggleExpanded(l.id);
+    stSyncLayer(l);
+  }
+}
+
+// Привести строку слоя и его тело к сохранённому состоянию раскрытия.
+function stSyncLayer(layer) {
+  const open = isExpanded(layer.id);
+  const row = document.querySelector('.stlayer[data-tw="' + layer.id + '"]');
+  const tw = row ? row.querySelector('.sttw') : null;
+  if (tw) {
+    tw.classList.toggle('open', open);
+    tw.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  const body = document.getElementById('stbody_' + layer.id);
+  if (body) body.style.display = (open && isNodeOn(layer)) ? '' : 'none';
+}
+
+// Докрутка в превью: раскрыли группу или слой, а её содержимое ушло ниже видимой части —
+// панель плавно докручивает так, чтобы строка заголовка встала у верха. Контейнер — сама
+// панель (не окно страницы), поэтому scrollIntoView тут не годится.
+function stRevealRow(row) {
+  const host = document.getElementById('stpanel');
+  if (!row || !host || !stInAew()) return;
+  const hr = host.getBoundingClientRect();
+  const br = row.parentNode.getBoundingClientRect();
+  const rr = row.getBoundingClientRect();
+  if (br.bottom <= hr.bottom && rr.top >= hr.top) return;
+  host.scrollTo({ top: host.scrollTop + (rr.top - hr.top), behavior: 'smooth' });
+}
+
 // ---- указка на группу панели ----
 // Строка слоя или группы по id схемы: строки панели помечены data-tw (renderStylePanel).
 // Две двери, а не один селектор с запятой: заглушка DOM в node-стендах разбирает
@@ -447,22 +491,44 @@ function getStyleParent() {
   return orig;
 }
 
+// Значение ключа стиля для панели: что в стиле, а если там ключа нет (undefined/null) —
+// дефолт из базы (STSCHEMA.base = styles.BASE). Одна дверь и для галок (isNodeOn), и для
+// условий показа (stShowIfOk): иначе поле с галкой, включённой по умолчанию, пряталось бы
+// у стиля, в котором этого ключа нет.
+function stVal(key) {
+  const s = CURSTYLE || {};
+  if (s[key] !== undefined && s[key] !== null) return s[key];
+  return (STSCHEMA && STSCHEMA.base) ? STSCHEMA.base[key] : undefined;
+}
+
+// Условие показа поля или группы (`show_if` схемы). Вид `{key, eq|ne|in}` сравнивает
+// значение ключа (stVal); `{any: [...]}` — хотя бы одно из вложенных, `{all: [...]}` — все.
+// Вложенные — тем же видом. Одна функция и для отрисовки, и для updateStyleVisibility.
+function stShowIfOk(c) {
+  if (!c) return true;
+  if (Array.isArray(c.any)) return c.any.some((x) => stShowIfOk(x));
+  if (Array.isArray(c.all)) return c.all.every((x) => stShowIfOk(x));
+  if (!c.key) return true;
+  const val = stVal(c.key);
+  if (c.eq !== undefined) return val === c.eq;
+  if (c.ne !== undefined) return val !== c.ne;
+  if (c.in !== undefined) return Array.isArray(c.in) && c.in.includes(val);
+  return true;
+}
+
 function isNodeOn(item) {
   if (!item || !item.toggle) return true;
   const s = CURSTYLE || {};
   if (item.toggle === 'disclaimer') {
     return s.disclaimer !== '';
   }
-  const baseDef = (STSCHEMA && STSCHEMA.base) ? STSCHEMA.base[item.toggle] : false;
   // Галка Камеры 2 при замкнутой цепи повторяет галку Камеры 1: своего значения в
   // старом стиле нет вовсе, и группа не должна выглядеть выключенной, пока цвет
   // Камеры 1 включён (показ серых полей живёт под этой же галкой).
   if (item.toggle === 'lm2_on' && s.lm2_link !== false) {
-    const baseLm = (STSCHEMA && STSCHEMA.base) ? STSCHEMA.base.lm_on : false;
-    return Boolean((s.lm_on !== undefined && s.lm_on !== null) ? s.lm_on : baseLm);
+    return Boolean(stVal('lm_on'));
   }
-  const val = (s[item.toggle] !== undefined && s[item.toggle] !== null) ? s[item.toggle] : baseDef;
-  return Boolean(val);
+  return Boolean(stVal(item.toggle));
 }
 
 // Строка блока «Трек ролика» — ТЕМ ЖЕ составом, что строка ручки панели (.strow
@@ -617,10 +683,17 @@ function renderStylePanel() {
         ctl1.style.alignItems = 'center';
         ctl1.style.gap = '4px';
 
+        // Группа без полей (только галка, например «Слова с глитчем») раскрывать нечего:
+        // треугольника нет, колонка остаётся на месте — спейсер, как у полей без числа.
+        const hasBody = Boolean(item.items && item.items.length);
         const tw = document.createElement('span');
-        tw.className = 'sttw' + (open ? ' open' : '');
-        tw.setAttribute('aria-expanded', open ? 'true' : 'false');
-        tw.textContent = '';
+        if (hasBody) {
+          tw.className = 'sttw' + (open ? ' open' : '');
+          tw.setAttribute('aria-expanded', open ? 'true' : 'false');
+          tw.textContent = '';
+        } else {
+          tw.className = 'sttw-spacer';
+        }
         ctl1.appendChild(tw);
 
         if (item.fx) {
@@ -673,6 +746,17 @@ function renderStylePanel() {
           lbl.style.gap = '6px';
           lbl.appendChild(btnLink);
         }
+        // «!» справа от подписи — той же разметкой, что у полей (span.i + data-t, tipArm
+        // армит его вместе с панелью). Клик по «!» не раскрывает группу: за справкой идут
+        // наведением, а не для того, чтобы открыть группу.
+        if (item.tip) {
+          const gTip = document.createElement('span');
+          gTip.className = 'i';
+          gTip.dataset.t = t(item.tip);
+          gTip.textContent = '!';
+          gTip.onclick = (e) => { e.stopPropagation(); };
+          lbl.appendChild(gTip);
+        }
         gRow.appendChild(lbl);
 
         // col 4: кнопка сброса в колонке значений (180px)
@@ -703,10 +787,12 @@ function renderStylePanel() {
         }
 
         const toggleGroup = () => {
+          if (!hasBody) return;
           const n = toggleExpanded(item.id);
           tw.classList.toggle('open', n);
           tw.setAttribute('aria-expanded', n ? 'true' : 'false');
           gBody.style.display = (n && isNodeOn(item)) ? '' : 'none';
+          if (n) stRevealRow(gRow);
         };
 
         gRow.onclick = (e) => {
@@ -1307,9 +1393,11 @@ function renderStylePanel() {
 
     const toggleLayer = () => {
       const n = toggleExpanded(layer.id);
+      if (n && stInAew()) stCollapseOtherLayers(layer.id);
       tw.classList.toggle('open', n);
       tw.setAttribute('aria-expanded', n ? 'true' : 'false');
       lBody.style.display = (n && isNodeOn(layer)) ? '' : 'none';
+      if (n) stRevealRow(lRow);
     };
 
     lRow.onclick = (e) => {
@@ -1348,7 +1436,11 @@ function initNumDrag(span, input, field) {
   const limMin = field.lim_min != null ? field.lim_min : (field.min != null ? field.min : -Infinity);
   const limMax = field.lim_max != null ? field.lim_max : (field.max != null ? field.max : Infinity);
 
+  // Ввод открыт: подтверждение однократное. Без флага blur, который приходит следом за
+  // Enter или Tab (фокус уходит с input), подтверждал бы значение второй раз.
+  let editing = false;
   const openEdit = () => {
+    editing = true;
     span.style.display = 'none';
     input.style.display = '';
     input.value = span.textContent;
@@ -1357,6 +1449,9 @@ function initNumDrag(span, input, field) {
   };
 
   const cancelEdit = () => {
+    // Esc отменяет ввод: флаг снимаем ДО возврата фокуса, иначе blur подтвердил бы
+    // откаченное значение (и поднял бы «стиль изменён»).
+    editing = false;
     input.value = span.textContent;
     input.style.display = 'none';
     span.style.display = '';
@@ -1364,6 +1459,8 @@ function initNumDrag(span, input, field) {
   };
 
   const commitInput = () => {
+    if (!editing) return;
+    editing = false;
     input.style.display = 'none';
     span.style.display = '';
     const raw = String(input.value).replace(/^\+/, '');
@@ -1465,7 +1562,17 @@ function initNumDrag(span, input, field) {
     window.addEventListener('mouseup', onUp);
   });
 
+  // Tab подтверждает ввод и сразу открывает СЛЕДУЮЩЕЕ видимое значение панели (Shift+Tab —
+  // предыдущее): набрал число и едешь дальше, не трогая мышь. preventDefault — иначе фокус
+  // уйдёт по DOM, а не на следующее число.
+  span._stOpenEdit = openEdit;
   input.addEventListener('keydown', (e) => {
+    // Enter, Esc и Tab обслуживает само поле. stopPropagation нужен: обработчик Escape окна
+    // (50-chrome.js, MODAL_STACK) слушает документ в фазе всплытия и закрыл бы превью
+    // вместе с отменой ввода.
+    if (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Tab') {
+      if (e.stopPropagation) e.stopPropagation();
+    }
     if (e.key === 'Enter') {
       if (e.preventDefault) e.preventDefault();
       commitInput();
@@ -1473,12 +1580,34 @@ function initNumDrag(span, input, field) {
     } else if (e.key === 'Escape') {
       if (e.preventDefault) e.preventDefault();
       cancelEdit();
+    } else if (e.key === 'Tab') {
+      if (e.preventDefault) e.preventDefault();
+      commitInput();
+      stNumStep(span, e.shiftKey ? -1 : 1);
     }
   });
 
   input.addEventListener('blur', () => {
     commitInput();
   });
+}
+
+// Tab по панели: следующее (dir = 1) или предыдущее (dir = -1) значение в порядке DOM всей
+// панели. Видимое — offsetParent не null: скрытые show_if, выключенные и свёрнутые группы
+// Tab пропускает и сам не раскрывает. Дошли до края — фокус остаётся на текущем значении.
+function stNumStep(fromSpan, dir) {
+  const host = document.getElementById('stpanel');
+  if (!host) return;
+  const all = Array.from(host.querySelectorAll('span.stnum-val'));
+  const i = all.indexOf(fromSpan);
+  if (i < 0) return;
+  for (let k = i + dir; k >= 0 && k < all.length; k += dir) {
+    if (all[k].offsetParent !== null && typeof all[k]._stOpenEdit === 'function') {
+      all[k]._stOpenEdit();
+      return;
+    }
+  }
+  fromSpan.focus();
 }
 
 function createAngleDial(key, field) {
@@ -2049,21 +2178,10 @@ function stEdit() {
 
 function updateStyleVisibility() {
   if (!STSCHEMA || !STSCHEMA.layers) return;
-  const s = CURSTYLE || {};
-
-  function evalShowIf(showIf) {
-    if (!showIf || !showIf.key) return true;
-    const val = s[showIf.key];
-    if (showIf.eq !== undefined) return val === showIf.eq;
-    if (showIf.ne !== undefined) return val !== showIf.ne;
-    if (showIf.in !== undefined) return Array.isArray(showIf.in) && showIf.in.includes(val);
-    return true;
-  }
-
   function walk(items) {
     for (const item of items) {
       if (item.type === 'field') {
-        const vis = evalShowIf(item.show_if);
+        const vis = stShowIfOk(item.show_if);
         const row = document.getElementById('strow_' + item.key);
         const sldRow = document.getElementById('stslider_row_' + item.key);
         if (row) row.style.display = vis ? '' : 'none';
@@ -2074,6 +2192,11 @@ function updateStyleVisibility() {
           else sldRow.style.display = isExpanded('field_' + item.key) ? '' : 'none';
         }
       } else if (item.type === 'group' || item.id) {
+        // show_if группы прячет весь её блок (stgroup-box) — и галку, и тело.
+        if (item.type === 'group' && item.show_if) {
+          const gb = document.querySelector('.stgroup-box[data-group="' + item.id + '"]');
+          if (gb) gb.style.display = stShowIfOk(item.show_if) ? '' : 'none';
+        }
         if (item.toggle) {
           const on = isNodeOn(item);
           const safeId = item.type === 'group' ? item.id.replace(/\./g, '_') : item.id;

@@ -162,7 +162,8 @@ def test_engine_and_mix_survive_profile_roundtrip(tmp_path: Path,
                 "vst": [], "cut": True, "final": True}
         key, _path = speakers.save("Спикер " + engine, {"voice_fx": good})
         assert speakers.load(key) is not None
-        assert voicefx.normalize_fx(speakers.load(key)["voice_fx"]) == good, engine
+        # нормализация добавляет автозвук (по умолчанию включён) — он и в ожидании
+        assert voicefx.normalize_fx(speakers.load(key)["voice_fx"]) == dict(good, auto=True), engine
     for bad in ({"denoise": {"engine": "roformer_hard"}},
                 {"denoise": {"engine": 5}},
                 {"denoise": {"engine": None}},
@@ -396,7 +397,8 @@ def _fake_ffmpeg(calls: list[list[str]], src_seconds: float = 1.0):
             seconds = _duration(cmd[cmd.index("-i") + 1])
         except Exception:
             seconds = src_seconds                  # файл камеры — не WAV
-        _write_wav(cmd[-1], seconds, rate=rate, channels=channels)
+        if cmd[-1] != "-":                     # «-» — вывод в никуда (замер громкости), файла нет
+            _write_wav(cmd[-1], seconds, rate=rate, channels=channels)
         return subprocess.CompletedProcess(cmd, 0, "", "")
     return fake_run
 
@@ -448,9 +450,10 @@ def test_roformer_render_runs_own_environment_and_resamples(
     sep: list[list[str]] = []
     monkeypatch.setattr(voicefx.subprocess, "run", _fake_ffmpeg(ffmpeg))
     monkeypatch.setattr(voicefx, "_run_child", _fake_separator(sep))
+    _service_grants(monkeypatch)
     out = tmp_path / "out.wav"
 
-    voicefx.render(cam1, {"denoise": {"on": True, "engine": "roformer", "mix": 70}},
+    voicefx.render(cam1, {"denoise": {"on": True, "engine": "roformer", "mix": 70}, "auto": False},
                    str(out))
 
     assert out.is_file(), "рендер не положил результат"
@@ -477,6 +480,7 @@ def test_roformer_render_keeps_length_when_model_is_short(
     _put_model("roformer")
     monkeypatch.setattr(voicefx.subprocess, "run", _fake_ffmpeg([]))
     monkeypatch.setattr(voicefx, "_run_child", _fake_separator([], seconds=0.8))
+    _service_grants(monkeypatch)
     out = tmp_path / "out.wav"
     voicefx.render(cam1, {"denoise": {"on": True, "engine": "roformer", "mix": 100}},
                    str(out))
@@ -504,6 +508,7 @@ def test_roformer_render_failure_is_reported(
     monkeypatch.setattr(voicefx.subprocess, "run", _fake_ffmpeg([]))
     monkeypatch.setattr(voicefx, "_run_child",
                         lambda *a, **k: voicefx._ChildRun([], [], 3))
+    _service_grants(monkeypatch)
     with pytest.raises(ReelsiError) as e:
         voicefx.render(cam1, {"denoise": {"on": True, "engine": "roformer"}},
                        str(tmp_path / "out.wav"))
@@ -652,3 +657,45 @@ def _wait_install(timeout: float = 15.0) -> None:
     while voicefx_sep.JOB["running"] and time.time() < deadline:
         time.sleep(0.02)
     assert not voicefx_sep.JOB["running"], "установка не закончилась за отведённое время"
+
+
+class _GrantedLease:
+    """Аренда, которую сервис выдал сразу: тесты рендера проверяют шумодав, а не очередь."""
+
+    def __init__(self, *_a: Any, **_k: Any) -> None:
+        self.offline = False
+
+    def open(self) -> "_GrantedLease":
+        return self
+
+    def wait(self, cancel: Any = None, every: float = 1.0) -> bool:
+        return True
+
+    def close(self) -> None:
+        pass
+
+
+def _service_grants(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сервис моделей на месте и выдаёт аренду `roformer` сразу (очередь здесь не проверяется)."""
+    from core import model_service
+    monkeypatch.setattr(model_service, "Lease", _GrantedLease)
+
+
+def test_roformer_без_сервиса_не_запускается(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сервиса нет (аренда offline): ошибка `roformer_no_service`, программа не стартует.
+
+    Раньше здесь шёл файловый замок `gpu_lock` и программа запускалась. Файловый замок не видит
+    моделей сервиса, поэтому запасного пути нет. Мутация: вернуть ветку `offline` с замком — красный.
+    """
+    from core import model_service
+
+    def no_service(*_a: Any, **_k: Any) -> Any:
+        raise model_service.ServiceUnavailable("тест: сервиса нет")
+
+    monkeypatch.setattr(model_service, "call", no_service)
+    ran: list[int] = []
+    with pytest.raises(ReelsiError) as e:
+        with voicefx._roformer_slot(lambda *a, **k: None, None):
+            ran.append(1)
+    assert e.value.code == "roformer_no_service"
+    assert ran == [], "программа RoFormer запустилась без сервиса моделей"

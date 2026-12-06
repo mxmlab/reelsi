@@ -58,7 +58,9 @@ function stateObj(){return {
   cams:nCams(),CAMDIRS,CAMFILES,CAMFROM,QUEUE,newonly:$('newonly').checked,
   dedupe:(CUT_STAGES&&CUT_STAGES.dedupe!==undefined)?!!CUT_STAGES.dedupe:false,
   cut_stages:CUT_STAGES,
-  cut_thresholds:CUT_THRESHOLDS,
+  // прогонов решения на запуск «Кастом» (select рядом с кнопкой): выбор переживает F5
+  // как ступени; пусто = как в настройках. В ai_config он НЕ уходит — это разовый выбор.
+  cut_votes_custom:val('cut_votes_custom'),
   // genBusy — мгновенный флаг «идёт генерация», в состояние НЕ пишется: иначе
   // flushSave успевает сохранить залипшую «…», и она переживает F5 навсегда —
   // гвардия двойного клика глотает нажатия, а снять некому (поймано 2026-08-10).
@@ -156,8 +158,9 @@ function applyState(s){try{
   if(Array.isArray(s.QUEUE))QUEUE=s.QUEUE;
   if(s.newonly!=null)$('newonly').checked=!!s.newonly;   // «только новые» — рабочая настройка, а не разовая галка
   if(s.cut_stages&&typeof s.cut_stages==='object')CUT_STAGES=Object.assign({},s.cut_stages);
+  // чужое/битое значение не ставим: select примет только «» и пункты 1..3 — иначе выбор молча сбросится
+  if(['','1','2','3'].includes(String(s.cut_votes_custom))&&$('cut_votes_custom'))$('cut_votes_custom').value=String(s.cut_votes_custom);
   if(s.dedupe!=null&&(CUT_STAGES.dedupe===undefined||!s.cut_stages))CUT_STAGES.dedupe=!!s.dedupe;   // «чистка дублей» — переживает F5, как соседние галки
-  if(s.cut_thresholds&&typeof s.cut_thresholds==='object')CUT_THRESHOLDS=Object.assign({},s.cut_thresholds);
   if(Array.isArray(s.CLIPS)){CLIPS=s.CLIPS;
     // Старое состояние могло сохранить залипшую «…» (genBusy в JSON, поймано
     // 2026-08-10) — после восстановления кнопки генерации обязаны быть живыми.
@@ -195,7 +198,6 @@ function applyState(s){try{
     if(s.aemusic&&CURSTYLE.music_src==null)CURSTYLE.music_src=s.aemusic;
     if(s.aemusicdir&&CURSTYLE.music_dir==null)CURSTYLE.music_dir=s.aemusicdir;}
   if(s.subengine!=null){SUBWANT=asrMigrate(s.subengine);const se=$('subengine');if(se&&se.options.length)se.value=SUBWANT;}
-  // s.selfcheck_model и устаревшие ключи в старом состоянии просто игнорируем
   // Список спикеров грузится асинхронно — запоминаем выбор, ставит его loadSpeakers
   if(s.speaker!=null){SPKSAVED=s.speaker;const sp=$('speaker');if(sp&&sp.options.length>1)sp.value=s.speaker;spkEditUI();}
   // Вкладка «Видео»: запрос и референсы ставим сразу, остальное — когда fillVideoControls

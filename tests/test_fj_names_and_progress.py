@@ -133,8 +133,6 @@ def test_batch_stages_aep_then_render(xml_mismatch, tmp_path, monkeypatch):
             return 0
 
     monkeypatch.setattr(render_job.subprocess, "Popen", FakePopen)
-    monkeypatch.setattr(render_job, "run_proc_master",
-                        lambda *a, **k: (0 if False else None))  # заглушка-нет
 
     # вместо запуска процесса проверим только стадии через прямой вызов функций
     # перехода: после «сборки» элемент в aep, перед aerender — в render

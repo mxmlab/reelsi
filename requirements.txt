@@ -32,12 +32,18 @@ torchaudio
 torchvision>=0.20
 
 # --- core ---
+# scikit-learn: training of the general voice-cut model is shipped as JSON; at run time it is
+# needed by the self-training of the voice step (VD), so it lives here, not in requirements-dev.
+scikit-learn>=1.3,<2
 # web UI (webui.py) and /api/*
 flask>=3.0
 numpy>=1.26,<3
 # camera sync (cross-correlation), VAD
 scipy>=1.11
 soundfile>=0.12,<1
+# onnxruntime (FireRedVAD for the voice cut step) is installed by install.ps1 / install.sh,
+# only if neither onnxruntime nor onnxruntime-gpu is importable: the two packages conflict in
+# one environment (see core/ort_gpu.py). Either one works.
 # SSM repeat detection, resampling
 librosa>=0.10,<1.0
 # interactive CLI (reelsi.py)

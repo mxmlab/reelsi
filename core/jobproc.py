@@ -24,7 +24,7 @@ import os
 import subprocess
 import threading
 import time
-from typing import Any, Callable
+from typing import IO, Any, Callable
 
 from core.applog import get_logger
 from core.jobstate import kill_tree
@@ -45,7 +45,8 @@ def run_watched(cmd: list[str], on_line: Callable[[str], bool], *,
                 stall_sec: float,
                 on_stall: Callable[[], None] | None = None,
                 on_dead: Callable[[], None] | None = None,
-                kill: Callable[[Any], None] | None = None) -> int:
+                kill: Callable[[Any], None] | None = None,
+                stdout_to: IO[bytes] | None = None) -> int:
     """Запустить `cmd`, читать его вывод строками и следить за ним до конца.
 
     `on_line(raw)` получает строку как есть (с переводом строки) и возвращает True, если
@@ -54,10 +55,15 @@ def run_watched(cmd: list[str], on_line: Callable[[str], bool], *,
     поднят — процесс снимается. `stall_sec` — сколько секунд без активности терпим;
     `on_stall` пишет строку о простое ДО убийства. Возвращает код процесса или
     `STALLED_RC`, если сняли по простою.
+    `stdout_to` — файл, куда идут ДАННЫЕ процесса вместо строк: `rclone cat` отдаёт файл
+    в stdout, а статистику пишет в stderr, и без этого файл смешался бы с текстом.
     """
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    # Данные в файл — stderr остаётся трубой и читается потоком как строки; иначе — как раньше.
+    out_target: Any = subprocess.PIPE if stdout_to is None else stdout_to
+    err_target = subprocess.STDOUT if stdout_to is None else subprocess.PIPE
+    p = subprocess.Popen(cmd, stdout=out_target, stderr=err_target, text=True,
                          encoding="utf-8", errors="replace", bufsize=1,
                          creationflags=flags, env=env)
     kill_fn: Callable[[Any], None] = kill if kill is not None else kill_tree
@@ -69,7 +75,8 @@ def run_watched(cmd: list[str], on_line: Callable[[str], bool], *,
     activity = [time.time()]
     died = [False]
 
-    stdout = p.stdout
+    # Строки читаем оттуда, куда процесс пишет текст: stdout, а при `stdout_to` — stderr.
+    stdout = p.stdout if stdout_to is None else p.stderr
 
     def _pump() -> None:
         try:

@@ -54,8 +54,9 @@ _ROUTE_RE = re.compile(r"(?<![\w.])/api/([a-z_][\w]*)")
 
 # OPENSOURCE_PLAN — план с историей переименований: он по-русски ссылается на
 # старые имена монолитов (aicut.py, api.py, webui2.py…), которых больше нет.
-# Из модульной проверки его исключаем, из проверки роутов — нет.
-_MODULE_DOCS = [d for d in DOCS if d != "OPENSOURCE_PLAN.md"]
+# Из модульной проверки его исключаем, из проверки роутов — нет. CHANGELOG — журнал:
+# старые записи законно называют удалённые модули (core/cutjob.py, reelsi.py).
+_MODULE_DOCS = [d for d in DOCS if d not in ("OPENSOURCE_PLAN.md", "CHANGELOG.md")]
 
 _route_defined = None
 _IGNORE_PATTERNS = None

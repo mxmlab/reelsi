@@ -14,9 +14,12 @@
 * **две двери в одной**: `build=false` (превью спрашивает при открытии) — быстрый ответ
   «что уже посчитано» по кэшам, GPU не трогается; `build=true` (кнопка) — то же плюс
   фоновый расчёт;
-* **общий лок задач** (`_cross_lock_acquire`, тот же, что у job_start) — тяжёлый
-  GPU-этап: нарезка, сборка, рендер и расчёт превью одновременно на одной видеокарте не
-  идут (на Windows переполнение VRAM не даёт честный OOM, оно вешает машину);
+* **очередь за видеокартой — у сервиса ресурсов** (SV7b): межпроцессного лока задач больше
+  нет, и расчёт превью не ждёт нарезку и не получает отказ от неё. Его вызовы (рото, трек
+  головы) идут через сервис под меткой `preview-…`: сервис допускает их по памяти, а если
+  места нет — ставит в очередь, и строка «жду ресурсы» попадает в лог превью. На одной
+  видеокарте по-прежнему не более одного расчёта превью (`PCJOB["running"]`): второй RVM
+  поверх первого — переполнение VRAM, а не ускорение;
 * **тот же расчёт, что у сборки**: `core/xml2ae/precompute.py`. Кэши те же
   (`<стем>.head.json`, `<base>/roto/_cache/camN`), поэтому посчитанное здесь сборка
   берёт готовым — второго расчёта не бывает;
@@ -31,14 +34,19 @@
 """
 import os
 import threading
+import uuid
 from typing import Any
 
 from flask import Response, jsonify, request
 
 from core.umsg import ReelsiError, umsg
 
-from ._core import (bp, jstr, log_entry, sysexit_text, umsg_err,
-                    _cross_lock_acquire, _cross_lock_release)
+from core import model_service
+from core.applog import get_logger
+
+from ._core import bp, jstr, log_entry, sysexit_text, umsg_err
+
+log = get_logger("reelsi.previewcalc")
 
 # Состояние джоба: этап, проценты и хвост лога. Замок свой — JOB у расчёта превью не
 # занимается нарочно: иначе открытая кнопка гасила бы нарезку, которая идёт в фоне.
@@ -146,11 +154,18 @@ def _run_preview_calc(job: dict[str, Any]) -> None:
         with PCLOCK:
             PCJOB["log"].append(traceback.format_exc().strip().splitlines()[-1])
     finally:
-        try:
-            _cross_lock_release()
-        finally:
-            with PCLOCK:
-                PCJOB.update(running=False, done=True, cur="", stage="")
+        with PCLOCK:
+            PCJOB.update(running=False, done=True, cur="", stage="")
+
+
+def _run_preview_calc_scoped(job: dict[str, Any]) -> None:
+    """Тело потока расчёта в метке задания сервиса ресурсов (SV7b).
+
+    Метка — контекстная переменная, а новый поток стартует с пустым контекстом: без неё
+    вызовы рото и трека шли бы без метки, и «Стоп» (`/api/preview_calc_cancel`) их не
+    нашёл бы. Приёмник — `_emit`: строка «жду ресурсы» идёт в лог превью."""
+    with model_service.job_scope(str(PCJOB.get("sched_tag") or ""), emit=_emit):
+        _run_preview_calc(job)
 
 
 def _calc_wanted(job: dict[str, Any]) -> bool:
@@ -182,15 +197,15 @@ def api_preview_calc() -> Response:
     """Расчёт рото и трекинга для превью. body: как у /api/scene + `build`.
 
     `build` не задан/false — быстрая дверь «что уже посчитано»: ответ по кэшам, без GPU
-    (превью зовёт её при открытии). `build=true` — плюс фоновый расчёт под общим локом
-    GPU: кнопка «Рассчитать рото и трекинг».
+    (превью зовёт её при открытии). `build=true` — плюс фоновый расчёт (один за раз
+    на этом превью): кнопка «Рассчитать рото и трекинг».
 
     Возвращает «что уже посчитано» сразу (по кэшам, без GPU) и `building` — идёт ли
     расчёт. Второй расчёт поверх идущего не запускается: два потока RVM на одной
     видеокарте — это переполнение VRAM, а не ускорение (ответ `building=true`).
 
     `wanted` — есть ли вообще что считать (см. `_calc_wanted`). При `build=true` и
-    `wanted=false` — ошибка `calc_nothing` ДО лока: ни потока, ни занятой видеокарты.
+    `wanted=false` — ошибка `calc_nothing` до старта: ни потока, ни занятой видеокарты.
     """
     d = request.get_json() or {}
     xml = jstr(d, "xml").strip().strip('"')
@@ -211,7 +226,7 @@ def api_preview_calc() -> Response:
             raise ReelsiError(umsg("scene_failed", f"{type(e).__name__}: {e}",
                                   err=f"{type(e).__name__}: {e}"))
         # Нечего считать: кнопка такого стиля не должна занимать видеокарту и поднимать
-        # поток — проверка стоит ДО лока (раньше расчёт шёл и на пустой полосе, на нуле %).
+        # поток — проверка стоит ДО старта (раньше расчёт шёл и на пустой полосе, на нуле %).
         if d.get("build") and not wanted:
             raise ReelsiError(umsg("calc_nothing", "В стиле клипа выключены и рото, и трекинг головы — считать нечего. Включи их на вкладке «Стиль»"))
         start = False
@@ -221,23 +236,20 @@ def api_preview_calc() -> Response:
             # превью, а GPU-часы тратит только кнопка (build=true). Уже идёт — второй
             # RVM поверх первого не запускаем: видеокарта одна.
             if d.get("build") and not busy:
-                if not _cross_lock_acquire():
-                    raise ReelsiError(umsg("busy", "Уже выполняется"))
                 PCJOB.update(running=True, done=False, cancel=False, stage="plan", pct=0,
                              i=0, n=0, cur="", roto=[],
                              head={"cams": [], "ready": False}, emph={"valid": False, "n": 0},
-                             log=[])
+                             log=[], sched_tag="preview-" + uuid.uuid4().hex)
                 busy = True
                 start = True
         if start:
             try:
-                threading.Thread(target=_run_preview_calc,
+                threading.Thread(target=_run_preview_calc_scoped,
                                  args=(job,), daemon=True).start()
             except ReelsiError: raise
             except Exception:
-                # Поток не родился — отпускаем ровно то, что занял: иначе лок висел бы
-                # до перезапуска сервера, и не запускалось бы ничего (образец — api/render.py).
-                _cross_lock_release()
+                # Поток не родился — отпускаем то, что занял: иначе расчёт висел бы «занятым»
+                # до перезапуска сервера (образец — api/render.py).
                 with PCLOCK:
                     PCJOB["running"] = False
                 raise
@@ -275,6 +287,14 @@ def api_preview_calc_cancel() -> Response:
     """
     with PCLOCK:
         PCJOB["cancel"] = True
+        tag = str(PCJOB.get("sched_tag") or "")
+    if tag:
+        # Вызовы расчёта в сервисе ресурсов — и ждущие, и бегущие: без этого кусок рото
+        # досчитывал бы свою очередь, хотя «Стоп» уже нажат.
+        try:
+            model_service.cancel_job(tag)
+        except Exception:
+            log.warning("сервис ресурсов не снял вызовы расчёта превью %s", tag, exc_info=True)
     return jsonify(ok=True)
 
 

@@ -507,3 +507,91 @@ async function fetch(url,opt){
         "имя файла вернулось в шапку рендера: %r" % out["header"]
     assert "рендер 25%" in out["rows"], "процент рендера не в строке ролика: %r" % out["rows"]
     assert "01_ролик" in out["rows"] and "готово" in out["rows"], out["rows"]
+
+
+# ---- 5. Строка ролика и процент: один этап, без «режу» на голосе, доли по роликам ----
+QUEUE_JS = os.path.join(APP, "40-queue.js")
+
+
+@node
+def test_voice_step_is_the_only_row_label(tmp_path: Any) -> None:
+    """Клип на голосе: строка показывает ТОЛЬКО шаг — одна строка, без «режу» и без второго блока.
+
+    Раньше этап `cut` держался весь клип, и при `voice:*` строка писала «режу», а шаг шёл
+    отдельным блоком второй строкой. Клип без шага сохраняет подпись этапа.
+    """
+    script = _stand("""
+const out={};
+out.voice=progRowHTML({name:'01_ролик.xml',stage:'cut',step:'voice:pauses'},0);
+out.plain=progRowHTML({name:'02_ролик.xml',stage:'cut'},1);
+""" + _TAIL)
+    out = _run_node(tmp_path, "prog_voice_row.js", script)
+
+    assert "голос: паузы и громкость" in out["voice"], out["voice"]
+    assert "режу" not in out["voice"], "на голосе строка всё ещё пишет «режу»: %r" % out["voice"]
+    assert "display:block" not in out["voice"], \
+        "шаг выведен второй строкой: %r" % out["voice"]
+    assert "режу" in out["plain"], "без шага подпись этапа пропала: %r" % out["plain"]
+
+
+@node
+def test_трекинг_головы_заменяет_подпись_сборки(tmp_path: Any) -> None:
+    """Счёт трека головы в строке клипа: «считаю трекинг» вместо «собираю скрипт».
+
+    Шаг `head` ставит сборка рендера на время счёта (см. tests/test_head_step.py). Без шага
+    подпись этапа «собираю скрипт» остаётся. Мутация: убрать `'head'` из PROGSTEP — тест краснеет.
+    """
+    script = _stand("""
+const out={};
+out.head=progRowHTML({name:'01_ролик.xml',stage:'jsx',step:'head'},0);
+out.jsx=progRowHTML({name:'02_ролик.xml',stage:'jsx'},1);
+""" + _TAIL)
+    out = _run_node(tmp_path, "prog_head_row.js", script)
+
+    assert "считаю трекинг" in out["head"], out["head"]
+    assert "собираю скрипт" not in out["head"], "шаг не заменил подпись этапа: %r" % out["head"]
+    assert "собираю скрипт" in out["jsx"], "без шага подпись этапа пропала: %r" % out["jsx"]
+
+
+@node
+def test_header_stage_is_the_voice_step_while_clip_is_on_voice(tmp_path: Any) -> None:
+    """Шапка: «режу» из хвоста лога не выводим, пока клип занят голосом."""
+    script = _stand("""
+const out={};
+LOGCACHE=[{t:'режу',v:{ev:'cut'}}];
+PROGITEMS=[{name:'01.xml',stage:'cut',step:'voice:pauses',detail:'',pct:null,path:'',reason:''}];
+out.voice=jobStageText();
+PROGITEMS=[{name:'01.xml',stage:'cut',step:'',detail:'',pct:null,path:'',reason:''}];
+out.plain=jobStageText();
+""" + _TAIL, _fn(QUEUE_JS, "jobStageText"))
+    out = _run_node(tmp_path, "prog_voice_header.js", script)
+
+    assert out["voice"] == "голос: паузы и громкость", out["voice"]
+    assert out["plain"] == "режу", "без голоса этап из лога пропал: %r" % out["plain"]
+
+
+@node
+def test_percent_counts_items_not_progress_i(tmp_path: Any) -> None:
+    """Шесть клипов, один готов, пять на `asr` → (1 + 5·0,30) / 6, а не по `progress.i`.
+
+    `progress.i` = 6 (номер начатого клипа при параллельных) дал бы почти 100 %. Процент
+    держится по строкам роликов; назад он не идёт: следующий опрос с меньшими долями
+    оставляет прежний максимум.
+    """
+    asr = [{"name": "%02d.xml" % k, "stage": "cut", "step": "asr"} for k in range(5)]
+    items = [{"name": "00.xml", "stage": "done"}] + asr
+    script = _stand("""
+const out={};
+const d={progress:{i:6,n:6},items:%(items)s};
+const first=jobProg(d,0.15,'РАЗМЕТКА');
+out.frac=first.frac;
+const back={progress:{i:6,n:6},items:[{name:'a',stage:'cut',step:'voice:pauses'}]};
+out.again=jobProg(back,0.15,'РАЗМЕТКА').frac;
+""" % {"items": json.dumps(items, ensure_ascii=False)} + _TAIL,
+        _fn(QUEUE_JS, "jobProg"))
+    out = _run_node(tmp_path, "prog_percent.js", script)
+
+    assert abs(out["frac"] - (1 + 5 * 0.30) / 6) < 1e-9, \
+        "процент не по строкам роликов: %r" % out["frac"]
+    assert abs(out["again"] - (1 + 5 * 0.30) / 6) < 1e-9, \
+        "процент пошёл назад: %r" % out["again"]

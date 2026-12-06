@@ -633,12 +633,15 @@ def _range_rule(rule: dict[int, str] | None, a: int, b: int) -> str:
 
 
 def build_cutlog(
-    words: list[dict[str, Any]], drop: set[int], silence_bounds: Any = (), breath_marks: Any = (), rule: dict[int, str] | None = None
+    words: list[dict[str, Any]], drop: set[int], silence_bounds: Any = (), breath_marks: Any = (), rule: dict[int, str] | None = None,
+    edge_spans: Any = (), voice_spans: Any = ()
 ) -> list[dict[str, Any]]:
     """Записи «что убрано» для .cuts.json (gigaam-путь): вырезанные слова по
-    диапазонам, тишина, вздохи. Каждая запись несёт `rule` — имя функции/
+    диапазонам, тишина, вздохи, края по звуку. Каждая запись несёт `rule` — имя функции/
     источника, снявшего кусок: так в редакторе нарезки видно, кто виноват в
     лишнем резе. rule — {индекс слова: имя} из postprocess.
+    edge_spans — места, срезанные ступенью «Края по звуку» (секунды): без них в
+    cuts.json не видно, почему кусок короче, чем речь на шкале.
     Возвращает записи, сортированные по t0 (как писалось раньше)."""
     cutlog = []
     for a, b in _ranges(sorted(drop)):
@@ -657,5 +660,15 @@ def build_cutlog(
                            "text": f"({m['класс']})",
                            "reason": f"вздох/«кхе», уверенность {m['p']:.2f}",
                            "source": "вздох", "rule": "вздох"})
+    for a, b in edge_spans:
+        cutlog.append({"t0": round(a, 2), "t1": round(b, 2), "text": "(звук)",
+                       "reason": "край по звуку", "source": "звук", "rule": "edges"})
+    # Ступень «Голос»: причина уже готова в voice_keep.reason — здесь её только переносим.
+    # Текст выреза — слова, которые он задевает; пустой вырез — пауза.
+    for v in voice_spans:
+        hit = [w["w"] for w in words if w["start"] < v["t1"] and w["end"] > v["t0"]]
+        cutlog.append({"t0": round(v["t0"], 2), "t1": round(v["t1"], 2),
+                       "text": " ".join(hit) if hit else "(пауза)",
+                       "reason": v["причина"], "source": "голос", "rule": "voice"})
     cutlog.sort(key=lambda c: c["t0"])
     return cutlog

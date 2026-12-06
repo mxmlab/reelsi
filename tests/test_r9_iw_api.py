@@ -176,7 +176,9 @@ def test_save_profile_mask_key_preserves_on_normalized_url(client, monkeypatch, 
     assert d.get("ok") is True, f"Ошибка сохранения профиля: {d}"
     # Ключ должен остаться исходным
     saved = json.loads(cfg_file.read_text(encoding="utf-8"))
-    assert saved["profiles"]["test_prof"]["api_key"] == "secret-key-123"
+    # после переноса в подключения ключ лежит у подключения профиля
+    conn = saved["profiles"]["test_prof"]["connection"]
+    assert saved["connections"][conn]["api_key"] == "secret-key-123"
 
 
 def test_settings_js_has_ais_url_input_binding():

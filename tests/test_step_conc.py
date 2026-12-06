@@ -94,7 +94,7 @@ def test_local_cut_stays_one_with_override(monkeypatch: pytest.MonkeyPatch) -> N
     cfg = _patch_cfg(monkeypatch, copy.deepcopy(LOCAL_CFG))
     cfg["step_concurrency_override"] = {"cut": 8}
     assert ai_config.step_concurrency("cut") == 8          # число шага видно
-    assert ai_config.cut_parallel_width("gigaam", False, 10) == 1
+    assert ai_config.cut_parallel_width(10) == 1
 
 
 # ---- 3. Действие set_step_concurrency --------------------------------------

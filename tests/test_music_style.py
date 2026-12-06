@@ -594,7 +594,7 @@ def test_music_folder_ladder_clip_style_then_the_old_shared_value(tmp_path):
     out = _run_node(tmp_path, "music_dir_ladder.js", MUSIC_FUNCS, r"""
 $('base').value='C:/proj';
 CURSTYLE={music_mode:'random',music_dir:'',music_src:''};   // папки в стиле нет
-CLIPS.push({xml:'C:/proj/_tools_claude/repro_big/01.xml',job:{}});curAE=0;
+CLIPS.push({xml:'C:/proj/repro_big/01.xml',job:{}});curAE=0;
 AEMUSICDIR='C:/shared/music';
 const legacy=musicPickDir(CLIPS[0]);
 const legacyFields=musicJobFields(CLIPS[0]);
@@ -629,7 +629,7 @@ def test_music_folder_defaults_to_the_project_folder_not_the_xml(tmp_path):
     out = _run_node(tmp_path, "music_dir_project.js", MUSIC_FUNCS, r"""
 $('base').value='C:/proj/';
 CURSTYLE={music_mode:'random',music_dir:'',music_src:''};
-CLIPS.push({xml:'C:/proj/_tools_claude/repro_big/01.xml',job:{}});curAE=0;
+CLIPS.push({xml:'C:/proj/repro_big/01.xml',job:{}});curAE=0;
 AEMUSICDIR='';
 const project=musicPickDir(CLIPS[0]);
 const projectDir=musicJobFields(CLIPS[0]).music_dir;

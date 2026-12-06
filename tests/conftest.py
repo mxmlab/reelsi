@@ -561,6 +561,21 @@ def reset_free_vram_cache():
 
 
 @pytest.fixture(autouse=True)
+def no_own_vram_by_default(monkeypatch, request):
+    """Своя видеопамять процесса (`device.own_vram_mib`) в тестах не читается — ни PDH, ни pynvml.
+
+    Без заглушки тесты планировщика и сервиса читали бы живую карту машины: цена вызова и допуск
+    зависели бы от того, что сейчас занято на видеокарте. Заглушка отдаёт «меры нет» (None), и
+    планировщик ведёт себя как на незнакомой машине. Сами тесты самой меры (`test_device_own_vram`)
+    подменяют платформу и читателей сами — им заглушка мешала бы.
+    """
+    if request.module.__name__ == "test_device_own_vram":
+        return
+    from core import device
+    monkeypatch.setattr(device, "own_vram_mib", lambda pid=None: None)
+
+
+@pytest.fixture(autouse=True)
 def no_embedder_by_default(monkeypatch):
     """В тестах сервиса моделей нет, пока тест сам его не поставил — как на машине без эмбеддера.
 
@@ -573,6 +588,86 @@ def no_embedder_by_default(monkeypatch):
         raise model_service.ServiceUnavailable("сервис моделей в тестах не поднимается")
     monkeypatch.setattr(model_service, "embed_texts", _no_service)
     monkeypatch.setattr(model_service, "embed_images", _no_service)
+
+
+@pytest.fixture(autouse=True)
+def no_lease_service_by_default(monkeypatch, request):
+    """Аренды ресурсов под After Effects в тестах: сервиса нет — аренда `offline`.
+
+    Рендер (SV4) берёт аренды `ae_build`/`ae_render` ДО каждого запуска AfterFX. Без этой
+    заглушки `Lease.open` ушёл бы в `call`: тот читает адрес боевого сервиса, а при его
+    отсутствии поднял бы настоящий процесс (`ensure_started`). Тест аренд (`test_lease.py`)
+    поднимает свой сервис и заглушку не получает; тест, которому нужен допуск по очереди,
+    подменяет `model_service.Lease` сам.
+    """
+    if request.module.__name__ in ("test_lease", "test_lmstudio_lease"):
+        return
+
+    def _offline_open(self):
+        self.offline = True
+        self.state = "granted"
+        return self
+    monkeypatch.setattr(model_service.Lease, "open", _offline_open)
+
+
+@pytest.fixture(autouse=True)
+def no_rvm_service_by_default(monkeypatch):
+    """Маски рото и трек головы в тестах считает этот процесс, а не сервис моделей.
+
+    Тест с подменой `headtrack.track` или `roto.alpha_for_video` проходит через
+    `load_or_track` / `alpha_for_ranges`: без этой заглушки клиент ушёл бы в сервис, а `call`
+    завёл бы настоящий процесс (`ensure_started`). Клиентские обёртки отвечают «сервиса нет» —
+    куски и участки идут прежним локальным путём, на который эти тесты и рассчитаны. Тест,
+    которому нужен сервис RVM, возвращает настоящие функции сам (см. `tests/test_rvm_service.py`).
+    """
+    def _no_service(*args, **kwargs):
+        raise model_service.ServiceUnavailable("сервис RVM в тестах не поднимается")
+    monkeypatch.setattr(model_service, "rvm_mask", _no_service)
+    monkeypatch.setattr(model_service, "rvm_head", _no_service)
+
+
+@pytest.fixture(autouse=True)
+def no_asr_service_by_default(monkeypatch):
+    """Распознавание субтитров и второго прохода в тестах считает этот процесс, а не сервис.
+
+    Без заглушки тест, подменивший `core.transcribe.transcribe` или `subprocess.run`, ушёл бы
+    в `asr_words`: клиент завёл бы НАСТОЯЩИЙ сервис, а тот — настоящий faster-whisper (веса
+    из сети). Клиентские адаптеры отвечают «сервиса нет» и идут прежним путём, на который эти
+    тесты рассчитаны. Тесты сервиса распознавания (`tests/test_asr_service.py`) возвращают
+    настоящую функцию сами.
+    """
+    def _no_service(*args, **kwargs):
+        raise model_service.ServiceUnavailable("сервис распознавания в тестах не поднимается")
+    monkeypatch.setattr(model_service, "asr_words", _no_service)
+
+
+@pytest.fixture(autouse=True)
+def no_transcribe_service_by_default(monkeypatch, request):
+    """Голова GigaAM (`model_service.transcribe`) в тестах не поднимает сервис моделей.
+
+    Без заглушки тест, дошедший до `words_for_cut` (распознавание нарезки), завёл бы НАСТОЯЩИЙ процесс
+    сервиса (`ensure_started`). Тесты, которым нужен сервис, подменяют `transcribe` сами; сами тесты
+    сервиса моделей (`tests/test_model_service.py`) вызывают его настоящим.
+    """
+    if request.module.__name__ == "test_model_service":
+        return
+
+    def _no_service(*args, **kwargs):
+        raise model_service.ServiceUnavailable("сервис распознавания в тестах не поднимается")
+    monkeypatch.setattr(model_service, "transcribe", _no_service)
+
+
+@pytest.fixture(autouse=True)
+def no_align_service_by_default(monkeypatch):
+    """Выравнивание текста по звуку (`align_full`) в тестах считает этот процесс, а не сервис.
+
+    Без заглушки тест с подменой `gigaam_cut.align_full` (путь `refine` у Omni) ушёл бы в сервис:
+    клиент завёл бы НАСТОЯЩИЙ процесс сервиса (`ensure_started`). Тест сервиса выравнивания
+    (`tests/test_external_leases.py`) возвращает настоящую функцию сам.
+    """
+    def _no_service(*args, **kwargs):
+        raise model_service.ServiceUnavailable("сервис выравнивания в тестах не поднимается")
+    monkeypatch.setattr(model_service, "align_full", _no_service)
 
 
 @pytest.fixture(autouse=True)

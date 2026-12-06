@@ -12,20 +12,23 @@ core/podcast_ai.py. Здесь то, что правда про HTTP и проц
 конвейер понимает, с какого шага продолжить.
 
 Джоб свой (PDJOB), как GDJOB: он не занимает общий JOB нарезки. Тяжёлые шаги
-(расшифровка) берут общий межпроцессный лок задач, выбор кусков идёт в облаке без него.
+(расшифровка, разбор камер, перевод) не берут лок задач — его больше нет (SV7b): их
+вызовы ждут очередь за видеокартой в сервисе ресурсов, выбор кусков идёт в облаке.
 """
+import functools
 import json
 import os
 import subprocess
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 from flask import Response, jsonify, request
 
-from ._core import (_cross_lock_acquire, _cross_lock_release, bp, job_log_add, job_log_since,
-                    jstr, kill_tree, umsg_err)
+from ._core import (bp, job_log_add, job_log_since, jstr, kill_tree, umsg_err)
+from core import model_service
 from core import fileio, podcast, podcast_ai, speakers
 from core._pathguard import is_within
 from core.jobproc import STALLED_RC, run_watched
@@ -94,6 +97,22 @@ def _emit(line: Any = "", /, **vars: Any) -> None:
     _pemit(line, **vars)
 
 
+def _podcast_thread(fn: Callable[..., Any], *args: Any) -> threading.Thread:
+    """Поток задания подкаста с его меткой в сервисе ресурсов и приёмником журнала.
+
+    Метка одна на поток: по ней «Стоп» (`podcast_kill`) снимает ждущие и бегущие вызовы
+    подкаста. Приёмник — `_pemit`: строка «жду ресурсы» попадает в журнал подкаста, а не в
+    журнал нарезки. Контекст нового потока пуст, поэтому метку ставит сам поток."""
+    tag = "podcast-" + uuid.uuid4().hex
+    _set_pd(sched_tag=tag)
+
+    @functools.wraps(fn)     # цель потока — по-прежнему задание (`_pipeline` и т.д.), не обёртка
+    def _run(*a: Any) -> None:
+        with model_service.job_scope(tag, emit=_pemit):
+            fn(*a)
+    return threading.Thread(target=_run, args=args, daemon=True)
+
+
 def _pstat(fields: dict[str, Any]) -> None:
     """Поля прогресса yt-dlp в состояние джоба. Склейка — не отдельный шаг, а подпись."""
     f = dict(fields)
@@ -103,12 +122,19 @@ def _pstat(fields: dict[str, Any]) -> None:
 
 
 def podcast_kill() -> None:
-    """«Стоп» из интерфейса: флаг джобу, убить текущий yt-dlp деревом, снять ИИ-вызов."""
+    """«Стоп» из интерфейса: флаг джобу, убить текущий yt-dlp деревом, снять ИИ-вызов и
+    вызовы подкаста в сервисе ресурсов (ждущие и бегущие — по метке потока)."""
     with PDLOCK:
         PDJOB["cancel"] = True
         p = PDPROC
+        tag = str(PDJOB.get("sched_tag") or "")
     if p and p.poll() is None:
         kill_tree(p)
+    if tag:
+        try:
+            model_service.cancel_job(tag)
+        except Exception:
+            log.warning("сервис ресурсов не снял вызовы подкаста %s", tag, exc_info=True)
     # Ленивый импорт: aicut тяжёлый, а без подкаста он не нужен.
     from core import aicut
     aicut.cancel_call()  # рвёт ретраи ИИ-вызова выбора кусков
@@ -273,35 +299,23 @@ def _pipeline(folder: str) -> None:
             _pemit("видео скачано: {name}", name=os.path.basename(src))
             step = "transcribe"
         if step == "transcribe":
-            if not _cross_lock_acquire():
-                raise ReelsiError(umsg("podcast_lock_busy",
-                                       "Уже выполняется другая тяжёлая задача"))
-            try:
-                _set_pd(stage="transcribe", cur="расшифровка", pct=None)
-                _set_status(folder, proj, "transcribing", error="")
-                podcast_ai.transcribe(folder, proj, _pemit, _pcancelled)
-                # Расшифровка уже на диске: отмена разбора камер откатит статус на «transcribed»,
-                # а не на «downloaded» (тогда расшифровка пошла бы заново).
-                step = "choose"
-                # Разбор камер — сразу после расшифровки, под тем же локом (RVM и ffmpeg).
-                _cams_step(folder, proj)
-            finally:
-                # Лок отпускаем при ЛЮБОМ исходе: иначе после ошибки весь подкаст и нарезка
-                # до перезапуска сервера ждали бы «Уже выполняется».
-                _cross_lock_release()
+            # Лок задач не берём (SV7b): расшифровка и разбор камер ждут свою очередь за
+            # видеокартой в сервисе ресурсов, а нарезка идёт параллельно.
+            _set_pd(stage="transcribe", cur="расшифровка", pct=None)
+            _set_status(folder, proj, "transcribing", error="")
+            podcast_ai.transcribe(folder, proj, _pemit, _pcancelled)
+            # Расшифровка уже на диске: отмена разбора камер откатит статус на «transcribed»,
+            # а не на «downloaded» (тогда расшифровка пошла бы заново).
+            step = "choose"
+            # Разбор камер — сразу после расшифровки (RVM и ffmpeg).
+            _cams_step(folder, proj)
             _set_status(folder, proj, "transcribed", error="")
             step = "choose"
         # Проект с расшифровкой, но без cams.json (старый проект, отмена разбора): «Продолжить»
         # делает разбор камер и дальше выбор кусков, если он нужен; готовые куски — только разбор.
         ran_cams = False
         if step in ("choose", "") and _cams_missing(folder, proj):
-            if not _cross_lock_acquire():
-                raise ReelsiError(umsg("podcast_lock_busy",
-                                       "Уже выполняется другая тяжёлая задача"))
-            try:
-                _cams_step(folder, proj)
-            finally:
-                _cross_lock_release()
+            _cams_step(folder, proj)
             ran_cams = True
         if step == "choose":
             _set_pd(stage="choose", cur="ИИ выбирает куски")
@@ -424,15 +438,8 @@ def _convert(folder: str, ids: list[str] | None, cam1: str = "") -> None:
     cancelled = False
     try:
         proj, todo = _plan_convert(folder, ids)
-        if not _cross_lock_acquire():
-            raise ReelsiError(umsg("podcast_lock_busy",
-                                   "Уже выполняется другая тяжёлая задача"))
         reels: list[str] = []
-        try:
-            _convert_locked(folder, proj, todo, cam1, reels)
-        finally:
-            # Лок отпускаем при ЛЮБОМ исходе — иначе RVM-трекинг и нарезка встанут до перезапуска.
-            _cross_lock_release()
+        _convert_locked(folder, proj, todo, cam1, reels)
         ok = True
         _set_pd(cur="готово", i=len(todo), n=len(todo))
     except (Exception, SystemExit) as e:
@@ -466,7 +473,7 @@ def _all_reels(folders: list[str]) -> list[str]:
 def _convert_all(root: str, folders: list[str], cam1: str) -> None:
     """«Все рилсы в очередь»: кусков без рилса всех подкастов папки — одним джобом.
 
-    Все подкасты идут под ОДНИМ захватом общего лока, каждый — тем же `_convert_locked`, что и
+    Все подкасты идут одним потоком и по очереди, каждый — тем же `_convert_locked`, что и
     одиночный перевод. Кусок с рилсом на диске не переводим заново. Ошибка одного подкаста не
     останавливает остальные: его статус — error, причина в логе, джоб в конце — с ошибкой.
     Отмена останавливает всё. В конце `reels` — ВСЕ рилсы подкастов (клиент добавит в очередь
@@ -479,36 +486,29 @@ def _convert_all(root: str, folders: list[str], cam1: str) -> None:
     cancelled = False
     any_failed = False
     try:
-        if not _cross_lock_acquire():
-            raise ReelsiError(umsg("podcast_lock_busy",
-                                   "Уже выполняется другая тяжёлая задача"))
-        try:
-            for pi, folder in enumerate(folders, 1):
+        for pi, folder in enumerate(folders, 1):
+            if _pcancelled():
+                raise _PodcastCancelled()
+            _set_pd(pi=pi)
+            try:
+                proj = _load(folder)
+                segs = sorted(proj.get("segments") or [], key=lambda s: float(s["start"]))
+                todo = [(k, s) for k, s in enumerate(segs) if not _has_reel(s)]
+                if not todo:
+                    continue                   # все рилсы уже на диске — этот подкаст пропускаем
+                _set_pd(i=0, n=len(todo))
+                _convert_locked(folder, proj, todo, cam1, [])
+            except _PodcastCancelled:
+                raise
+            except (Exception, SystemExit) as e:
                 if _pcancelled():
-                    raise _PodcastCancelled()
-                _set_pd(pi=pi)
-                try:
-                    proj = _load(folder)
-                    segs = sorted(proj.get("segments") or [], key=lambda s: float(s["start"]))
-                    todo = [(k, s) for k, s in enumerate(segs) if not _has_reel(s)]
-                    if not todo:
-                        continue                   # все рилсы уже на диске — этот подкаст пропускаем
-                    _set_pd(i=0, n=len(todo))
-                    _convert_locked(folder, proj, todo, cam1, [])
-                except _PodcastCancelled:
-                    raise
-                except (Exception, SystemExit) as e:
-                    if _pcancelled():
-                        raise _PodcastCancelled() from e
-                    any_failed = True
-                    txt = _err_text(e)
-                    if not isinstance(e, ReelsiError):
-                        log.warning("подкаст %s: перевод в рилсы: %s", folder, txt, exc_info=True)
-                    _pemit("ОШИБКА: {txt}", txt=txt)
-                    _set_pd(cur=f"ошибка: {txt}")
-        finally:
-            # Лок отпускаем при ЛЮБОМ исходе — см. _convert.
-            _cross_lock_release()
+                    raise _PodcastCancelled() from e
+                any_failed = True
+                txt = _err_text(e)
+                if not isinstance(e, ReelsiError):
+                    log.warning("подкаст %s: перевод в рилсы: %s", folder, txt, exc_info=True)
+                _pemit("ОШИБКА: {txt}", txt=txt)
+                _set_pd(cur=f"ошибка: {txt}")
         ok = not any_failed
         _set_pd(cur="готово" if ok else "часть подкастов не переведена — смотри лог")
     except (Exception, SystemExit) as e:
@@ -700,7 +700,7 @@ def api_podcast_run() -> Response:
             PDJOB.update(PDFRESH, running=True, done=False, failed=None, log=[], log_base=0,
                          dir=folder, started=int(time.time()), folders=[])
         try:
-            threading.Thread(target=_pipeline, args=(folder,), daemon=True).start()
+            _podcast_thread(_pipeline, folder).start()
         except Exception:
             with PDLOCK:
                 PDJOB["running"] = False   # поток не родился — не оставляем джоб занятым
@@ -745,8 +745,7 @@ def api_podcast_convert() -> Response:
             PDJOB.update(PDFRESH, running=True, done=False, failed=None, log=[], log_base=0,
                          dir=folder, started=int(time.time()), reels=[], i=0, n=0, folders=[])
         try:
-            threading.Thread(target=_convert, args=(folder, ids or None, cam1),
-                             daemon=True).start()
+            _podcast_thread(_convert, folder, ids or None, cam1).start()
         except Exception:
             with PDLOCK:
                 PDJOB["running"] = False   # поток не родился — не оставляем джоб занятым
@@ -786,8 +785,7 @@ def api_podcast_convert_all() -> Response:
                          dir=root, started=int(time.time()), reels=[], i=0, n=0,
                          folders=folders)
         try:
-            threading.Thread(target=_convert_all, args=(root, folders, cam1),
-                             daemon=True).start()
+            _podcast_thread(_convert_all, root, folders, cam1).start()
         except Exception:
             with PDLOCK:
                 PDJOB["running"] = False   # поток не родился — не оставляем джоб занятым
@@ -1023,8 +1021,8 @@ def api_podcast_save() -> Response:
 # Прокси для браузера (окно правки кусков, П5)
 # --------------------------------------------------------------------------- #
 # Исходник — mkv 4K VP9/AV1: браузер тянет его тяжело, поэтому окно играет 720p-прокси.
-# Сборка — ffmpeg, а не GPU-модель, поэтому общий межпроцессный лок задач здесь НЕ берём
-# (так же делает /api/preview_proxy). Свой джоб PPJOB: одна сборка за раз.
+# Сборка — ffmpeg, а не GPU-модель, и сервис ресурсов её не ведёт (так же делает
+# /api/preview_proxy). Свой джоб PPJOB: одна сборка за раз.
 PROXY_NAME = "proxy720.mp4"              # итог: окно играет его, когда он свежее источника
 PROXY_BUILD_NAME = "proxy720.build.mp4"  # куда пишет сборка; потом os.replace в итог
 PPJOB: dict[str, Any] = {"running": False, "pct": None, "error": "", "dir": ""}

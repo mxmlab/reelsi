@@ -11,13 +11,14 @@
 import os
 import secrets
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
 from PIL import Image
 
-from core import embedder, model_service
+from core import embedder, model_service, resources
 from core.model_service import ServiceUnavailable
 
 # conftest по умолчанию подменяет клиент «сервиса нет»; здесь проверяется САМ клиент с сервисом.
@@ -166,14 +167,30 @@ def test_неизвестный_вид_текста_даёт_ServiceUnavailable(
         _join(service)
 
 
-def test_vram_эмбеддера_проверяется_по_его_цене(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Слот эмбеддера ждёт по `VRAM_MIB` (3072 + запас), а не по цене распознавания (512 + запас).
+def test_эмбеддер_ждёт_места_по_замеренной_цене(tmp_path: Path) -> None:
+    """Эмбеддер не допускается, пока его замеренная цена не влезает в свободную память.
 
-    На 3500 МиБ свободных распознавание встанет, эмбеддер — нет. Мутация: передать в
-    `vram_fits` по умолчанию цену распознавания — тест краснеет.
+    Цену даёт профиль машины (замер `embed` — 3072 МиБ), а не константа: на 3500 МиБ
+    свободных вызов ждёт (3072 + запас 1024 = 4096), на 4200 — проходит. Мутация: цена
+    распознавания (512) вместо замера — эмбеддер пройдёт на 3500, тест краснеет.
     """
-    monkeypatch.setattr(model_service, "_service_device", lambda: "cuda")
-    assert model_service.vram_fits(free_mib=3500) is True
-    assert model_service.vram_fits(free_mib=3500, need_mib=embedder.VRAM_MIB) is False
-    assert model_service.vram_fits(free_mib=embedder.VRAM_MIB + model_service.VRAM_RESERVE_MIB,
-                                   need_mib=embedder.VRAM_MIB) is True
+    prof = resources.Profile(str(tmp_path / "profile.json"), "test|cuda")
+    for _ in range(3):
+        prof.record("embed", resources.Sample(3072.0, 0.0, 1.0, 1.0, 1))
+    free = {"mib": 3500}
+    sched = resources.Scheduler(prof, device="cuda", free_vram=lambda: free["mib"],
+                                free_ram=lambda: None)
+    done = threading.Event()
+
+    def run() -> None:
+        with sched.admit("embed"):
+            done.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        assert not done.wait(1.0), "эмбеддер влез на карту без места под его цену"
+        free["mib"] = 4200
+        assert done.wait(5), "свободное место под цену эмбеддера не пустило вызов"
+    finally:
+        thread.join(timeout=5)

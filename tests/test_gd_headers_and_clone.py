@@ -131,6 +131,15 @@ def test_llm_chat_request_sends_custom_headers(monkeypatch):
     assert headers_dict.get("authorization") == "Bearer orig_key"
 
 
+def _eff(cfg, name):
+    """Профиль как он есть на диске ПОСЛЕ переноса в подключения: ключ, адрес и заголовки
+    лежат у подключения (`connection`), профиль несёт модель. Старый формат — как есть."""
+    prof = cfg["profiles"][name]
+    if prof.get("connection"):
+        return {**prof, **cfg["connections"][prof["connection"]]}
+    return prof
+
+
 def test_env_var_in_headers_resolved_at_use_time(clean_config, client, monkeypatch):
     """3. Значение env:REELSI_TEST_HDR в заголовке разрешается из окружения
     (monkeypatch.setenv), а в ai_config.json после сохранения профиля лежит
@@ -160,8 +169,8 @@ def test_env_var_in_headers_resolved_at_use_time(clean_config, client, monkeypat
     # Проверяем, что в сыром файле лежит именно env:REELSI_TEST_HDR
     with open(clean_config, encoding="utf-8") as f:
         raw_cfg = json.load(f)
-    assert raw_cfg["profiles"]["env_hdr_prof"]["headers"]["api-key"] == "env:REELSI_TEST_HDR"
-    assert raw_cfg["profiles"]["env_hdr_prof"]["headers"]["X-Other"] == "normal_val"
+    assert _eff(raw_cfg, "env_hdr_prof")["headers"]["api-key"] == "env:REELSI_TEST_HDR"
+    assert _eff(raw_cfg, "env_hdr_prof")["headers"]["X-Other"] == "normal_val"
 
     # При резолве через resolve_profile значение разрешается
     prof = aicut.resolve_profile(name="env_hdr_prof")
@@ -195,7 +204,7 @@ def test_parse_headers_text_and_empty_handling(clean_config, client):
     )
     with open(clean_config, encoding="utf-8") as f:
         raw_cfg = json.load(f)
-    assert raw_cfg["profiles"]["test_prof"]["headers"] == {"X-Foo": "bar", "X-Baz": "qux"}
+    assert _eff(raw_cfg, "test_prof")["headers"] == {"X-Foo": "bar", "X-Baz": "qux"}
 
     # Теперь сохраняем с пустой строкой -> ключ headers удаляется
     client.post(
@@ -214,7 +223,7 @@ def test_parse_headers_text_and_empty_handling(clean_config, client):
     )
     with open(clean_config, encoding="utf-8") as f:
         raw_cfg = json.load(f)
-    assert "headers" not in raw_cfg["profiles"]["test_prof"]
+    assert "headers" not in _eff(raw_cfg, "test_prof")
 
 
 def test_clone_profile_action(clean_config, client):
@@ -257,8 +266,8 @@ def test_clone_profile_action(clean_config, client):
 
     assert "original" in cfg_after["profiles"]
     assert "original копия" in cfg_after["profiles"]
-    assert cfg_after["profiles"]["original копия"]["api_key"] == "sk-12345"
-    assert cfg_after["profiles"]["original копия"]["headers"] == {
+    assert _eff(cfg_after, "original копия")["api_key"] == "sk-12345"
+    assert _eff(cfg_after, "original копия")["headers"] == {
         "HTTP-Referer": "custom",
         "api-key": "secret",
     }

@@ -12,9 +12,9 @@ idle_since(), others_live().
 вытесняли старые вызовы: устаревший поток видит свой номер в _DEAD и выходит сам.
 """
 from __future__ import annotations
-import os, re, json, shutil, subprocess, time, threading
+import contextlib, os, re, json, shutil, subprocess, time, threading
 import urllib.request, urllib.error
-from typing import Any, Callable, cast
+from typing import Any, Callable, Iterator, cast
 
 from .config import (APP_NAME, APP_REFERER, DEFAULT_URL, REASONING_LEVELS,
                      AI_LOG_PATH, AI_LOG_CAP, AI_LOG_MAX_MB,
@@ -22,6 +22,7 @@ from .config import (APP_NAME, APP_REFERER, DEFAULT_URL, REASONING_LEVELS,
                      apply_profile_headers, model_supports_caching, resolve_profile)
 from . import catalog
 from core.fileio import atomic_text_write
+from core import model_service
 from core.umsg import ReelsiError, umsg
 from core.app_meta import console_emit, http_req, t
 from core.applog import get_logger
@@ -268,6 +269,123 @@ def unload_ours(emit: Callable[..., Any] = console_emit) -> None:
             emit("  (lms unload не сработал: {err})", err=e)
 
 
+def unload_model(model_id: str) -> None:
+    """Выгрузить ОДНУ модель LM Studio через `lms unload` — для сервиса ресурсов.
+
+    Сервис зовёт её, когда понадобилась видеопамять, а модель простаивает (нет открытой аренды
+    `lmstudio`). Путь тот же, что у `unload_ours`, но без «всех наших»: сервис выгружает именно
+    ту модель, которую освобождает. Чужих моделей здесь нет — сервис передаёт только имена из
+    своих аренд, а те идут из `ensure_loaded` этого процесса."""
+    lms = _lms_bin()
+    if not lms:
+        return
+    try:
+        subprocess.run([lms, "unload", model_id], capture_output=True, timeout=60)
+    except ReelsiError: raise
+    except Exception as e:
+        log.warning("не выгрузил модель «%s» из LM Studio: %s — видеопамяти может не хватить", model_id, e)
+        return
+    with _OUR_MODELS_LOCK:
+        _OUR_MODELS.discard(model_id)
+
+
+# --- Аренда сервиса ресурсов на локальную модель LM Studio ---------------------------------
+class _Hold:
+    """Общая аренда `lmstudio` на одну модель внутри процесса (см. `hold_local_model`)."""
+
+    def __init__(self) -> None:
+        self.users = 0                       # сколько входов сейчас держат аренду
+        self.lease: Any = None               # открытая аренда (model_service.Lease)
+        self.ready = threading.Event()       # аренда выдана ИЛИ открыть её не вышло
+        self.failed = False                  # открывший не получил аренду: держатели переоткроют
+
+
+_HOLD_LOCK = threading.Lock()
+_HOLDS: dict[str, _Hold] = {}
+
+
+def _drop_hold(model: str, h: _Hold) -> None:
+    """Снять неудачную аренду из реестра и разбудить ждущих: им пора открыть её самим."""
+    with _HOLD_LOCK:
+        if _HOLDS.get(model) is h:
+            del _HOLDS[model]
+        h.failed = True
+    h.ready.set()
+
+
+def _leave_hold(model: str, h: _Hold) -> None:
+    """Выйти из аренды. Последний выход закрывает аренду: модель остаётся загруженной, но
+    сервис уже знает её и может выгрузить, если понадобится место."""
+    with _HOLD_LOCK:
+        h.users -= 1
+        if h.users > 0 or _HOLDS.get(model) is not h:
+            return
+        del _HOLDS[model]
+        lease, h.lease = h.lease, None
+    if lease is not None:
+        lease.close()           # вне замка: закрытие ходит в сервис и может ждать его ответа
+
+
+def _join_hold(model: str, emit: Callable[..., Any]) -> _Hold:
+    """Войти в аренду модели: открыть её, если первый, иначе дождаться выдачи первым.
+
+    Возвращает, когда аренда выдана. «Стоп» или снятие аренды — `ReelsiError`, запрос не уходит.
+    Счётчик входов при ошибке не остаётся висеть: входящий, который не вошёл, из реестра уходит."""
+    while True:
+        with _HOLD_LOCK:
+            h = _HOLDS.get(model)
+            opener = h is None
+            if h is None:
+                h = _HOLDS[model] = _Hold()
+            h.users += 1
+        if opener:
+            lease: Any = None
+            try:
+                lease = model_service.Lease("lmstudio", meta={"model": model}).open()
+                if lease.state != "granted" and not lease.offline:
+                    emit("  LM Studio: жду очередь сервиса ресурсов…")
+                if not lease.wait(cancel=cancelled):
+                    if cancelled():
+                        raise ReelsiError(cancel_reason())
+                    raise ReelsiError(umsg("lmstudio_lease_lost",
+                                          "аренда LM Studio снята сервисом ресурсов — запрос не отправлен, повтори",
+                                          model=model))
+            except BaseException:
+                if lease is not None:
+                    lease.close()
+                _drop_hold(model, h)
+                raise
+            h.lease = lease
+            h.ready.set()
+            return h
+        # Не первый: ждём, пока первый получит аренду. Свой «Стоп» не пропускаем.
+        while not h.ready.wait(0.2):
+            if cancelled():
+                _leave_hold(model, h)
+                raise ReelsiError(cancel_reason())
+        if not h.failed:
+            return h
+        _leave_hold(model, h)        # открывший не получил аренду — пробуем открыть сами
+
+
+@contextlib.contextmanager
+def hold_local_model(model: str, emit: Callable[..., Any] = console_emit) -> Iterator[None]:
+    """Держать аренду сервиса ресурсов на локальную модель, пока идёт запрос к ней.
+
+    ЗАЧЕМ. Загруженная модель занимает видеопамять, и сервис обязан об этом знать. Раньше
+    запрос сам вызывал `unload_ours`, который выгружал модель и из-под запроса соседнего
+    задания. Теперь пока запрос идёт, аренда открыта, и сервис её модель не выгрузит.
+
+    ОДНА аренда на модель в процессе: параллельные запросы к одной модели делят её, иначе
+    аренда душила бы их друг за другом. Последний выход закрывает аренду. Сервиса нет —
+    аренда «выдана сразу» (`offline`), запрос идёт как раньше."""
+    h = _join_hold(model, emit)
+    try:
+        yield
+    finally:
+        _leave_hold(model, h)
+
+
 _LOAD_LOCK = threading.Lock()
 
 
@@ -356,7 +474,8 @@ def _extract_json_obj(text: str) -> str:
 
 def _ask_json(system: str, user: str, schema: dict[str, Any], model: str | None = None, url: str | None = None, max_tokens: int = 4096, emit: Callable[..., Any] = console_emit,
 
-              temperature: float = 0.3, retries: int = 1, reasoning: str | None = None, profile: str | None = None, step: str | None = None) -> Any:
+              temperature: float = 0.3, retries: int = 1, reasoning: str | None = None, profile: str | None = None, step: str | None = None,
+              audio: tuple[str, str] | None = None) -> Any:
     """Один структурированный JSON-вызов АКТИВНОГО провайдера (профиль из ai_config.json).
     model/url — переопределения (CLI/обратная совместимость). Диспетчер:
     anthropic -> Claude API (SDK); остальные -> OpenAI-совместимый chat/completions.
@@ -371,9 +490,9 @@ def _ask_json(system: str, user: str, schema: dict[str, Any], model: str | None 
         prof = dict(prof, reasoning=reasoning)
     if prof["provider"] == "anthropic":
         return _ask_anthropic(prof, system, user, schema, max_tokens=max_tokens,
-                              emit=emit, retries=retries, step=step)
+                              emit=emit, retries=retries, step=step, audio=audio)
     return _ask_openai(prof, system, user, schema, max_tokens=max_tokens, emit=emit,
-                       temperature=temperature, retries=retries, step=step)
+                       temperature=temperature, retries=retries, step=step, audio=audio)
 
 
 class UpstreamBusy(RuntimeError):
@@ -519,7 +638,7 @@ def _read_stream(r: Any, emit: Callable[..., Any], tick: float = 3.0) -> dict[st
 
 
 def _ask_openai(prof: dict[str, Any], system: str, user: str, schema: dict[str, Any], max_tokens: int = 4096, emit: Callable[..., Any] = console_emit,
-                temperature: float = 0.3, retries: int = 1, step: str | None = None) -> Any:
+                temperature: float = 0.3, retries: int = 1, step: str | None = None, audio: tuple[str, str] | None = None) -> Any:
     """Обёртка над _ask_openai_impl: ловит любой исход вызова (успех/ReelsiError)
     и пишет его в ai_calls.jsonl с токенами. Импортируется наружу (api/ai.py,
     aicut.__init__), сигнатура прежняя + необязательный `step` для имён шагов.
@@ -530,7 +649,7 @@ def _ask_openai(prof: dict[str, Any], system: str, user: str, schema: dict[str, 
     try:
         return _ask_openai_impl(prof, system, user, schema, max_tokens=max_tokens,
                                 emit=emit, temperature=temperature, retries=retries,
-                                step=step, _t0=t0)
+                                step=step, _t0=t0, audio=audio)
     except (ReelsiError, SystemExit) as e:
         ai_log_append(step, prof, ok=False, ms=(time.time() - t0) * 1000, err=str(e))
         raise
@@ -556,7 +675,21 @@ def _downgrade_level(lvl: str, supported: list[str] | None, provider: str | None
 
 
 def _ask_openai_impl(prof: dict[str, Any], system: str, user: str, schema: dict[str, Any], max_tokens: int = 4096, emit: Callable[..., Any] = console_emit,
-                     temperature: float = 0.3, retries: int = 1, step: str | None = None, _t0: float | None = None) -> Any:
+                     temperature: float = 0.3, retries: int = 1, step: str | None = None, _t0: float | None = None,
+                     audio: tuple[str, str] | None = None) -> Any:
+    """Ветка LM Studio держит аренду сервиса на всё время запроса (`hold_local_model`):
+    загрузку (`ensure_loaded`), ретраи и разбор ответа. Облачные провайдеры идут без аренды."""
+    if prof["provider"] != "lmstudio":
+        return _ask_openai_body(prof, system, user, schema, max_tokens=max_tokens, emit=emit,
+                                temperature=temperature, retries=retries, step=step, _t0=_t0, audio=audio)
+    with hold_local_model(prof["model"], emit):
+        return _ask_openai_body(prof, system, user, schema, max_tokens=max_tokens, emit=emit,
+                                temperature=temperature, retries=retries, step=step, _t0=_t0, audio=audio)
+
+
+def _ask_openai_body(prof: dict[str, Any], system: str, user: str, schema: dict[str, Any], max_tokens: int = 4096, emit: Callable[..., Any] = console_emit,
+                     temperature: float = 0.3, retries: int = 1, step: str | None = None, _t0: float | None = None,
+                     audio: tuple[str, str] | None = None) -> Any:
     """OpenAI-совместимый путь: LM Studio (локально) / OpenRouter / свой сервер.
     Ответ читаем стримом (см. _read_stream) — прогресс в логе и мгновенный «Стоп».
     Битый JSON (модель залипла) лечится повтором (для LM Studio — ещё и перезагрузкой
@@ -594,6 +727,14 @@ def _ask_openai_impl(prof: dict[str, Any], system: str, user: str, schema: dict[
     use_effort = is_local or prof["provider"] in ("openai", "commandcode", "deepseek", "groq", "ollama")
     rkind = c["reasoning_kind"]             # effort / budget_tokens / toggle / None
     supported = c["efforts"] or []         # уровни effort-модели (порядок провайдера)
+    # Звук (путь «звук») — частью user-сообщения, как в стенде: input_audio + текст. Без звука
+    # содержимое остаётся строкой, как было (запросы без звука побайтно прежние). Звук в
+    # логи и ошибки не попадает — только в payload.
+    if audio is None:
+        user_content: Any = user
+    else:
+        user_content = [{"type": "input_audio", "input_audio": {"data": audio[0], "format": audio[1]}},
+                        {"type": "text", "text": user}]
     last_err, attempt, busy, stalled = None, 0, 0, 0
     lvl_base = prof.get("reasoning") or "off"
     lvl_prev = lvl_base
@@ -606,7 +747,9 @@ def _ask_openai_impl(prof: dict[str, Any], system: str, user: str, schema: dict[
             emit("! ответ модели не разобран ({err}) — повторяю ({attempt}/{retries})…",
                  err=last_err, attempt=attempt, retries=retries)
             if is_local:
-                unload_ours(emit=emit)                # перезагрузка лечит залипание
+                # Перезагрузка лечит залипание. Выгружаем ТОЛЬКО эту модель: запрос держит её
+                # аренду, а `unload_ours` снёс бы и модели, которыми в этот момент считают другие.
+                unload_model(model)
         if is_local:
             par = prof.get("concurrency")
             par_val = par if isinstance(par, int) and not isinstance(par, bool) and par > 1 else 1
@@ -659,7 +802,7 @@ def _ask_openai_impl(prof: dict[str, Any], system: str, user: str, schema: dict[
             sys_content = [{"type": "text", "text": sys_txt,
                             "cache_control": {"type": "ephemeral"}}]
         payload["messages"] = [{"role": "system", "content": sys_content},
-                               {"role": "user", "content": user}]
+                               {"role": "user", "content": user_content}]
         # OpenRouter reasoning (extended thinking).
         # ВАЖНО: «не прислали параметр» != «выключено». Модели, которые думают
         # ПО УМОЛЧАНИЮ (deepseek-v4-flash, hunyuan и пр.), без явного запрета
@@ -947,8 +1090,15 @@ def _anthropic_supports_thinking(mid: str | None) -> bool:
 
 
 def _ask_anthropic(prof: dict[str, Any], system: str, user: str, schema: dict[str, Any], max_tokens: int = 4096, emit: Callable[..., Any] = console_emit, retries: int = 1,
-                   step: str | None = None) -> Any:
-    """Claude API (см. _ask_openai: та же обёртка с логом вызовов в ai_calls.jsonl)."""
+                   step: str | None = None, audio: tuple[str, str] | None = None) -> Any:
+    """Claude API (см. _ask_openai: та же обёртка с логом вызовов в ai_calls.jsonl).
+
+    Звука Claude API не принимает: путь «звук» на Anthropic — понятная ошибка до запроса,
+    а не 400 от провайдера. Сам звук в сообщение не попадает и в ошибку тоже."""
+    if audio is not None:
+        raise ReelsiError(umsg("model_no_audio",
+                               "Модель «{model}» не принимает звук — выбери для пути «звук» модель со звуковым входом",
+                               model=prof.get("model") or "?"))
     t0 = time.time()
     ai_log_append(step, prof, ok=None)
     try:

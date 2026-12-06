@@ -18,6 +18,9 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
+# verify_ae.py — скрипт в tools/, не пакет: без этого пути файл собирался, только если соседний
+# тест (test_verify) уже добавил tools/ в sys.path; отдельный прогон файла падал на импорте.
+sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import verify_ae  # noqa: E402
 from core import xml2ae  # noqa: E402

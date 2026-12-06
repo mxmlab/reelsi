@@ -870,7 +870,7 @@ def test_prepare_track_raw_first_then_swap_denoised(
     monkeypatch.setattr(voicefx, "live_track",
                         lambda s, path, at=0.0: delivered.append((path, at)) or True)
 
-    def fake_denoise(src: str, d: dict[str, Any], **kw: Any) -> str:
+    def fake_denoise(src: str, d: dict[str, Any], *a: Any, **kw: Any) -> str:
         if not d.get("on"):
             return "raw_track.wav"
         return "denoised_track.wav"
@@ -897,7 +897,7 @@ def test_prepare_track_denoise_off_gives_raw(
     monkeypatch.setattr(voicefx, "live_track",
                         lambda s, path, at=0.0: delivered.append((path, at)) or True)
 
-    def fake_denoise(src: str, d: dict[str, Any], **kw: Any) -> str:
+    def fake_denoise(src: str, d: dict[str, Any], *a: Any, **kw: Any) -> str:
         return "raw_cam.wav"
 
     monkeypatch.setattr(voicefx, "denoise_track", fake_denoise)

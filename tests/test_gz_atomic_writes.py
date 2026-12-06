@@ -38,10 +38,6 @@ CACHE_WRITES = {
         'json.dump(ws, open(out, "w", encoding="utf-8"), ensure_ascii=False)':
             "кэш расшифровки CTC — следующий прогон перезапишет",
     },
-    "core/cutjob.py": {
-        'json.dump(words, open(fin, "w", encoding="utf-8"), ensure_ascii=False)':
-            "вход CLI-сабпроцесса falign во временный файл с уникальным именем",
-    },
     "core/falign_cli.py": {
         'json.dump(out, open(fout, "w", encoding="utf-8"), ensure_ascii=False)':
             "выход CLI-сабпроцесса во временный файл (путь задаёт вызывающий)",
@@ -53,21 +49,6 @@ CACHE_WRITES = {
     "core/omni_asr.py": {
         'json.dump(out, open(dst, "w", encoding="utf-8"), ensure_ascii=False, indent=1)':
             "кэш расшифровки Omni рядом с роликом",
-    },
-    "core/omni_cut.py": {
-        # выученные фразы-галлюцинации (HALLUC_PHRASES_PATH) ушли из этого списка:
-        # их перевели на atomic_json_dump — файл рядом с копией, его терять
-        # нельзя, он набирается прогонами.
-        'json.dump([list(s) for s in spans if s], open(ivp, "w"))':
-            "временный файл интервалов речека в рабочем каталоге нарезки",
-        'json.dump([[s, e] for s, e in wins], open(ivf, "w"))':
-            "временный файл интервалов full-анализа в рабочем каталоге",
-        'json.dump([[s, e] for s, e in intervals], open(ivf, "w"))':
-            "временный файл интервалов VAD в рабочем каталоге",
-    },
-    "core/omni_review.py": {
-        'json.dump(notes, open(dst, "w", encoding="utf-8"), ensure_ascii=False, indent=1)':
-            "отчёт экспериментального ревью — пересобирается повторным прогоном",
     },
     "core/subtitle_blobs.py": {
         'json.dump({str(k): base64.b64encode(v).decode() for k, v in self.by_len.items()},':

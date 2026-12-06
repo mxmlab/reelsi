@@ -12,10 +12,10 @@
 
 Проверяется:
 1. `aeShadowCss` переводит тень по замеру рендера AE 2026 (06.10.2026): Softness 287 →
-   радиус 107.3·k, Opacity 68 из 255 → альфа 0.267, Direction 181 при Distance 5 →
-   смещение −5·k по X и −0.09·k по Y, и всё это растёт вместе с кадром (множитель k —
-   пиксели превью на пиксель кадра);
-2. мутация «вернуть прежнюю половину мягкости» (0.374 → 0.5) красит стенд — проверка
+   радиус 55.1·k, Opacity 68 из 255 → альфа 0.267, Direction 181 при Distance 5 →
+   смещение −0.087·k по X и +5·k по Y (0° = вверх, по часовой, как в AE), и всё это
+   растёт вместе с кадром (множитель k — пиксели превью на пиксель кадра);
+2. мутация «вернуть прежнюю половину мягкости» (0.192 → 0.5) красит стенд — проверка
    стережёт замер, а не пустоту;
 3. план несёт `shadows.sub/ins/sub_bg` — числа ровно те, что уехали подстановками в
    .jsx (проценты ручки там умножаются на 255/100, план отдаёт готовую шкалу 0..255);
@@ -45,7 +45,7 @@ JS85 = os.path.join(ROOT, "static", "app", "85-inserts-view.js")
 WEBRENDER = os.path.join(HERE, "test_webrender.py")
 node = pytest.mark.skipif(not shutil.which("node"), reason="требуется node в PATH")
 
-R_K = 0.374             # r = 0.374·Softness — замер, см. комментарий у aeShadowCss
+R_K = 0.192             # r = 0.192·Softness — замер, см. комментарий у aeShadowCss
 HALF_SOFT = 0.5         # прежнее приближение превью: мягкость пополам
 
 
@@ -114,24 +114,32 @@ function nums(s){
 function near(got,want,tol,what){
   assert(Math.abs(got-want)<=tol,what+': '+got+' вместо '+want);
 }
-// Замер: Softness 287 -> радиус 107.3 px кадра (ноль смещения при Distance 0).
+// Замер: Softness 287 -> радиус 55.1 px кадра (ноль смещения при Distance 0).
 let t=nums(aeShadowCss({op255:255,dir:0,dist:0,soft:287,color:[0,0,0]},1));
-near(t.r,107.3,0.05,'радиус при Softness 287');
+near(t.r,55.1,0.05,'радиус при Softness 287');
 near(t.dx,0,0.05,'смещение X при Distance 0');
 near(t.a,1,0.001,'непрозрачность 255');
 // Непрозрачность: 68 из 255 -> альфа 0.267 (шкала AE переходит в альфу CSS как есть).
 t=nums(aeShadowCss({op255:68,dir:0,dist:0,soft:0,color:[0,0,0]},1));
 assert.strictEqual(t.a,0.267,'альфа из Opacity 68: '+t.a);
-// Смещение: Direction 181, Distance 5 -> (-5, -0.09) px кадра (Y в кадре вниз).
+// Направление AE: 0° = вверх, по часовой стрелке. Dist 10, k 1: 0° -> (0,-10),
+// 90° -> (10,0), 135° -> (7.1,7.1), 180° -> (0,10).
+const four=[[0,0,-10],[90,10,0],[135,7.07,7.07],[180,0,10]];
+for(const [d,ex,ey] of four){
+  const q=nums(aeShadowCss({op255:255,dir:d,dist:10,soft:0,color:[0,0,0]},1));
+  near(q.dx,ex,0.06,'смещение X при Direction '+d);
+  near(q.dy,ey,0.06,'смещение Y при Direction '+d);
+}
+// Смещение: Direction 181, Distance 5 -> dx = 5·sin(181°) = -0.087, dy = -5·cos(181°) = +5.0.
 t=nums(aeShadowCss({op255:255,dir:181,dist:5,soft:0,color:[0.5,0.25,1]},1));
-near(t.dx,-5,0.06,'смещение X при Direction 181');
-near(t.dy,-0.0873,0.06,'смещение Y при Direction 181');
+near(t.dx,-0.0873,0.06,'смещение X при Direction 181');
+near(t.dy,5,0.06,'смещение Y при Direction 181');
 assert.deepStrictEqual(t.rgb,[128,64,255],'цвет тени не из плана: '+t.rgb);
 // Множитель кадра: и мягкость, и смещение заданы в пикселях кадра.
 t=nums(aeShadowCss(PLAN.sub,2));
-near(t.r,0.374*PLAN.sub.soft*2,0.05,'радиус с множителем кадра');
-near(t.dx,PLAN.sub.dist*Math.cos(PLAN.sub.dir*Math.PI/180)*2,0.06,'смещение X с множителем кадра');
-near(t.dy,PLAN.sub.dist*Math.sin(PLAN.sub.dir*Math.PI/180)*2,0.06,'смещение Y с множителем кадра');
+near(t.r,0.192*PLAN.sub.soft*2,0.05,'радиус с множителем кадра');
+near(t.dx,PLAN.sub.dist*Math.sin(PLAN.sub.dir*Math.PI/180)*2,0.06,'смещение X с множителем кадра');
+near(t.dy,-PLAN.sub.dist*Math.cos(PLAN.sub.dir*Math.PI/180)*2,0.06,'смещение Y с множителем кадра');
 assert.strictEqual(t.a,+(PLAN.sub.op255/255).toFixed(3),'альфа тени субтитров из плана');
 // Тени нет (старый бэкенд без перезапуска) — пустая строка, а не мусорная функция.
 assert.strictEqual(aeShadowCss(null,1),'','тень без чисел плана не пустая');
@@ -141,7 +149,7 @@ console.log('OK: aeShadowCss переводит тень AE по замеру');
 
 @node
 def test_ae_shadow_css_translates_by_the_measurement(xml_subs, tmp_path):
-    """Замер: r = 0.374·Softness, альфа = Opacity/255, смещение Dist·(cos,sin) Dir."""
+    """Замер: r = 0.192·Softness, альфа = Opacity/255, смещение Dist·(sin, −cos) Dir (0° = вверх)."""
     res = _run_node(tmp_path, "shadow_css.js", _plan(xml_subs), _CHECKS)
     assert res.returncode == 0, "node упал: %s" % ((res.stderr or "") + (res.stdout or ""))[-2000:]
     assert "OK" in res.stdout, res.stdout
@@ -151,8 +159,8 @@ def test_ae_shadow_css_translates_by_the_measurement(xml_subs, tmp_path):
 def test_ae_shadow_css_mutation_half_softness_goes_red(xml_subs, tmp_path):
     """Мутация: прежняя половина мягкости (0.5) обязана покрасить тот же стенд.
 
-    Иначе проверка стерегла бы пустоту: 0.374 и 0.5 — ровно то расхождение, из-за
-    которого тень превью была в 1.34 раза шире собранной в AE.
+    Иначе проверка стерегла бы пустоту: 0.192 и 0.5 дают радиусы, которые стенд различает.
+    Прежнее 0.374 (σ = r/2) было вдвое шире AE.
     """
     js85 = _read(JS85)
     old = "const R_K=%g;" % R_K
@@ -228,7 +236,7 @@ def test_no_shadow_numbers_left_in_the_preview():
         "в превью осталась вторая копия чисел тени субтитров"
     assert "const R_K=%g;" % R_K in js, \
         "множитель замера не назван константой в aeShadowCss"
-    assert "0.187" in js, "у константы замера нет пояснения про сигму из замера"
+    assert "0.182" in js, "у константы замера нет пояснения про сигму из замера"
 
 
 def test_preview_draws_every_shadow_by_the_one_door():

@@ -495,8 +495,9 @@ async function markupAllRun(subeng,list,phases,ask){
           if(fail.has(c)){donePairs++;checkClipDone(c,no);continue;}
           if(dep(c)){localQSet(c.name,'wait',t('нет субтитров'));donePairs++;checkClipDone(c,no);continue;}
           if(!force&&has(c)){localQSet(c.name,no===P?'done':'wait',qClipSum(c));donePairs++;checkClipDone(c,no);onSubsReady(c);continue;}
-          progQueue(t('Разметка {n}/{P} — {title}',{n:no,P:P,title:title}),i,N);
-          progStep(title,(no-1)/P+i/N/P);
+          // Шапка считает КЛИПЫ (k из N), процент — по парам клипа×фаза: одна формула на обе фазы.
+          progQueue(t('Разметка {n}/{P} — {title}',{n:no,P:P,title:title}),0,N);
+          progStep(title,donePairs/totalPairs);
           uiLog('▸ '+c.name+' — '+title+'…');
           try{await call(c);if(!fail.has(c))localQSet(c.name,no===P?'done':'wait',qClipSum(c));onSubsReady(c);}
           catch(e){localQSet(c.name,'error',''+e);toast(title+' · '+c.name+': '+e);uiLog(t('  ОШИБКА: ')+e);fail.add(c);failSubs.add(c);}
@@ -525,8 +526,8 @@ async function markupAllRun(subeng,list,phases,ask){
           if(failSubs.has(c)){donePairs++;checkClipDone(c,no);return;}
           if(dep(c)){localQSet(c.name,'wait',t('нет субтитров'));donePairs++;checkClipDone(c,no);return;}
           if(!force&&has(c)){if(!fail.has(c))localQSet(c.name,no===P?'done':'wait',qClipSum(c));donePairs++;checkClipDone(c,no);return;}
-          progQueue(t('Разметка {n}/{P} — {title}',{n:no,P:P,title:title}),donePairs,totalPairs);
-          progStep(title,(no-1)/P+donePairs/totalPairs);
+          progQueue(t('Разметка {n}/{P} — {title}',{n:no,P:P,title:title}),0,N);
+          progStep(title,donePairs/totalPairs);
           uiLog('▸ '+c.name+' — '+title+'…');
           try{await call(c);if(!fail.has(c))localQSet(c.name,no===P?'done':'wait',qClipSum(c));}
           catch(e){localQSet(c.name,'error',''+e);toast(title+' · '+c.name+': '+e);uiLog(t('  ОШИБКА: ')+e);fail.add(c);}

@@ -27,6 +27,14 @@ def _mock_pipeline_sidecars(monkeypatch, tmp_path):
     monkeypatch.setattr(pipeline.aicut, "warn_foreign_models", lambda *a, **k: None)
     monkeypatch.setattr(pipeline.xmlbuild, "build", lambda *a, **k: {"total_s": 10.0, "segments": 1})
     monkeypatch.setattr(pipeline.draftrender, "clean_tmp", lambda *a, **k: None)
+    # Вздохи и кашель считает сервис (CED, 30.10): без сервиса этап падает. Подменяем сервис и
+    # сам подсчёт — пустой результат; тесты, которым нужен подсчёт, подменяют `_cut_breaths` сами.
+    monkeypatch.setattr(pipeline.model_service, "preload_breath", lambda: None)
+    monkeypatch.setattr(pipeline, "_cut_breaths", lambda k, a, *args, **kw: (k, a, []))
+    # Слова подменены на голове GigaAM (`model_service.transcribe`). Без пакета gigaam (в CI его нет)
+    # нарезка откатывается на CTC-движок мимо этой подмены. Зелёными тесты были лишь после соседа по
+    # воркеру, который через `model_service._install_subst` оставил заглушку gigaam в sys.modules.
+    monkeypatch.setattr("core.aicut.config.gigaam_installed", lambda: True)
     orig_dedupe = pipeline.tune.DEDUPE
     yield
     pipeline.tune.DEDUPE = orig_dedupe
@@ -63,7 +71,7 @@ def _make_dummy_words(count=5, dur_per_word=1.0):
 def test_sense_false_skips_decide_markup(monkeypatch, tmp_path):
     """При sense=False decide_markup не вызывается, а keep покрывает все слова."""
     text, words = _make_dummy_words(5, 1.0)
-    monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text, words))
+    monkeypatch.setattr(pipeline.model_service, "transcribe", lambda *a, **k: words)  # слова — сервис (30.10)
 
     decide_called = []
 
@@ -71,12 +79,13 @@ def test_sense_false_skips_decide_markup(monkeypatch, tmp_path):
         decide_called.append(True)
         return set(), set(), "", []
 
-    monkeypatch.setattr(pipeline, "decide_markup", fake_decide)
+    monkeypatch.setattr(pipeline, "decide_markup_voted", fake_decide)
     monkeypatch.setattr(pipeline, "refine_keep", lambda k, *a, **kw: (k, list(range(len(k)))))
     monkeypatch.setattr(pipeline, "_cut_breaths", lambda k, a, *args, **kw: (k, a, []))
 
     out_xml = str(tmp_path / "out.xml")
     stages = {
+        "voice": False,
         "pauses": "off",
         "asr": True,
         "sense": False,
@@ -98,8 +107,8 @@ def test_sense_false_skips_decide_markup(monkeypatch, tmp_path):
 def test_breath_false_skips_cut_breaths(monkeypatch, tmp_path):
     """При breath=False _cut_breaths не вызывается."""
     text, words = _make_dummy_words(3, 1.0)
-    monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text, words))
-    monkeypatch.setattr(pipeline, "decide_markup", lambda *a, **k: (set(range(len(words))), set(), "", []))
+    monkeypatch.setattr(pipeline.model_service, "transcribe", lambda *a, **k: words)  # слова — сервис (30.10)
+    monkeypatch.setattr(pipeline, "decide_markup_voted", lambda *a, **k: (set(range(len(words))), set(), "", []))
     monkeypatch.setattr(pipeline, "refine_keep", lambda k, *a, **kw: (k, list(range(len(k)))))
 
     breath_called = []
@@ -112,6 +121,7 @@ def test_breath_false_skips_cut_breaths(monkeypatch, tmp_path):
 
     out_xml = str(tmp_path / "out.xml")
     stages = {
+        "voice": False,
         "pauses": "speech",
         "asr": True,
         "sense": True,
@@ -131,8 +141,8 @@ def test_breath_false_skips_cut_breaths(monkeypatch, tmp_path):
 def test_refine_false_skips_refine_keep(monkeypatch, tmp_path):
     """При refine=False refine_keep не вызывается."""
     text, words = _make_dummy_words(3, 1.0)
-    monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text, words))
-    monkeypatch.setattr(pipeline, "decide_markup", lambda *a, **k: (set(range(len(words))), set(), "", []))
+    monkeypatch.setattr(pipeline.model_service, "transcribe", lambda *a, **k: words)  # слова — сервис (30.10)
+    monkeypatch.setattr(pipeline, "decide_markup_voted", lambda *a, **k: (set(range(len(words))), set(), "", []))
     monkeypatch.setattr(pipeline, "_cut_breaths", lambda k, a, *args, **kw: (k, a, []))
 
     refine_called = []
@@ -145,6 +155,7 @@ def test_refine_false_skips_refine_keep(monkeypatch, tmp_path):
 
     out_xml = str(tmp_path / "out.xml")
     stages = {
+        "voice": False,
         "pauses": "speech",
         "asr": True,
         "sense": True,
@@ -164,8 +175,8 @@ def test_refine_false_skips_refine_keep(monkeypatch, tmp_path):
 def test_pauses_off_skips_silence_bounds(monkeypatch, tmp_path):
     """При pauses='off' _silence_bounds не вызывается."""
     text, words = _make_dummy_words(3, 1.0)
-    monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text, words))
-    monkeypatch.setattr(pipeline, "decide_markup", lambda *a, **k: (set(range(len(words))), set(), "", []))
+    monkeypatch.setattr(pipeline.model_service, "transcribe", lambda *a, **k: words)  # слова — сервис (30.10)
+    monkeypatch.setattr(pipeline, "decide_markup_voted", lambda *a, **k: (set(range(len(words))), set(), "", []))
     monkeypatch.setattr(pipeline, "refine_keep", lambda k, *a, **kw: (k, list(range(len(k)))))
     monkeypatch.setattr(pipeline, "_cut_breaths", lambda k, a, *args, **kw: (k, a, []))
 
@@ -179,6 +190,7 @@ def test_pauses_off_skips_silence_bounds(monkeypatch, tmp_path):
 
     out_xml = str(tmp_path / "out.xml")
     stages = {
+        "voice": False,
         "pauses": "off",
         "asr": True,
         "sense": True,
@@ -199,7 +211,7 @@ def test_guards_disabled_when_stages_off_long_segment_passes(monkeypatch, tmp_pa
     """При sense=False и снятых refine/breath гарды НЕ срабатывают:
     40 секунд речи одним куском успешно проходят и XML пишется."""
     text, words = _make_dummy_words(40, 1.0)  # 40 секунд речи
-    monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text, words))
+    monkeypatch.setattr(pipeline.model_service, "transcribe", lambda *a, **k: words)  # слова — сервис (30.10)
 
     xml_built = []
     monkeypatch.setattr(
@@ -209,6 +221,7 @@ def test_guards_disabled_when_stages_off_long_segment_passes(monkeypatch, tmp_pa
 
     out_xml = str(tmp_path / "out.xml")
     stages = {
+        "voice": False,
         "pauses": "off",
         "asr": True,
         "sense": False,
@@ -235,14 +248,15 @@ def test_guards_regression_when_sense_enabled(monkeypatch, tmp_path):
 
     # 1. Гард: вырезано > 75% ролика
     text, words = _make_dummy_words(10, 1.0)  # 10 секунд
-    monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text, words))
+    monkeypatch.setattr(pipeline.model_service, "transcribe", lambda *a, **k: words)  # слова — сервис (30.10)
     # Модель вырезает 9 слов из 10 (остается 1с из 10с = 10% < 25%)
-    monkeypatch.setattr(pipeline, "decide_markup", lambda *a, **k: ({0}, set(range(1, 10)), "", []))
+    monkeypatch.setattr(pipeline, "decide_markup_voted", lambda *a, **k: ({0}, set(range(1, 10)), "", []))
     monkeypatch.setattr(pipeline, "postprocess", lambda *a, **k: None)
     monkeypatch.setattr(pipeline, "refine_keep", lambda k, *a, **kw: (k, list(range(len(k)))))
     monkeypatch.setattr(pipeline, "_cut_breaths", lambda k, a, *args, **kw: (k, a, []))
 
     stages_cut_all = {
+        "voice": False,
         "pauses": "speech",
         "asr": True,
         "sense": True,
@@ -260,8 +274,8 @@ def test_guards_regression_when_sense_enabled(monkeypatch, tmp_path):
 
     # 2. Гард: ролик > 30с вышел одним куском при включённом refine
     text40, words40 = _make_dummy_words(40, 1.0)
-    monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text40, words40))
-    monkeypatch.setattr(pipeline, "decide_markup", lambda *a, **k: (set(range(40)), set(), "", []))
+    monkeypatch.setattr(pipeline.model_service, "transcribe", lambda *a, **k: words40)  # слова — сервис (30.10)
+    monkeypatch.setattr(pipeline, "decide_markup_voted", lambda *a, **k: (set(range(40)), set(), "", []))
     monkeypatch.setattr(pipeline, "refine_keep", lambda k, *a, **kw: (k, list(range(len(k)))))
     monkeypatch.setattr(pipeline, "_cut_breaths", lambda k, a, *args, **kw: (k, a, []))
 
@@ -318,8 +332,8 @@ def test_missing_dedupe_in_stages_preserves_speaker_profile_and_passes_none_to_p
     спикера с dedupe=False молча перетирался дефолтом True.
     """
     text, words = _make_dummy_words(3, 1.0)
-    monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text, words))
-    monkeypatch.setattr(pipeline, "decide_markup", lambda *a, **k: (set(range(len(words))), set(), "", []))
+    monkeypatch.setattr(pipeline.model_service, "transcribe", lambda *a, **k: words)  # слова — сервис (30.10)
+    monkeypatch.setattr(pipeline, "decide_markup_voted", lambda *a, **k: (set(range(len(words))), set(), "", []))
     monkeypatch.setattr(pipeline, "refine_keep", lambda k, *a, **kw: (k, list(range(len(k)))))
     monkeypatch.setattr(pipeline, "_cut_breaths", lambda k, a, *args, **kw: (k, a, []))
 
@@ -339,7 +353,7 @@ def test_missing_dedupe_in_stages_preserves_speaker_profile_and_passes_none_to_p
 
     out_xml = str(tmp_path / "out.xml")
     # Передаём stages БЕЗ ключа dedupe
-    stages = {"draft": False, "sense": False}
+    stages = {"voice": False, "draft": False, "sense": False}
     pipeline.run(
         "dummy.wav", ["cam1.mp4"], [0.0], out_xml, 50.4,
         speaker="custom_speaker", stages=stages, emit=lambda *a, **k: None
@@ -357,8 +371,8 @@ def test_explicit_dedupe_in_stages_overrides_speaker_profile(monkeypatch, tmp_pa
     ПОЧЕМУ: явный выбор пользователя с галки или флага CLI перекрывает настройки профиля.
     """
     text, words = _make_dummy_words(3, 1.0)
-    monkeypatch.setattr(pipeline, "transcribe_words_whole", lambda *a, **k: (text, words))
-    monkeypatch.setattr(pipeline, "decide_markup", lambda *a, **k: (set(range(len(words))), set(), "", []))
+    monkeypatch.setattr(pipeline.model_service, "transcribe", lambda *a, **k: words)  # слова — сервис (30.10)
+    monkeypatch.setattr(pipeline, "decide_markup_voted", lambda *a, **k: (set(range(len(words))), set(), "", []))
     monkeypatch.setattr(pipeline, "refine_keep", lambda k, *a, **kw: (k, list(range(len(k)))))
     monkeypatch.setattr(pipeline, "_cut_breaths", lambda k, a, *args, **kw: (k, a, []))
 
@@ -377,7 +391,7 @@ def test_explicit_dedupe_in_stages_overrides_speaker_profile(monkeypatch, tmp_pa
 
     out_xml = str(tmp_path / "out.xml")
     # Передаём stages с ЯВНЫМ dedupe=True
-    stages = {"draft": False, "dedupe": True}
+    stages = {"voice": False, "draft": False, "dedupe": True}
     pipeline.run(
         "dummy.wav", ["cam1.mp4"], [0.0], out_xml, 50.4,
         speaker="custom_speaker", stages=stages, emit=lambda *a, **k: None
@@ -391,8 +405,7 @@ def test_explicit_dedupe_in_stages_overrides_speaker_profile(monkeypatch, tmp_pa
 
 def test_run_omnicut_job_builds_correct_cli_flags(monkeypatch, tmp_path):
     """Цепочка api/jobs.py -> omni_cut.py:
-    - при review=False (дефолт) в cmd есть --no-draft и нет --omni-review;
-    - при review=True в cmd есть --omni-review и НЕТ --no-draft (независимо от draft/stages);
+    - в cmd есть --no-draft (черновика на сервере нет);
     - при stages без dedupe флаги --dedupe/--no-dedupe НЕ передаются;
     - при stages={'dedupe': False} флаг --no-dedupe передаётся;
     - при stages={'dedupe': True} флаг --dedupe передаётся.
@@ -417,12 +430,11 @@ def test_run_omnicut_job_builds_correct_cli_flags(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "item_set", lambda *a, **k: None)
     monkeypatch.setattr(jobs, "job_finish", lambda: None)
 
-    # 1. review=False (по умолчанию): черновик выключен, есть --no-draft, нет --omni-review;
+    # 1. черновик выключен (есть --no-draft), удалённых флагов нет;
     # stages без dedupe -> флаги --dedupe/--no-dedupe не передаются
     jobs.run_omnicut_job(str(tmp_path), [["cam1.mp4"]], stages={"draft": True})
     cmd1 = captured_cmds[-1]
     assert "--no-draft" in cmd1
-    assert "--omni-review" not in cmd1
     assert "--dedupe" not in cmd1
     assert "--no-dedupe" not in cmd1
 
@@ -437,18 +449,6 @@ def test_run_omnicut_job_builds_correct_cli_flags(monkeypatch, tmp_path):
     cmd3 = captured_cmds[-1]
     assert "--dedupe" in cmd3
     assert "--no-dedupe" not in cmd3
-
-    # 4. review=True при draft=True (в stages): есть --omni-review и НЕТ --no-draft
-    jobs.run_omnicut_job(str(tmp_path), [["cam1.mp4"]], review=True, stages={"draft": True})
-    cmd4 = captured_cmds[-1]
-    assert "--omni-review" in cmd4
-    assert "--no-draft" not in cmd4
-
-    # 5. review=True при draft=False (в stages): черновик всё равно равен review (есть --omni-review и НЕТ --no-draft)
-    jobs.run_omnicut_job(str(tmp_path), [["cam1.mp4"]], review=True, stages={"draft": False})
-    cmd5 = captured_cmds[-1]
-    assert "--omni-review" in cmd5
-    assert "--no-draft" not in cmd5
 
 
 

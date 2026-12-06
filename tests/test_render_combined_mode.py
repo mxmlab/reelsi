@@ -31,6 +31,7 @@ sys.path.insert(0, ROOT)
 
 from core import jobstate, render_job, xml2ae  # noqa: E402
 import api.render as render  # noqa: E402
+import ae_fake  # noqa: E402  (tests/ae_fake.py: подставной AfterFX по тексту мастера)
 
 
 def _fileurl(p):
@@ -109,7 +110,7 @@ def _env(monkeypatch, tmp_path):
     )
     # Открытая копия After Effects останавливает прогон ДО запуска AfterFX (задание
     # AE-Hygiene) — в тесте AE «закрыт», иначе результат зависел бы от машины.
-    monkeypatch.setattr(render_job, "ae_running", lambda: False)
+    monkeypatch.setattr(render_job, "ae_running", lambda *_a, **_k: False)
 
 
 # ---------------- (a,b) build_combined: comps_global, бины, имена композиций -------
@@ -168,11 +169,12 @@ def test_combined_build_default_byte_identical(xmls, tmp_path):
 
 # ---------------- (c) рендер mode="combined": один файл, мастер — один путь --------
 
-def _fake_popen_combined(monkeypatch, outdir, render_dir, mov1, mov2, combined_jp):
-    """FakePopen для _run_render_job(mode='combined'): AfterFX «выполняет» мастер
-    (пишет .aelog.txt и .aep), aerender рендерит обе композиции по очереди.
-    Служебные процессы (node --check из предполёта и т.п.) уходят в настоящий
-    Popen — как в test_ae_hygiene."""
+def _fake_popen_combined(monkeypatch, mov1, mov2, names, afx_scripts):
+    """FakePopen для набора из двух роликов: AfterFX отвечает по тексту своего скрипта
+    (`ae_fake.respond`: журнал и проект части или слияния), aerender рендерит обе
+    композиции по очереди. Скрипты AfterFX складываются в `afx_scripts` для проверок.
+    Служебные процессы (node --check из предполёта и т.п.) уходят в настоящий Popen —
+    как в test_ae_hygiene."""
     real_popen = render_job.subprocess.Popen
 
     class FakePopen:
@@ -186,19 +188,7 @@ def _fake_popen_combined(monkeypatch, outdir, render_dir, mov1, mov2, combined_j
             self.pid = 99999
             self.returncode = 0
             if "afterfx" in exe:
-                aep_path = os.path.join(outdir, "reelsi_batch.aep")
-                aelog_path = os.path.join(outdir, "reelsi_batch.aelog.txt")
-                with open(aep_path, "wb") as f:
-                    f.write(b"fake_aep")
-                ok_path = combined_jp.replace("\\", "/")
-                with open(aelog_path, "w", encoding="utf-8") as f:
-                    f.write("REELSI-MASTER: начат\n")
-                    f.write("таймлайн ok: C0233\n")
-                    f.write("таймлайн ok: C0234\n")
-                    f.write(f"evalFile ok: {ok_path}\n")
-                    f.write("comp ok: C0233\n")
-                    f.write("comp ok: C0234\n")
-                    f.write("REELSI-MASTER: готово\n")
+                afx_scripts.append(ae_fake.respond(cmd, names))
                 self.stdout = iter(["AfterFX master execution finished"])
             else:  # aerender
                 self.stdout = iter([
@@ -247,8 +237,13 @@ def _fake_popen_combined(monkeypatch, outdir, render_dir, mov1, mov2, combined_j
 
 def test_render_combined_collects_one_file_and_master_single_path(xmls, tmp_path,
                                                                   monkeypatch):
-    """mode="combined": рендер собирает ОДИН Reelsi_all.jsx (клиповых .jsx нет),
-    мастер-скрипт получает ровно один путь, обе композиции рендерятся по именам."""
+    """mode="combined": рендер собирает ОДИН Reelsi_all.jsx (клиповых .jsx нет), каждый
+    ролик набора попадает ровно в одну часть проекта, слияние — одним скриптом.
+
+    Что поменялось и почему (SV4): раньше мастер получал один путь — Reelsi_all.jsx, и весь
+    набор шёл одним AfterFX. Теперь набор идёт частями (`_parts/part<k>.src.jsx`), и каждая
+    часть выбирает свои ролики через REELSI_ONLY. Проверяем то, что важно пользователю:
+    все ролики собраны, без повторов и клипового .jsx, композиции — в порядке набора."""
     outdir = str(tmp_path / "jsx_out")
     render_dir = str(tmp_path / "exp")
     os.makedirs(outdir, exist_ok=True)
@@ -262,10 +257,10 @@ def test_render_combined_collects_one_file_and_master_single_path(xmls, tmp_path
         f.write(b"quicktime_data")
 
     _env(monkeypatch, tmp_path)
-    combined_jp = os.path.abspath(os.path.join(outdir, "Reelsi_all.jsx"))
-    _fake_popen_combined(monkeypatch, outdir, render_dir, mov1, mov2, combined_jp)
+    afx_scripts = []
+    _fake_popen_combined(monkeypatch, mov1, mov2, ["C0233", "C0234"], afx_scripts)
 
-    # подпись этапов: на «сборке проекта» этап — ОДИН шаг (мастер выполняет один файл)
+    # подпись этапов: «сборка проекта» идёт по роликам набора (stage_total == 2)
     history = []
 
     def record_state():
@@ -293,16 +288,21 @@ def test_render_combined_collects_one_file_and_master_single_path(xmls, tmp_path
     assert render.RJOB["result"] == [mov1, mov2], render.RJOB["result"]
     assert render.RJOB["done"] is True
     # один общий .jsx — и НИ ОДНОГО клипового
-    assert os.path.isfile(combined_jp), "Reelsi_all.jsx не собран"
+    assert os.path.isfile(os.path.join(outdir, "Reelsi_all.jsx")), "Reelsi_all.jsx не собран"
     assert not os.path.isfile(os.path.join(outdir, "01_C0233.jsx")), (
         "клиповый .jsx собран в режиме «Один на всё»")
     assert not os.path.isfile(os.path.join(outdir, "02_C0234.jsx")), (
         "клиповый .jsx собран в режиме «Один на всё»")
-    # мастер-скрипт получил ровно ОДИН путь — Reelsi_all.jsx
-    master = open(os.path.join(outdir, "render_master.jsx"), encoding="utf-8-sig").read()
-    assert master.count(combined_jp.replace("\\", "/")) == 1, (
-        "мастер должен получить ровно один путь — Reelsi_all.jsx")
-    assert "01_C0233.jsx" not in master and "02_C0234.jsx" not in master
+    # части покрывают набор: каждый индекс — ровно в одной части; слияние — один скрипт
+    part_scripts = [c for c in afx_scripts if not ae_fake.is_merge(c)]
+    merge_scripts = [c for c in afx_scripts if ae_fake.is_merge(c)]
+    assert len(merge_scripts) == 1, f"слияние должно идти одним скриптом: {len(merge_scripts)}"
+    covered = []
+    for c in part_scripts:
+        covered.extend(ae_fake.only_indices(c) or [])
+    assert sorted(covered) == [0, 1], f"части не покрывают набор ровно по разу: {covered}"
+    assert all("01_C0233.jsx" not in c and "02_C0234.jsx" not in c for c in afx_scripts), (
+        "скрипты AE ссылаются на клиповые .jsx")
     # «сборка проекта» — stage_total == 2 (по роликам набора), значения 1 нет
     project_steps = [st for _p, lbl, _sd, st in history if lbl == "сборка проекта"]
     assert project_steps and all(st == 2 for st in project_steps), (
@@ -310,10 +310,15 @@ def test_render_combined_collects_one_file_and_master_single_path(xmls, tmp_path
     assert 1 not in project_steps, f"значение 1 не должно появляться в stage_total: {project_steps}"
 
 
-def test_render_combined_preflight_fail_stops_whole_set(xmls, tmp_path, monkeypatch):
-    """Набор роликов: непрошедший предполёт ролик останавливает прогон ЦЕЛИКОМ
-    (в общем Reelsi_all.jsx отсеять один нельзя), в логе — объяснение и совет
-    исправить файл или убрать ролик. AE не запускается вовсе."""
+def test_render_combined_preflight_fail_drops_only_failed_clips(xmls, tmp_path, monkeypatch):
+    """Предполёт не прошёл — ролик выпадает в failed, AE не запускается, если ни одна часть
+    не собралась.
+
+    Что поменялось и почему (SV4): раньше непрошедший предполёт останавливал весь набор,
+    потому что проверялся один общий .jsx. Теперь каждый ролик проверяется по своему
+    исходнику, и плохой выпадает один. Здесь оба ролика ссылаются на пропавшую камеру,
+    поэтому выпадают оба — и это по-прежнему честный отказ без запуска AE.
+    """
     outdir = str(tmp_path / "jsx_out")
     render_dir = str(tmp_path / "exp")
     os.makedirs(outdir, exist_ok=True)
@@ -324,8 +329,7 @@ def test_render_combined_preflight_fail_stops_whole_set(xmls, tmp_path, monkeypa
     real_popen = render_job.subprocess.Popen
 
     class FakePopen:
-        """AE-процессы фиксируются в launched, служебные (node --check из предполёта
-        и т.п.) уходят в настоящий Popen — как в test_ae_hygiene."""
+        """AE-процессы фиксируются в launched, служебные — в настоящий Popen."""
 
         def __init__(self, cmd, *args, **kwargs):
             exe = os.path.basename(str(cmd[0])).lower()
@@ -359,12 +363,10 @@ def test_render_combined_preflight_fail_stops_whole_set(xmls, tmp_path, monkeypa
 
     assert launched == [], "AfterFX/aerender запущены при непройденном предполёте"
     assert not render.RJOB["result"], "непрошедший предполёт набор отрендерился"
-    names = [f["name"] for f in render.RJOB["failed"]]
-    assert sorted(names) == ["01_C0233", "02_C0234"], (
-        f"остановиться должны ВСЕ ролики набора: {names}")
+    names = sorted(f["name"] for f in render.RJOB["failed"])
+    assert names == ["01_C0233", "02_C0234"], f"каждый непрошедший ролик — в failed: {names}"
     text = _log_text(render.RJOB)
-    assert "снимает ВЕСЬ набор" in text, f"в логе нет объяснения остановки:\n{text}"
-    assert "убери ролик из набора" in text, f"в логе нет совета исправить файл или убрать ролик:\n{text}"
+    assert "ОШИБКА" in text, f"в логе нет причины отказа:\n{text}"
 
 
 # ---------------- (e) startRender НЕ шлёт mode, buildMulti читает радио multimode ---

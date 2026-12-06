@@ -59,8 +59,8 @@ jobs:
           # Спецификаторы в кавычках: без них `>=` в bash — перенаправление вывода в файл «=10.0».
           # pytest с плагинами, ruff и mypy — из requirements-dev.txt: там у них
           # границы версий, и список инструментов больше не живёт в двух местах.
-          pip install -r requirements-dev.txt
-          pip install flask numpy scipy soundfile fonttools "pillow>=10.0" pyarrow "zstandard>=0.22"
+          pip install -r requirements-dev.txt -c constraints.txt
+          pip install flask numpy scipy soundfile fonttools "pillow>=10.0" pyarrow "zstandard>=0.22" onnxruntime -c constraints.txt
 
       # Отрендеренный .jsx (шаблон AE_FULL с подстановками) проверяет node
       # (test_rendered_jsx_syntax.py): сам шаблон может быть валиден, а сборка —
@@ -115,8 +115,8 @@ jobs:
           # Дополняем PyPI индексом pytorch, а не заменяем — почему, разобрано в джобе test.
           # pytest с плагинами — из requirements-dev.txt, как и в джобе test:
           # одинаковые версии инструментов в обеих джобах.
-          pip install -r requirements-dev.txt
-          pip install flask numpy scipy soundfile fonttools "pillow>=10.0" pyarrow "zstandard>=0.22"
+          pip install -r requirements-dev.txt -c constraints.txt
+          pip install flask numpy scipy soundfile fonttools "pillow>=10.0" pyarrow "zstandard>=0.22" onnxruntime -c constraints.txt
 
       - uses: actions/setup-node@v6
         with:
@@ -160,14 +160,18 @@ jobs:
           curl -sL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar xz gitleaks
           ./gitleaks git --redact -v -c .gitleaks.toml .
 
-      # Исключения pip-audit (--ignore-vuln): 43 advisory в двух пакетах, исправлений на PyPI пока нет.
-      #   pillow 12.3.0 — 37 advisory, исправлено в 13.0.0 (в requirements.txt строка pillow>=10.0,
-      #   версию выбирает резолв);
-      #   filelock 4.1.0 — 6 advisory, исправлено в 4.2.1 (транзитивный, в requirements.txt не указан).
-      # Оба пакета тянутся в дерево зависимостей, в частности, через torch, transformers, rembg
-      # и torchvision. На 2026-10-24 на PyPI нет ни pillow 13.0.0 (последняя 12.3.0), ни filelock 4.2.1
-      # (последняя 4.1.0), обновиться не на что. Исключения СНЯТЬ, когда выйдут эти версии: убрать
-      # --ignore-vuln здесь и в tests/test_ci_scan.py, при нужде поднять pillow>= в requirements.txt.
+      # Исключения pip-audit (--ignore-vuln) на 2026-12-05: 89 ID в трёх пакетах, исправленных выпусков
+      # на PyPI для python 3.10 нет (проверено `pip index versions` в чистом python:3.10).
+      #   pillow 12.3.0 — 42 ID, исправлено в 13.0.0; последняя на PyPI — 12.3.0 (в requirements.txt
+      #   строка pillow>=10.0, версию выбирает резолв).
+      #   filelock 4.1.0 — 44 ID, исправлено в 4.2.1 (17), 4.2.12 (1) и 4.3.0 (26); последняя на PyPI —
+      #   4.1.0 (транзитивный: torch, huggingface-hub, virtualenv; в requirements.txt не указан).
+      #   rembg 2.0.69 — 3 ID (4 находки), исправлено в 2.0.75 и 2.0.82; для python 3.10 последняя —
+      #   2.0.69. Все четыре — во встроенном HTTP-сервере rembg (`rembg s`, /api/remove): обход пути
+      #   через model_path и sam_model, SSRF и слабый CORS. Reelsi сервер rembg не поднимает: зовёт
+      #   new_session(имя модели) и remove() как библиотеку, без extras и путей от пользователя.
+      # Исключения СНЯТЬ, когда выйдут эти версии: убрать --ignore-vuln здесь и в tests/test_ci_scan.py,
+      # поднять пин в constraints.txt (при нужде — pillow>= в requirements.txt).
       # ID — в порядке строки запуска:
       #   pillow: CVE-2026-112895 CVE-2026-112400 CVE-2026-112397 CVE-2026-112896 CVE-2026-112897
       #     CVE-2026-112395 CVE-2026-112404 CVE-2026-112899 CVE-2026-112402 CVE-2026-112900
@@ -176,17 +180,28 @@ jobs:
       #     CVE-2026-112399 CVE-2026-112892 CVE-2026-112393 CVE-2026-112396 CVE-2026-96638
       #     CVE-2026-96641 CVE-2026-96640 CVE-2026-96642 CVE-2026-96639 CVE-2026-96643
       #     CVE-2026-96637 CVE-2026-96644 CVE-2026-96778 CVE-2026-96636 GHSA-78g4-xqwv-q3g8
-      #     CVE-2026-114501 CVE-2026-112398
+      #     CVE-2026-114501 CVE-2026-112398 PYSEC-2026-4327 PYSEC-2026-4332 PYSEC-2026-4363
+      #     CVE-2026-128067 CVE-2026-128066
       #   filelock: CVE-2026-112906 CVE-2026-112940 CVE-2026-112914 CVE-2026-112913 CVE-2026-112937
-      #     CVE-2026-112907
-      # Сам pip-audit резолвит torch без пина, поэтому он проверяет НЕ пару 2.11.0 из шапки
-      # requirements.txt (у неё одно advisory, PYSEC-2025-194 / CVE-2025-3000, фикс в torch 2.13) —
-      # это решение записано в CHANGELOG. Список шага обязан совпадать с tools/slice_check.py —
-      # сторож tests/test_ci_scan.py.
+      #     CVE-2026-112907 CVE-2026-112938 CVE-2026-112910 CVE-2026-112934 CVE-2026-112909
+      #     CVE-2026-112911 CVE-2026-112939 CVE-2026-112915 CVE-2026-112935 CVE-2026-112912
+      #     CVE-2026-112908 CVE-2026-112941 CVE-2026-144352 CVE-2026-144336 CVE-2026-144404
+      #     CVE-2026-144391 CVE-2026-144393 CVE-2026-144386 CVE-2026-144385 CVE-2026-144333
+      #     CVE-2026-144382 CVE-2026-144335 CVE-2026-144342 CVE-2026-144395 CVE-2026-144403
+      #     CVE-2026-144353 CVE-2026-144394 CVE-2026-144340 CVE-2026-144387 CVE-2026-144405
+      #     CVE-2026-144383 CVE-2026-144384 CVE-2026-144389 CVE-2026-144392 CVE-2026-144339
+      #     CVE-2026-144334 CVE-2026-144338 CVE-2026-144381 CVE-2026-144388
+      #   rembg: PYSEC-2026-2274 GHSA-55v6-g8pm-pw4c CVE-2026-115924
+      # Проверяются ровно те версии, что ставят люди: constraints.txt (точные пины замыкания,
+      # генерирует tools/make_constraints.py). --no-deps --disable-pip — без установки и резолва,
+      # по списку: версии в файле под Windows, на Linux часть не ставится. torch в файл не входит
+      # (его ставят установщики под видеокарту), поэтому его advisory PYSEC-2025-194 / CVE-2025-3000
+      # этот шаг не проверяет. Список шага обязан совпадать с tools/slice_check.py — сторож
+      # tests/test_ci_scan.py.
       - name: Audit dependencies (pip-audit)
         run: |
           pip install pip-audit
-          pip-audit -r requirements.txt --ignore-vuln CVE-2026-112895 --ignore-vuln CVE-2026-112400 --ignore-vuln CVE-2026-112397 --ignore-vuln CVE-2026-112896 --ignore-vuln CVE-2026-112897 --ignore-vuln CVE-2026-112395 --ignore-vuln CVE-2026-112404 --ignore-vuln CVE-2026-112899 --ignore-vuln CVE-2026-112402 --ignore-vuln CVE-2026-112900 --ignore-vuln CVE-2026-112893 --ignore-vuln CVE-2026-112392 --ignore-vuln CVE-2026-112891 --ignore-vuln CVE-2026-112405 --ignore-vuln CVE-2026-112390 --ignore-vuln CVE-2026-112401 --ignore-vuln CVE-2026-112901 --ignore-vuln CVE-2026-112391 --ignore-vuln CVE-2026-112894 --ignore-vuln CVE-2026-112406 --ignore-vuln CVE-2026-112399 --ignore-vuln CVE-2026-112892 --ignore-vuln CVE-2026-112393 --ignore-vuln CVE-2026-112396 --ignore-vuln CVE-2026-96638 --ignore-vuln CVE-2026-96641 --ignore-vuln CVE-2026-96640 --ignore-vuln CVE-2026-96642 --ignore-vuln CVE-2026-96639 --ignore-vuln CVE-2026-96643 --ignore-vuln CVE-2026-96637 --ignore-vuln CVE-2026-96644 --ignore-vuln CVE-2026-96778 --ignore-vuln CVE-2026-96636 --ignore-vuln GHSA-78g4-xqwv-q3g8 --ignore-vuln CVE-2026-114501 --ignore-vuln CVE-2026-112398 --ignore-vuln CVE-2026-112906 --ignore-vuln CVE-2026-112940 --ignore-vuln CVE-2026-112914 --ignore-vuln CVE-2026-112913 --ignore-vuln CVE-2026-112937 --ignore-vuln CVE-2026-112907
+          pip-audit -r constraints.txt --no-deps --disable-pip --ignore-vuln CVE-2026-112895 --ignore-vuln CVE-2026-112400 --ignore-vuln CVE-2026-112397 --ignore-vuln CVE-2026-112896 --ignore-vuln CVE-2026-112897 --ignore-vuln CVE-2026-112395 --ignore-vuln CVE-2026-112404 --ignore-vuln CVE-2026-112899 --ignore-vuln CVE-2026-112402 --ignore-vuln CVE-2026-112900 --ignore-vuln CVE-2026-112893 --ignore-vuln CVE-2026-112392 --ignore-vuln CVE-2026-112891 --ignore-vuln CVE-2026-112405 --ignore-vuln CVE-2026-112390 --ignore-vuln CVE-2026-112401 --ignore-vuln CVE-2026-112901 --ignore-vuln CVE-2026-112391 --ignore-vuln CVE-2026-112894 --ignore-vuln CVE-2026-112406 --ignore-vuln CVE-2026-112399 --ignore-vuln CVE-2026-112892 --ignore-vuln CVE-2026-112393 --ignore-vuln CVE-2026-112396 --ignore-vuln CVE-2026-96638 --ignore-vuln CVE-2026-96641 --ignore-vuln CVE-2026-96640 --ignore-vuln CVE-2026-96642 --ignore-vuln CVE-2026-96639 --ignore-vuln CVE-2026-96643 --ignore-vuln CVE-2026-96637 --ignore-vuln CVE-2026-96644 --ignore-vuln CVE-2026-96778 --ignore-vuln CVE-2026-96636 --ignore-vuln GHSA-78g4-xqwv-q3g8 --ignore-vuln CVE-2026-114501 --ignore-vuln CVE-2026-112398 --ignore-vuln PYSEC-2026-4327 --ignore-vuln PYSEC-2026-4332 --ignore-vuln PYSEC-2026-4363 --ignore-vuln CVE-2026-128067 --ignore-vuln CVE-2026-128066 --ignore-vuln CVE-2026-112906 --ignore-vuln CVE-2026-112940 --ignore-vuln CVE-2026-112914 --ignore-vuln CVE-2026-112913 --ignore-vuln CVE-2026-112937 --ignore-vuln CVE-2026-112907 --ignore-vuln CVE-2026-112938 --ignore-vuln CVE-2026-112910 --ignore-vuln CVE-2026-112934 --ignore-vuln CVE-2026-112909 --ignore-vuln CVE-2026-112911 --ignore-vuln CVE-2026-112939 --ignore-vuln CVE-2026-112915 --ignore-vuln CVE-2026-112935 --ignore-vuln CVE-2026-112912 --ignore-vuln CVE-2026-112908 --ignore-vuln CVE-2026-112941 --ignore-vuln CVE-2026-144352 --ignore-vuln CVE-2026-144336 --ignore-vuln CVE-2026-144404 --ignore-vuln CVE-2026-144391 --ignore-vuln CVE-2026-144393 --ignore-vuln CVE-2026-144386 --ignore-vuln CVE-2026-144385 --ignore-vuln CVE-2026-144333 --ignore-vuln CVE-2026-144382 --ignore-vuln CVE-2026-144335 --ignore-vuln CVE-2026-144342 --ignore-vuln CVE-2026-144395 --ignore-vuln CVE-2026-144403 --ignore-vuln CVE-2026-144353 --ignore-vuln CVE-2026-144394 --ignore-vuln CVE-2026-144340 --ignore-vuln CVE-2026-144387 --ignore-vuln CVE-2026-144405 --ignore-vuln CVE-2026-144383 --ignore-vuln CVE-2026-144384 --ignore-vuln CVE-2026-144389 --ignore-vuln CVE-2026-144392 --ignore-vuln CVE-2026-144339 --ignore-vuln CVE-2026-144334 --ignore-vuln CVE-2026-144338 --ignore-vuln CVE-2026-144381 --ignore-vuln CVE-2026-144388 --ignore-vuln PYSEC-2026-2274 --ignore-vuln GHSA-55v6-g8pm-pw4c --ignore-vuln CVE-2026-115924
 
   smoke:
     if: github.repository == 'mxmlab/reelsi'
@@ -204,16 +219,17 @@ jobs:
           cache: pip
 
       # Минимальные зависимости верхнеуровневых импортов для --help точек входа:
-      # sync/vad (numpy, scipy), gigaam_cut.pipeline/tune (soundfile).
+      # sync/vad (numpy, scipy), gigaam_cut.pipeline/tune (soundfile), webui.py —
+      # команда `reelsi` (flask импортируется на верхнем уровне).
       # compileall зависимостей не требует (проверяет только синтаксис).
       - name: Install minimal dependencies for CLI smoke
         run: |
           python -m pip install --upgrade pip
-          pip install numpy scipy soundfile
+          pip install numpy scipy soundfile flask -c constraints.txt
           pip install -e . --no-deps
 
       - name: Byte-compile all modules
-        run: python -m compileall -q api core tools tests webui.py reelsi.py doctor.py
+        run: python -m compileall -q api core tools tests webui.py doctor.py
 
       - name: Check CLI entry points help
         env:
@@ -221,7 +237,7 @@ jobs:
         run: |
           reelsi --help
           python -c 'import importlib.metadata as im; eps = {e.name: e.value for e in im.entry_points(group="console_scripts")}; assert "reelsi-webui" in eps and eps["reelsi-webui"] == "webui:main", f"reelsi-webui: {eps}"; assert "reelsi-doctor" in eps and eps["reelsi-doctor"] == "doctor:main", f"reelsi-doctor: {eps}"'
-          python reelsi.py --help
+          python webui.py --help
           python -m core.omni_cut --help
           python -m core.gigaam_cut --help
 
@@ -244,7 +260,7 @@ jobs:
       - name: Requirements must parse on Windows
         shell: pwsh
         run: |
-          python -m pip install --dry-run --no-deps -r requirements.txt -r requirements-optional.txt -r requirements-dev.txt
+          python -m pip install --dry-run --no-deps -r requirements.txt -r requirements-optional.txt -r requirements-dev.txt -c constraints.txt
           python -c "import locale; enc = locale.getpreferredencoding(False); files = ('requirements.txt','requirements-optional.txt','requirements-dev.txt'); [open(f, encoding=enc).read() for f in files]; [open(f, encoding='utf-8-sig').read() for f in files]"
 
   jsx:

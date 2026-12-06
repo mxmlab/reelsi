@@ -8,11 +8,12 @@
 Видеокарты и torch в тесте нет: torch подменяется модулем, nvidia-smi — функцией.
 """
 import sys
+import threading
 import types
 
 import pytest
 
-from core import device, model_service
+from core import device, model_service, resources
 
 MIB = 1024 * 1024
 
@@ -86,14 +87,35 @@ def test_none_when_torch_is_missing(monkeypatch) -> None:
     assert device.free_vram_mib() is None
 
 
-def test_vram_fits_sees_the_busy_card(monkeypatch, fake_torch) -> None:
-    """Потребитель получает правду: на занятой карте слот не влезает, хотя торч говорит «свободно».
+def test_допуск_видит_занятую_карту(monkeypatch, fake_torch, tmp_path) -> None:
+    """Планировщик получает правду: на занятой карте вызов не допускается, хотя торч «свободно».
 
-    Слот распознавания — ASR_VRAM_MIB + VRAM_RESERVE_MIB; nvidia-smi отдаёт 1000 МиБ — не влезает.
+    Цена распознавания замерена (512 МиБ), запас — 1024; nvidia-smi отдаёт 1000 МиБ — не
+    влезает. Когда nvidia-smi покажет место, вызов проходит. Торч не спрашиваем: его бюджет
+    чужую занятость не видит.
     """
     monkeypatch.setattr(device, "_nvidia_smi_free_mib", lambda: 1000)
-    monkeypatch.setattr(model_service, "_service_device", lambda: "cuda")
-    assert model_service.vram_fits() is False
+    device._free_vram_cache_clear()        # замер кэшируется на секунду: сбрасываем свой
+    prof = resources.Profile(str(tmp_path / "profile.json"), "test|cuda")
+    for _ in range(3):
+        prof.record("asr:v3_ctc", resources.Sample(512.0, 0.0, 0.1, 1.0, 1))
+    sched = resources.Scheduler(prof, device="cuda", free_vram=model_service.device_free_vram_mib,
+                                free_ram=lambda: None)
+    admitted = threading.Event()
+
+    def run() -> None:
+        with sched.admit("asr:v3_ctc"):
+            admitted.set()
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        assert not admitted.wait(1.0), "вызов допущен на занятую карту"
+        monkeypatch.setattr(device, "_nvidia_smi_free_mib", lambda: 7465)
+        device._free_vram_cache_clear()
+        assert admitted.wait(5), "свободная карта не пустила вызов"
+    finally:
+        worker.join(timeout=5)
     assert fake_torch.asked == 0
 
 

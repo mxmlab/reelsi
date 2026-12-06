@@ -595,8 +595,14 @@ def plan_ae(inp: AeInputs) -> AePlan:
         "            // Больше самого фото маску не растягиваем — за его краем в прекомпе пусто.\n"
         "            mw = Math.max(20, Math.min(W,  mw*(ins.mw||100)/100));\n"
         "            mh = Math.max(20, Math.min(ph, mh*(ins.mh||100)/100));\n"
-        "            roundMask(L, (W-mw)/2, Math.max(0,(H-mh)/2), (W+mw)/2, Math.min(H,(H+mh)/2), INS_MASK_R); }"
+        "            roundMask(L, (W-mw)/2, Math.max(0,(PH-mh)/2), (W+mw)/2, Math.min(PH,(PH+mh)/2), INS_MASK_R); }"
         if stv.insert_fx != "none" else ""),
+    # Высота прекомпа фото-вставки — с фото, если на нём маска: вертикальное фото выше 16:9
+    # резалось краем кадра (H), и маска «В» выше ~178 % ничего не открывала. Подложка, white и
+    # none — прекомп с кадр, как было (маски нет либо плашка стоит в центре кадра).
+    ins_pc_h=(
+        "((INS_FX!=\"white\" && pit.width && pit.height) ? Math.max(H, Math.ceil(pit.height*W/pit.width)) : H)"
+        if stv.insert_fx != "none" else "H"),
     ins_c1on2_x=stv.insert_c1on2_x,
     ins_c1on2_y=stv.insert_c1on2_y,
     # Подложка фото-вставок: дефолты — ровно тот текст, что был в шаблоне,
@@ -604,7 +610,7 @@ def plan_ae(inp: AeInputs) -> AePlan:
     # галкой переопределяет их ниже — там же и объяснение формул.
     ins_plate_decl="",
     ins_plate_layer="",
-    ins_photo_pos="[W/2, H/2]",
+    ins_photo_pos="[W/2, PH/2]",
     ins_photo_scale="[_f*100,_f*100]",
     sub_loop=sub_loop,
     # Появление БАЗОВЫХ слов (пресет sub_anim): объявление чисел и функция
@@ -639,9 +645,11 @@ def plan_ae(inp: AeInputs) -> AePlan:
 def plate_tokens(any_plate: bool, plate_path: Any, ae: dict[str, Any]) -> dict[str, Any]:
     """Подстановки подложки фото-вставок при галке «на подложке» (пусто без неё).
 
-    Возвращает ровно те четыре ключа, которые `scene_plan` дописывал в `plan["_ae"]`
-    ПОСЛЕ его сборки, — второго текста подстановок нет. `ae` нужен только ради
-    маски-скругления: она построена в общем словаре, и на подложке её надо снять.
+    Возвращает подстановки, которые `scene_plan` дописывал в `plan["_ae"]` ПОСЛЕ его сборки
+    (`ins_plate_decl`, `ins_plate_layer`, `ins_photo_pos`, `ins_photo_scale`), — второго
+    текста подстановок нет. `ae` нужен ради маски-скругления и высоты прекомпа (`ins_mask`,
+    `ins_pc_h`): они построены в общем словаре, и на подложке их надо переписать — маска
+    снимается, прекомп остаётся с кадр.
     """
     out: dict[str, Any] = {}
     if not any_plate:
@@ -667,7 +675,7 @@ def plate_tokens(any_plate: bool, plate_path: Any, ae: dict[str, Any]) -> dict[s
         "                        plateL.property(\"ADBE Transform Group\").property(\"ADBE Scale\").setValue([plateF*100,plateF*100]); } }catch(e){} } }\n"
         "        ")
     out["ins_photo_pos"] = (
-        "(ins.plate&&INS_PLATE)?[W/2+ins.px, H/2+ins.py]:[W/2, H/2]")
+        "(ins.plate&&INS_PLATE)?[W/2+ins.px, H/2+ins.py]:[W/2, PH/2]")
     out["ins_photo_scale"] = (
         "(ins.plate&&INS_PLATE)?[(ins.ps||100),(ins.ps||100)]:[_f*100,_f*100]")
     # маска-скругление — только НЕ на подложке; у остальных вставок она остаётся
@@ -677,4 +685,7 @@ def plate_tokens(any_plate: bool, plate_path: Any, ae: dict[str, Any]) -> dict[s
             + "\n".join(("    " + _ln) if _ln.strip() else _ln
                         for _ln in ae["ins_mask"].split("\n"))
             + "\n        }")
+    # Прекомп на подложке остаётся с кадр: плашка стоит в [W/2,H/2] (см. ins_plate_layer)
+    if ae.get("ins_pc_h") and ae["ins_pc_h"] != "H":
+        out["ins_pc_h"] = "((ins.plate&&INS_PLATE) ? H : %s)" % ae["ins_pc_h"]
     return out

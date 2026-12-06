@@ -68,7 +68,9 @@ INTRO = [
 
 # Числа amdi1.aep, которые обязан нести план (см. layout.SHADE_*).
 SHADE_768 = {"x": -4, "y": 553, "scale": 94, "w": 1416, "h": 1052,
-             "ox": -20, "oy": 610, "blur": 653, "op": 100}
+             "ox": -20, "oy": 610, "blur": 653, "op": 100,
+             # box_blur_css_px(653) = sqrt(653·654) ≈ 653.5: сигма, которую рисует превью
+             "blur_css": 653.5}
 
 
 def _scene_plan(xml_subs, intro=None, splits=None, style=None):
@@ -129,7 +131,11 @@ def test_jsx_with_shade_builds_figure_with_blur(xml_subs, tmp_path):
                   'ADBE Vector Transform Group', 'ADBE Vector Position',
                   'ADBE Box Blur2', 'Blur Radius', 'ADBE Box Blur2-0001'):
         assert token in jsx, "в .jsx нет %r" % token
-    assert json.loads(re.search(r"var INTRO_SHADE=(\{.*?\});", jsx).group(1)) == SHADE_768
+    # В .jsx — прежние числа без blur_css: ключ добавлен только в копию плана для превью
+    # (иначе байты сборки изменились бы).
+    shade_js = json.loads(re.search(r"var INTRO_SHADE=(\{.*?\});", jsx).group(1))
+    assert "blur_css" not in shade_js
+    assert shade_js == {k: v for k, v in SHADE_768.items() if k != "blur_css"}
 
     # порядок как у рото: parent раньше значений — иначе AE пересчитает локальную позицию
     assert jsx.index("shadeLayer.parent=cam1null") < jsx.index(
@@ -240,7 +246,7 @@ def _run_node(tmp_path, name, script):
 
 
 SHADE_PLAN = {"x": -4, "y": 553, "scale": 94, "w": 1416, "h": 1052,
-              "ox": -20, "oy": 610, "blur": 653, "op": 40}
+              "ox": -20, "oy": 610, "blur": 653, "op": 40, "blur_css": 653.5}
 
 
 @node
@@ -249,7 +255,8 @@ def test_node_preview_draws_shade_from_plan(tmp_path):
 
     Числа при k = 0.5, s = 1: 1416×0.5 = 708, 1052×0.5 = 526; центр = (x + ox·scale/100,
     y + oy·scale/100) = (−22.8, 1126.4) в пикселях кадра, то есть (−11.4, 563.2) превью;
-    размытие 653×0.5 = 326.5; прозрачность 40 % -> 0.4.
+    размытие — сигма Box Blur из плана (blur_css 653.5) × 0.5 = 326.75 -> 326.8 (toFixed(1));
+    прозрачность 40 % -> 0.4.
     """
     checks = r"""
     ipvShade();
@@ -261,7 +268,7 @@ def test_node_preview_draws_shade_from_plan(tmp_path):
     assert.strictEqual(el.style.width, '708px', el.style.width);
     assert.strictEqual(el.style.height, '526px', el.style.height);
     assert.strictEqual(el.style.opacity, '0.4', 'прозрачность не из op: ' + el.style.opacity);
-    assert.strictEqual(el.style.filter, 'blur(326.5px)', el.style.filter);
+    assert.strictEqual(el.style.filter, 'blur(326.8px)', el.style.filter);
     const tr = el.style.transform;
     assert(tr.indexOf('scale(0.94)') >= 0, 'нет масштаба слоя в трансформе: ' + tr);
     const m = tr.match(/translate\(([-\d.]+)px,([-\d.]+)px\)/);

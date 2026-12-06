@@ -509,27 +509,33 @@ function renderInsHost(){const host=$('insHost');if(!host)return;host.innerHTML=
     // общая карточка с кусками подкаста (.edcard): фон, рамка, поля; выбор — .playing (.sel по смыслу)
     card.className='edcard inscard '+(vid?'tvideo':'tphoto')+(picked?' chosen':'');
     card.innerHTML='<div class="top">'
-      +'<span class="badge '+(vid?'video':'photo')+'" style="cursor:pointer" tabindex="0" role="button" aria-label="'+t('Переключить фото/видео')+'" data-t="'+t('Клик — переключить фото/видео')+'" onclick="insToggleType('+i+')">'+ico(vid?'film':'img','gold')+(vid?t('ВИДЕО'):t('ФОТО'))+'</span>'
-      +'<span class="mono muted" style="min-width:70px">'+fmtIns(x.start_sec)+' ('+(Math.round((x.duration_sec||2)*10)/10)+t('с')+')</span>'
+      // в узкой карточке (.inslbl) остаётся значок типа; название типа — в aria-label и подсказке.
+      // Длительность — в подсказке времени: в узком окне на строке её не видно (замер: не влезала).
+      +'<span class="badge '+(vid?'video':'photo')+'" style="cursor:pointer" tabindex="0" role="button" aria-label="'+(vid?t('ВИДЕО'):t('ФОТО'))+'. '+t('Переключить фото/видео')+'" data-t="'+(vid?t('ВИДЕО'):t('ФОТО'))+'. '+t('Клик — переключить фото/видео')+'" onclick="insToggleType('+i+')">'+ico(vid?'film':'img','gold')+'<span class="inslbl">'+(vid?t('ВИДЕО'):t('ФОТО'))+'</span></span>'
+      +'<span class="mono muted insTime" data-t="'+t('Длительность: {n} с',{n:Math.round((x.duration_sec||2)*10)/10})+'">'+fmtIns(x.start_sec)+'<span class="inslbl"> ('+(Math.round((x.duration_sec||2)*10)/10)+t('с')+')</span></span>'
       +scrubXY('CLIPS[curIns].inserts['+i+']',x.x,x.y,'ipvRefresh()','saveState();insMemoSave(CLIPS[curIns].inserts['+i+'])')
       +scrubScale('CLIPS[curIns].inserts['+i+']',x.sc,'ipvRefresh()','saveState();insMemoSave(CLIPS[curIns].inserts['+i+'])')                // крупность (и от неё — анимация)
       +(vid?scrubSin('CLIPS[curIns].inserts['+i+']',x.sin,'ipvRefresh()','saveState()')            // у видео — откуда играть файл
            :((CURSTYLE&&(CURSTYLE.insert_fx||'card')==='card')                                                // у фото — форма маски, но только при «card» (дефолт как в сборке)
-             ?scrubMask('CLIPS[curIns].inserts['+i+']',x.mw,x.mh,'ipvRefresh()','saveState();insMemoSave(CLIPS[curIns].inserts['+i+'])'):''))      +'<label class="chk" style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" '+(x.mosaic?'checked':'')+' onchange="CLIPS[curIns].inserts['+i+'].mosaic=this.checked;this.blur();saveState();ipvRefresh()"> mosaic</label>'
+             ?scrubMask('CLIPS[curIns].inserts['+i+']',x.mw,x.mh,'ipvRefresh()','saveState();insMemoSave(CLIPS[curIns].inserts['+i+'])'):''))      +'<label class="chk" style="display:flex;gap:6px;align-items:center;margin:0" data-t="'+t('mosaic')+'"><input type="checkbox" aria-label="'+t('mosaic')+'" '+(x.mosaic?'checked':'')+' onchange="CLIPS[curIns].inserts['+i+'].mosaic=this.checked;this.blur();saveState();ipvRefresh()"><span class="chklbl"> '+t('mosaic')+'</span></label>'
       // галка «на подложке» — рядом с mosaic, тот же путь сохранения: вставка
       // едет на картинке-подложке из стиля, фон с фото снимается, промпт — свой (pa/pb)
-      +'<label class="chk" style="display:flex;gap:6px;align-items:center;margin:0" data-t="'+t('вставка встаёт на картинку-подложку из стиля («Подложка (файл)»), фон с фото снимается, а промпт генерации берётся из «Подложка: приписка к промпту 1/2» профиля спикера')+'"><input type="checkbox" '+(x.plate?'checked':'')+' onchange="CLIPS[curIns].inserts['+i+'].plate=this.checked;this.blur();saveState();ipvRefresh()"> '+t('на подложке')+'</label>'
-      +'<span class="grow"></span><button class="icon" aria-label="'+t('Удалить вставку')+'" data-t="'+t('Удалить вставку целиком')+'" onclick="insDel('+i+')">'+ico('trash')+'</button></div>'
+      +'<label class="chk" style="display:flex;gap:6px;align-items:center;margin:0" data-t="'+t('вставка встаёт на картинку-подложку из стиля («Подложка (файл)»), фон с фото снимается, а промпт генерации берётся из «Подложка: приписка к промпту 1/2» профиля спикера')+'"><input type="checkbox" aria-label="'+t('на подложке')+'" '+(x.plate?'checked':'')+' onchange="CLIPS[curIns].inserts['+i+'].plate=this.checked;this.blur();saveState();ipvRefresh()"><span class="chklbl"> '+t('на подложке')+'</span></label>'
+      // корзина — абсолютно в правом верхнем углу карточки (.insdel), под неё в .top оставлено поле:
+      // в узком окне вёрстка переносила её на вторую строку и растягивала карточку
+      +'<button class="icon insdel" aria-label="'+t('Удалить вставку')+'" data-t="'+t('Удалить вставку целиком')+'" onclick="insDel('+i+')">'+ico('trash')+'</button></div>'
       +'<div style="display:flex;gap:8px;align-items:center"><input class="qedit" data-noi18n value="'+esc(x.query||'')+'" placeholder="'+t('что искать в базе / генерить — по-английски, 2–4 слова')+'"'
       +' aria-label="'+t('Описание вставки')+'" data-t="'+t('Описание для подбора и генерации')+'"'
       +' onchange="insQuery('+i+',this.value)" onkeydown="if(event.key===\'Enter\')this.blur()"></div>'
       +(x.prompt?'<div class="muted" data-noi18n style="margin-top:4px;font-size:12px">'+esc(x.prompt)+'</div>':'')
-      +'<div class="insrow"><button class="sm" onclick="insPick('+i+')">'+t('Выбрать файл…')+'</button>'
+      // текстовые кнопки ряда в узкой карточке становятся значками (.insbtn: иконка + подпись
+      // в .inslbl); подпись остаётся в aria-label и data-t, порог — в CSS (@container у .inscard)
+      +'<div class="insrow"><button class="sm insbtn" onclick="insPick('+i+')" aria-label="'+t('Выбрать файл…')+'" data-t="'+t('Выбрать файл…')+'">'+ico('folder')+'<span class="inslbl">'+t('Выбрать файл…')+'</span></button>'
       +'<button class="sm" onclick="insLibFor('+i+')" aria-label="'+t('Варианты из базы вставок')+'" data-t="'+t('Варианты из базы вставок')+'">'+ico('book')+'</button>'
-      +'<button class="sm" onclick="insStockFor('+i+')" aria-label="'+t('Сток')+'" data-t="'+t('Кадры со стоков Pexels/Pixabay по запросу карточки')+'">'+t('Сток')+'</button>'
+      +'<button class="sm insbtn" onclick="insStockFor('+i+')" aria-label="'+t('Сток')+'" data-t="'+t('Сток')+'. '+t('Кадры со стоков Pexels/Pixabay по запросу карточки')+'">'+ico('stock')+'<span class="inslbl">'+t('Сток')+'</span></button>'
       +((vid?vidGenOn():imgGenOn())?insGenBtns(i,x):'')
-      +(!vid&&fname?'<button class="sm'+(x.nobg?' key':'')+'" aria-pressed="'+(x.nobg?'true':'false')+'" onclick="insRembg('+i+')" data-t="'+t('Снять фон у этой картинки (запоминается к картинке)')+'">'+t('Фон долой')+'</button>':'')
-      +'<button class="sm" onclick="insCopy('+i+')" data-t="'+t('Скопировать поисковый запрос')+'">'+t('Копировать')+'</button>'
+      +(!vid&&fname?'<button class="sm insbtn'+(x.nobg?' key':'')+'" aria-pressed="'+(x.nobg?'true':'false')+'" onclick="insRembg('+i+')" aria-label="'+t('Фон долой')+'" data-t="'+t('Фон долой')+'. '+t('Снять фон у этой картинки (запоминается к картинке)')+'">'+ico('bgdel')+'<span class="inslbl">'+t('Фон долой')+'</span></button>':'')
+      +'<button class="sm insbtn" onclick="insCopy('+i+')" aria-label="'+t('Копировать')+'" data-t="'+t('Копировать')+'. '+t('Скопировать поисковый запрос')+'">'+ico('copy')+'<span class="inslbl">'+t('Копировать')+'</span></button>'
       // имя файла — отдельный элемент: одна строка с «…», полное имя в title; галочка и
       // крестик «убрать» сидят в той же обёртке, чтобы не переноситься отдельно от имени
       +'<span class="insfile '+(fname?'ok':'muted')+'"'

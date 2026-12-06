@@ -26,10 +26,28 @@ def _emit(*a: Any, **k: Any) -> None:
     print(*a, file=sys.stderr, flush=True)
 
 
+def to_contract(words: Any) -> list[dict[str, Any]]:
+    """Слова GigaAM -> общий контракт [{"w","start","end"[,"prob"]}] в секундах.
+
+    Выносим отдельно, а не держим внутри `main`: сервис моделей отдаёт слова БЕЗ файла
+    и без сабпроцесса, и обе дороги должны отдавать одинаковую форму. Иначе одно и то же
+    распознавание дало бы разные слова в зависимости от того, кто его считал."""
+    out = []
+    for w in words:
+        if not (isinstance(w, dict) and "w" in w):
+            continue
+        d = {"w": w["w"], "start": float(w["start"]), "end": float(w["end"])}
+        if w.get("prob") is not None:        # вероятность нужна самопроверке стыков
+            d["prob"] = float(w["prob"])
+        out.append(d)
+    return out
+
+
 def main() -> str:
     wav = sys.argv[1]
     # argv[2] (необязательный) — чекпойнт GigaAM: v3_ctc (деф.) / v3_rnnt /
-    # v3_e2e_rnnt (с пунктуацией) / multilingual_large_ctc и т.д.
+    # v3_e2e_rnnt (с пунктуацией) / v4_ctc / v4_rnnt / v4_e2e_rnnt (ru+en, пакет 1.0+)
+    # / multilingual_large_ctc и т.д.
     model_name = sys.argv[2] if len(sys.argv) > 2 else "v3_ctc"
     # Clean, standard logging to stderr. This guarantees sys.stdout/stderr are
     # real file objects (not custom _emit-based wrappers) and that any library
@@ -42,14 +60,7 @@ def main() -> str:
     # release VRAM exactly like gigaam_cut.run() does, so the process exits clean
     gigaam_cut._free_torch()
     # normalize to the uniform [{"w","start","end"}] contract (defensive)
-    out = []
-    for w in words:
-        if not (isinstance(w, dict) and "w" in w):
-            continue
-        d = {"w": w["w"], "start": float(w["start"]), "end": float(w["end"])}
-        if w.get("prob") is not None:        # вероятность нужна самопроверке стыков
-            d["prob"] = float(w["prob"])
-        out.append(d)
+    out = to_contract(words)
     # pid в имени: субтитры в webui и самопроверка в старом UI писали в ОДИН файл,
     # и один из клипов получал чужие слова с чужими таймингами — молча
     tmp_out = os.path.join(tempfile.gettempdir(),

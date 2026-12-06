@@ -2,8 +2,8 @@
 # Copyright (c) 2026 Maxim Si
 """Длительность медиафайла: ОДНА проба ffprobe на все места.
 
-Копий было пять — `draftrender._src_dur`, `insertlib._thumb_b64`,
-`omni_review._dur`, `xmlbuild.probe_audio_dur`, `aicut.video.probe_media` — и
+Копий было четыре — `draftrender._src_dur`, `insertlib._thumb_b64`,
+`xmlbuild.probe_audio_dur`, `aicut.video.probe_media` — и
 расходились они ровно там, где начинается ошибка: одни отдавали 0.0, и это
 уезжало в арифметику как «длительность ноль» (кадр для vision брался из начала
 ролика, прогресс сборки делился на ноль), другие падали ValueError-ом. Здесь

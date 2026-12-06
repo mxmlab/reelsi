@@ -236,11 +236,16 @@ def test_builtin_failure_is_reported_per_clip(xml_clip, tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# 2. Сервис моделей выгружается ДО старта рендера — на обоих движках
+# 2. Рендер НЕ гасит сервис моделей: берёт аренду, метка задания — на время рендера
 # --------------------------------------------------------------------------- #
+# Что поменялось и почему (SV4): раньше рендер выгружал сервис моделей ДО старта, чтобы
+# отдать видеопамять целиком. Теперь сервис сам решает по аренде `ae_render` / `ae_build`:
+# простаивающие модели он выгружает, когда рендеру нужна память, а живую работу не трогает.
+# Поэтому просьба `shutdown` из рендера больше не уходит ни на одном движке. Старые тесты
+# («выгружает до старта», «ошибка выгрузки не отменяет рендер») переписаны на это.
 def _shutdown_spy(monkeypatch: pytest.MonkeyPatch, calls: list[str],
                   alive: bool = True) -> None:
-    """Подменить ответ сервиса моделей и записать порядок вызовов."""
+    """Подменить ответ сервиса моделей и записать каждый его вызов."""
     from core import model_service
 
     def fake() -> bool:
@@ -250,37 +255,33 @@ def _shutdown_spy(monkeypatch: pytest.MonkeyPatch, calls: list[str],
     monkeypatch.setattr(model_service, "shutdown", fake)
 
 
-def test_ae_рендер_выгружает_сервис_до_старта(xml_clip, tmp_path, monkeypatch):
-    """AE-путь: `shutdown` сервиса моделей идёт ДО запуска рендера — и после него живых нет.
+def test_ae_рендер_не_гасит_сервис_и_ставит_метку(xml_clip, tmp_path, monkeypatch):
+    """AE-путь: `shutdown` не зовётся, а на время рендера метка задания — `job.tag`.
 
-    Рендеру модели не нужны, а видеопамять нужна ему целиком (на Windows переполнение
-    VRAM вешает машину). Мутации: убрать вызов `model_service_shutdown` из
-    `run_render_job` — сервис уехал бы в рендер живым; позвать его ПОСЛЕ развилки
-    (внутри веток) — для набора из одного клипа порядок всё равно был бы верным, а вот
-    для встроенного движка пришлось бы дублировать вызов, и тест на него это ловит.
+    По метке «Стоп» снимает ждущие вызовы сервиса (`cancel_job`) и аренды; без неё аренда
+    рендера не знала бы, чьё это задание. Метка снимается по окончании рендера.
     """
+    from core import model_service
+
     job = _job()
     calls: list[str] = []
     _shutdown_spy(monkeypatch, calls)
+    seen: list[str] = []
 
     def single(*a, **k):
         calls.append("render")
+        seen.append(model_service.current_job())
 
     monkeypatch.setattr(render_job, "run_render_single", single)
-    monkeypatch.setattr(render_job, "run_render_builtin",
-                        lambda *a, **k: calls.append("builtin"))
-
     render_job.run_render_job(job, [_norm(xml_clip)], None, str(tmp_path))
-    assert calls == ["shutdown", "render"], calls
-    assert "выгружен" in _lines(job), _lines(job)
+    assert calls == ["render"], calls
+    assert job.tag.startswith("render-"), job.tag
+    assert seen == [job.tag], seen
+    assert model_service.current_job() == "", "метка задания не снята после рендера"
 
 
-def test_встроенный_рендер_выгружает_сервис_до_старта(xml_clip, tmp_path, monkeypatch):
-    """Встроенный рендер (без AE): `shutdown` тоже ДО старта, и ровно один раз.
-
-    Ровно один раз — потому что `run_render_builtin` гонит клипы ОДНОЙ очередью:
-    второй вызов на клип был бы лишней просьбой к уже погашенному сервису.
-    """
+def test_встроенный_рендер_не_гасит_сервис(xml_clip, tmp_path, monkeypatch):
+    """Встроенный рендер (без AE): `shutdown` не зовётся; клипы идут одной очередью, как и раньше."""
     job = _job()
     calls: list[str] = []
     _shutdown_spy(monkeypatch, calls)
@@ -297,36 +298,9 @@ def test_встроенный_рендер_выгружает_сервис_до_
         p = tmp_path / name
         shutil.copyfile(xml_clip, p)
         clips.append(_norm(str(p)))
-
     render_job.run_render_job(job, clips, None, str(tmp_path), engine="builtin")
-    assert calls == ["shutdown", "render", "render"], calls
-
-
-def test_ошибка_выгрузки_не_отменяет_рендер(xml_clip, tmp_path, monkeypatch):
-    """Ошибка/отказ выгрузки сервиса — строка в журнале, а не провал рендера.
-
-    Сервиса могло не быть вовсе (`shutdown` → False), а чужой процесс мог не
-    отозваться вовсе (исключение). Рендер обязан пойти: карту в худшем случае займёт
-    чужой процесс, и он упадёт сам, с честной причиной.
-    """
-    from core import model_service
-
-    job = _job()
-    calls: list[str] = []
-    _shutdown_spy(monkeypatch, calls, alive=False)
-    monkeypatch.setattr(render_job, "run_render_single",
-                        lambda *a, **k: calls.append("render"))
-    render_job.run_render_job(job, [_norm(xml_clip)], None, str(tmp_path))
-    assert calls == ["shutdown", "render"], calls
-    assert "выгружен" not in _lines(job), "о неудачной выгрузке сказали как об успешной"
-
-    def boom() -> bool:
-        raise OSError("сервис не отвечает")
-
-    monkeypatch.setattr(model_service, "shutdown", boom)
-    job = _job()
-    render_job.run_render_job(job, [_norm(xml_clip)], None, str(tmp_path))
-    assert "не выгрузился" in _lines(job), _lines(job)
+    assert calls == ["render", "render"], calls
+    assert "выгружен" not in _lines(job), _lines(job)
 
 
 # --------------------------------------------------------------------------- #

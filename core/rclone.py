@@ -9,8 +9,8 @@
 
 Своя качалка на requests тут невозможна: гугл на файлах крупнее ~100 МБ отдаёт
 страницу-предупреждение о проверке на вирусы вместо файла, и наивная загрузка
-молча сохранит HTML вместо видео. rclone это умеет, не тянет заново уже
-скачанное и докачивает после обрыва.
+молча сохранит HTML вместо видео. rclone не тянет заново уже скачанное, а недокачанный
+`*.partial` сам не докачивает — это делает `core/rclone_resume.py` (дописка `rclone cat --offset`).
 
 Авторизацию настраивает ПОЛЬЗОВАТЕЛЬ (rclone config открывает браузер и входит в
 аккаунт сам): этот модуль только читает его конфиг и собирает уже настроенный
@@ -103,12 +103,13 @@ def rclone_remote(conf: str | None = None) -> str:
                        f"({', '.join(remotes)}) — задай имя через {REMOTE_ENV}")
 
 
-def rclone_list_cmd(remote: str, url: str) -> list[str]:
+def rclone_list_cmd(remote: str, url: str, hashes: bool = False) -> list[str]:
     """Аргументы `rclone lsjson` для ССЫЛКИ НА ПАПКУ: все файлы с путями, чтобы до
     скачивания увидеть, какие подпапки лежат в ссылке. Для ссылки на файл списывать
     нечего — ValueError.
 
     `--files-only`: пустые подпапки в список не попадают, выбирать из них нечего.
+    `hashes=True` добавляет `--hash`: нужен докачке, чтобы сверить недокачанное с md5 диска.
     `--` перед удалённым путём — та же защита разбора, что у `rclone_cmd`.
     """
     spec = parse_gdrive_link(url)
@@ -116,11 +117,41 @@ def rclone_list_cmd(remote: str, url: str) -> list[str]:
         raise ValueError("не ссылка гугл-диска: " + str(url)[:80])
     if spec["kind"] != "folder":
         raise ValueError("список подпапок есть только у ссылки на папку")
-    args = ["rclone", "--config", rclone_conf(), "lsjson", "-R", "--files-only",
-            "--drive-root-folder-id", spec["id"]]
+    args = ["rclone", "--config", rclone_conf(), "lsjson", "-R", "--files-only"]
+    if hashes:
+        args.append("--hash")
+    args += ["--drive-root-folder-id", spec["id"]]
     if spec["resource_key"]:
         args += ["--drive-resource-key", spec["resource_key"]]
     return args + ["--", remote + ":"]
+
+
+def resume_cat_cmd(remote: str, url: str, remote_path: str, offset: int) -> list[str]:
+    """Аргументы `rclone cat --offset`: данные файла с байта `offset` в stdout.
+
+    Докачка недокачанного `*.partial` (см. `core/rclone_resume.py`) дописывает хвост
+    этой командой. Только для ссылки на ПАПКУ: `rclone cat` по ссылке на отдельный файл
+    не находит корень («directory not found»), поэтому у ссылки на файл докачки нет.
+    `remote_path` — путь файла от корня ссылки через «/»; `--` перед ним — та же защита
+    разбора, что у `rclone_cmd`, а отбор по `..` и пустым кускам не даёт выйти за корень.
+    Статистика идёт в stderr, данные — в stdout (см. `core/jobproc.run_watched`).
+    """
+    spec = parse_gdrive_link(url)
+    if not spec:
+        raise ValueError("не ссылка гугл-диска: " + str(url)[:80])
+    if spec["kind"] != "folder":
+        raise ValueError("докачка есть только у ссылки на папку")
+    if offset < 0:
+        raise ValueError("смещение докачки не может быть отрицательным: " + str(offset))
+    if (not remote_path or remote_path.startswith(("/", "-"))
+            or any(part in ("", "..") for part in remote_path.split("/"))):
+        raise ValueError("путь файла для докачки не может быть пустым, начинаться с «/» или «-» "
+                         "и содержать пустые куски и «..»: " + remote_path[:80])
+    args = ["rclone", "-v", "--config", rclone_conf(), "--stats", "2s", "cat",
+            "--drive-root-folder-id", spec["id"]]
+    if spec["resource_key"]:
+        args += ["--drive-resource-key", spec["resource_key"]]
+    return args + ["--offset", str(offset), "--", remote + ":" + remote_path]
 
 
 def _natural_key(name: str) -> list[Any]:
@@ -301,8 +332,12 @@ _NOISE = re.compile(r"^(Checks|Deleted|Renamed|Transferred|Elapsed time|Errors|"
                     r"Server Side (?:Copies|Moves)|Transferring|\*\s)", re.I)
 
 
+# Строка, от которой после clean_line ничего не осталось (дата и уровень без текста), — тоже шум.
+# Первая строка блока статистики rclone как раз такая: «2026/10/24 17:05:29 INFO  : ».
+# Раньше её считали живым событием: в лог уходила ПУСТАЯ строка, и сторож простоя каждые
+# 2 секунды видел «активность» — вставшая передача не снималась никогда.
 def is_noise(line: str) -> bool:
-    return bool(_NOISE.match(line.strip()))
+    return not clean_line(line) or bool(_NOISE.match(line.strip()))
 
 
 # Тот же блок статистики, но разобранный по полям — для живого статуса на странице.

@@ -53,9 +53,8 @@
 Модель живёт в СЕРВИСЕ моделей (`core/model_service.py`): он держит голову `emo` в
 памяти и считает окна в слотах, а расчёт шлёт ему окно и получает вероятности
 (`ServiceEmo`). Так каждый расчёт перестал платить за чтение весов и `import torch`
-— раньше `load_emo_model` шёл на каждый расчёт. Сервиса нет — прежний путь: модель
-грузится здесь и сразу выгружается, потому что на Windows переполнение VRAM не даёт
-честный OOM, оно вешает машину.
+— раньше `load_emo_model` шёл на каждый расчёт. Запасного пути нет (решение владельца, 30.10):
+сервиса нет — `ReelsiError`, модель в процессе сборки не грузится: её копия держала VRAM, которую ждал сервис.
 
 Когда что считается:
 
@@ -72,6 +71,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from core import fileio
 from core.applog import get_logger
+from core.umsg import ReelsiError, umsg
 
 log = get_logger(__name__)
 
@@ -582,44 +582,32 @@ class ServiceEmo:
     Раньше каждая сборка читала веса заново (`load_emo_model`), считала и сразу
     выгружала (`release_emo`) — то есть на каждый расчёт платила за чтение головы.
     Сервис держит веса в памяти и считает их в слотах, а ролик не платит ни за
-    чтение весов, ни за `import torch`; выгрузкой занят простой сервиса, поэтому
-    `release` у модели из сервиса ничего не делает.
+    чтение весов, ни за `import torch`; выгрузкой занят простой сервиса.
 
-    Отказал сервис посреди расчёта (упал, не прочитал веса) — считаем здесь:
-    `local()` поднимает модель этого процесса ровно один раз. Сила жёлтых — не
-    повод ронять сборку, и «сервиса нет» уже случалось (фаза 1).
+    Отказ сервиса посреди расчёта — `ReelsiError`: запасного счёта в этом процессе нет
+    (решение владельца, 30.10). Вторая копия головы рядом с занятой картой вешала машину.
     """
 
-    def __init__(self) -> None:
-        self._local: Any = None
-
     def probs(self, window: Any, sr: int) -> Mapping[str, float]:
-        """Вероятности эмоций окна: их считает сервис, иначе — своя модель."""
+        """Вероятности эмоций окна — их считает сервис."""
         from core import model_service
         try:
             return model_service.emotion_probs(window, sr)
         except model_service.ServiceUnavailable as ex:
-            log.warning("сервис моделей отказал на эмоциях (%s) — считаю здесь", ex)
-            return emotion_probs(window, self.local(), sr)
+            raise _emo_no_service(ex) from ex
 
-    def local(self) -> Any:
-        """Модель ЭТОГО процесса — поднимается, только если сервис отказал."""
-        if self._local is None:
-            self._local = load_emo_model_local()
-        return self._local
 
-    def release(self) -> None:
-        """Отпустить локальную модель, если она поднималась (веса сервиса — не наши)."""
-        if self._local is not None:
-            local, self._local = self._local, None
-            release_emo(local)
+def _emo_no_service(ex: BaseException) -> ReelsiError:
+    return ReelsiError(umsg("emo_no_service",
+                            "сервис моделей не запустился: {why} — эмоция фраз не посчитана",
+                            why=str(ex)))
+
 
 
 def load_emo_model_local() -> Any:
     """Прочитать голову `emo` в ЭТОМ процессе — без кеша и без сервиса.
 
-    Дверь двух путей: запасного (`load_emo_model`, когда сервиса нет) и самого
-    сервиса моделей, который держит веса у себя. Импорт ленивый: без `gigaam`
+    Дверь сервиса моделей: веса головы читаются только там (запасного пути нет, 30.10).
     модуль всё равно импортируется. Отдельно проверяем наличие пакета:
     `ImportError` из `import gigaam` — понятная причина, а не «не посчиталось», и
     в логе она так и звучит.
@@ -635,39 +623,28 @@ def load_emo_model_local() -> Any:
 
 
 def load_emo_model() -> Any:
-    """Модель эмоций: голова `emo` в СЕРВИСЕ моделей, если он отвечает.
+    """Модель эмоций: голова `emo` в СЕРВИСЕ моделей. Сервиса нет — `ReelsiError`.
 
-    Возвращает либо обёртку сервиса (`ServiceEmo`), либо настоящую модель этого
-    процесса. Форма ответа одна: `emotion_probs` узнаёт обёртку и зовёт сервис,
-    поэтому у вызывающего (`compute_emphasis`) ветки нет вовсе.
-
-    Сервиса нет (не стартовал, весов у него нет) — прежний путь: веса здесь, и
-    `release_emo` отпускает их сразу после расчёта.
+    Запасного пути нет (решение владельца, 30.10): прежний путь грузил голову в процессе сборки,
+    и её копия держала видеопамять, которую ждал сервис. Форма ответа одна: `emotion_probs`
+    узнаёт обёртку и зовёт сервис, поэтому у вызывающего (`compute_emphasis`) ветки нет вовсе.
     """
     from core import model_service
-    if model_service.preload_emo():
-        return ServiceEmo()
-    log.info("сервис моделей недоступен — голова emo грузится в этом процессе")
-    return load_emo_model_local()
+    try:
+        model_service.preload_emo()
+    except model_service.ServiceUnavailable as ex:
+        raise _emo_no_service(ex) from ex
+    return ServiceEmo()
+
 
 
 def release_emo(model: Any) -> None:
-    """Выгрузить модель эмфазы из видеопамяти.
+    """Совместимость с вызывающими: модель эмфазы — обёртка сервиса, её веса живут в сервисе.
 
-    На Windows переполнение VRAM не даёт честный OOM — оно вешает машину, поэтому
-    модель отпускается СРАЗУ после расчёта (как RVM в `core.roto.release`). Модель
-    из сервиса отпускать нечем: её веса живут в сервисе, выгрузкой занят его
-    простой; у обёртки отпускается только её собственная, запасная модель.
+    Выгрузкой занят простой сервиса, поэтому здесь отпускать нечего. Запасная локальная модель
+    и её `_free_torch` убраны вместе с запасным путём (30.10).
     """
-    if isinstance(model, ServiceEmo):
-        model.release()
-        return
-    try:
-        del model
-    except Exception:
-        pass  # удалять нечего — это не повод падать
-    from core.gigaam_cut.asr import _free_torch
-    _free_torch()
+
 
 
 def emotion_probs(window: Any, model: Any, sr: int) -> Mapping[str, float]:

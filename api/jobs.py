@@ -11,15 +11,16 @@ import os, queue, threading, time, traceback, subprocess, shutil, tempfile
 import concurrent.futures
 from typing import Any, Sequence
 from flask import request, jsonify, Response
-from core import cams
-from core import cutjob
 from core import cutstages
-from core.cutjob import CutOptions
-from ._core import (DEFAULT_BASE, JOB, LOCK, bp, emit, is_reelsi_target, item_done,
-                    item_fail, item_set, items_init, job_finish, job_start, jstr,
-                    journal_interrupted, kill_tree, lock_owner_text, set_progress,
-                    set_stalled, sysexit_text, task_popen_kwargs, umsg_err,
-                    _cross_lock_release)
+from core import jobstate
+from core import paths as _paths
+from core.speakers import all_speakers
+from ._core import (DEFAULT_BASE, JOB, LOCK, app_out_dir, bp, emit, is_reelsi_target, item_done,
+                    item_fail, item_set, items_init, job_busy_text, job_finish,
+                    job_start, job_tag, job_thread, jstr,
+                    journal_interrupted, kill_tree, set_progress,
+                    set_stalled, sysexit_text, task_popen_kwargs, umsg_err)
+from core import model_service
 from core.jobstate import pump_stdout
 from core.umsg import ReelsiError, umsg
 from core.app_meta import child_env, module_cmd
@@ -130,154 +131,13 @@ def _mark_stopped_waits() -> None:
                 it["stage"] = "stopped"
 
 
-def cut_options(opts: dict[str, Any] | None) -> CutOptions:
-    """opts запроса (/api/run) -> CutOptions.
-
-    Умолчания тут не выписываются: чего в opts нет — берётся из самого класса
-    (core/cutjob.CutOptions), иначе те же числа завелись бы второй копией, как
-    было с `argparse.Namespace` раньше.
-    """
-    d = dict(opts or {})
-    return CutOptions(
-        no_subs=not d["subs"], no_dedup=not d["dedup"],
-        no_srt=not d["srt"], ae=d["ae"], keep=d["keep"],
-        model=d["model"], scale=float(d["scale"]),
-        vad_thresh=float(d["vad_thresh"]),
-        min_silence=float(d["min_silence"]), pad=float(d["pad"]),
-        no_cut=bool(d.get("no_cut")),
-        aggressive=bool(d.get("aggressive")),
-        restarts=bool(d.get("restarts")),        # ИИ-нарезка: детектор рестартов вместо точных повторов
-        forced_align=bool(d.get("forced_align")),  # точные тайминги (wav2vec2) для резов и субтитров
-        cam_return=int(d.get("cam_return") or CutOptions.cam_return),
-        big_chunk=float(d.get("big_chunk") or CutOptions.big_chunk))
-
-
-def run_job(base: str, outdir: str, pairs: list[list[str]], opts: dict[str, Any]) -> None:
-    try:
-        os.makedirs(outdir, exist_ok=True)
-        options = cut_options(opts)
-        model = None
-        made = []                                   # (out_xml) успешно собранные — для фазы 2
-        # Очередь этапов по стемам набора: заводим ДО начала цикла, все — wait.
-        items_init(JOB, LOCK, [os.path.splitext(os.path.basename(cams[0]))[0] for cams in pairs])
-        # ФАЗА 1 — нарезка (Whisper в VRAM). Сначала освобождаем VRAM от LM Studio.
-        if opts["subs"] or opts["dedup"]:
-            try:
-                from core import aicut
-                aicut.unload_ours(emit=emit)        # чтобы Whisper влез (16 ГБ впритык)
-                aicut.warn_foreign_models(emit=emit)  # предупредить, если висит чужая модель
-            except ReelsiError: raise
-            except Exception:
-                log.warning("Не удалось выгрузить модели aicut перед Whisper", exc_info=True)
-            emit("Гружу модель Whisper {model} (один раз)...", model=opts["model"])
-            from core import transcribe
-            model = transcribe.get_model(opts["model"])
-        for i, cams in enumerate(pairs, 1):
-            if JOB["cancel"]:
-                emit("⏹ Остановлено пользователем.")
-                break
-            stem = os.path.splitext(os.path.basename(cams[0]))[0]
-            out_xml = os.path.join(outdir, f"{i:02d}_{stem}.xml")
-            emit("[{i}/{n}] {stem}", i=i, n=len(pairs), stem=stem)
-            set_progress(i, len(pairs), stem)
-            item_set(JOB, LOCK, stem, stage="cut")
-            try:
-                cutjob.process_pair(cams, out_xml, options, model=model, emit=emit)
-                made.append(out_xml)
-                # Одно место записи «готово»: item_done и кладёт путь в
-                # results, и переводит элемент в done — вторым местом их не развести.
-                # Путь ПОЛНЫЙ: имя без папки заставляло клиента склеивать его самому,
-                # и на Linux склейка чужим разделителем ('\\') давала несуществующий
-                # файл (см. /api/scanxml — он и раньше отдавал пути целиком).
-                item_done(JOB, LOCK, stem, out_xml)
-            except (ReelsiError, SystemExit) as e:
-                # cutjob.process_pair отвечает понятной ошибкой через SystemExit
-                # (umsg) — это BaseException, и он проходил мимо except Exception:
-                # клип не попадал в failed, а в логе оставалась пустота.
-                txt = sysexit_text(e)
-                emit("  ОШИБКА: {err}", err=txt)
-                item_fail(JOB, LOCK, stem, txt)
-            except ReelsiError: raise
-            except Exception:
-                tb = traceback.format_exc()
-                emit("  ОШИБКА:\n{tb}", tb=tb)
-                item_fail(JOB, LOCK, stem, tb.strip().splitlines()[-1])
-        # выгружаем Whisper ДО обращения к LM Studio (иначе OOM — VRAM впритык).
-        # wav2vec2 forced-align крутится в отдельном процессе и освобождает VRAM сам.
-        try:
-            from core import transcribe
-            if transcribe.release_model():
-                emit("Модель Whisper выгружена, видеопамять освобождена.")
-        except ReelsiError: raise
-        except Exception as ex:
-            log.warning("Whisper не выгрузился перед ИИ-шагами: %s — "
-                        "видеопамять остаётся занятой", ex)
-        # ФАЗА 2 — ИИ-шаги на LM Studio (жёлтые). Whisper уже выгружен.
-        if opts.get("ai_yellow") and opts["subs"] and made and not JOB["cancel"]:
-            from core import aicut
-            for out_xml in made:
-                if JOB["cancel"]:
-                    emit("⏹ Остановлено пользователем.")
-                    break
-                try:
-                    res = aicut.cmd_yellow(out_xml, emit=emit)
-                    emit("  🤖 ИИ жёлтые: {count}/{total} -> {path}",
-                         count=len(res["yellow"]), total=res["total"],
-                         path=os.path.basename(res["path"]))
-                except (ReelsiError, SystemExit) as e:
-                    emit("  🤖 ИИ жёлтые пропущены: {reason}", reason=str(e))
-                except ReelsiError: raise
-                except Exception:
-                    emit("  🤖 ИИ жёлтые — ОШИБКА:\n{tb}", tb=traceback.format_exc())
-            try:
-                aicut.unload_ours(emit=emit)         # освободить VRAM после ИИ-шагов
-            except ReelsiError: raise
-            except Exception:
-                log.warning("Не удалось выгрузить модели aicut после ИИ-шагов", exc_info=True)
-        if JOB["cancel"]:
-            _mark_stopped_waits()          # «Стоп»: до чего не дошло — «остановлено»
-        fails = JOB["failed"]
-        if fails:
-            emit("\n⚠ Не собрались ({n}):", n=len(fails))
-            for f in fails:
-                emit("  ✗ {name}: {reason}", name=f["name"], reason=f["reason"])
-        emit("\nГотово. Файлы в: {outdir}", outdir=outdir)
-    except (ReelsiError, SystemExit) as e:
-        # Тот же путь, что у Exception ниже: причина в лог, падение — в failed. Без
-        # этой ветки «Очередь пуста»/«Файла из очереди нет…» из середины потока
-        # выглядели как «Готово (файлов нет)».
-        txt = sysexit_text(e)
-        emit("ОШИБКА (нарезка прервана): {err}", err=txt)
-        with LOCK:
-            JOB["failed"].append({"name": "нарезка", "reason": txt})
-    except ReelsiError: raise
-    except Exception:
-        # падение ВНЕ пер-клипового try (makedirs на отвалившемся диске, OOM при
-        # загрузке Whisper, битый opts) иначе убивало поток молча: finally честно
-        # ставил done=True, и юзер видел «Готово (файлов нет)» с пустым логом.
-        tb = traceback.format_exc()
-        emit("ОШИБКА (нарезка прервана):\n{tb}", tb=tb)
-        with LOCK:
-            JOB["failed"].append({"name": "нарезка", "reason": tb.strip().splitlines()[-1]})
-    finally:
-        try:
-            from core import transcribe
-            if transcribe.release_model():
-                emit("Модель Whisper выгружена, видеопамять освобождена.")
-        except ReelsiError: raise
-        except Exception as ex:
-            log.warning("Whisper не выгрузился после задания: %s — "
-                        "видеопамять остаётся занятой", ex)
-        job_finish()
-
-
 def cut_engine_label(engine: str) -> str:
     """Короткое имя ASR-движка для подписи шага: «GigaAM-v3 (RU, CTC)» -> «GigaAM-v3».
 
     Подпись шага нарезки называла движок всегда «Omni», даже когда режет GigaAM
     (движок берётся из active_cut_asr, см. aicut.cut_asr_engine) — по этой строке
     человек понимает, чем именно его режут. Уточнения каталога в скобках
-    отбрасываем: строка сама заключена в скобки («ИИ-нарезка (… + LLM + SSM)»).
+    отбрасываем: строка сама заключена в скобки («ИИ-нарезка (… + LLM)»).
     Неизвестный движок отдаём как есть."""
     try:
         from core import asr_backends
@@ -290,21 +150,14 @@ def cut_engine_label(engine: str) -> str:
     return label.split(" (")[0].strip() or engine
 
 
-def run_omnicut_job(outdir: str, pairs: list[list[str]], model: str | None = None, draft: bool = True, selfcheck: bool = False, review: bool = False, mode: str = "gigaam", selfcheck_model: str = "whisper:large-v3", speaker: str | None = None, dedupe: bool | None = None, stages: dict[str, Any] | None = None) -> None:
-    """ИИ-нарезка через omni_cut.py (Omni + LLM + SSM) — как subprocess, стримим лог.
+def run_omnicut_job(outdir: str, pairs: list[list[str]], model: str | None = None, draft: bool = True, speaker: str | None = None, dedupe: bool | None = None, stages: dict[str, Any] | None = None, votes: int | None = None) -> None:
+    """ИИ-нарезка через omni_cut.py (движок нарезки + LLM) — как subprocess, стримим лог.
     stages — словарь ступеней нарезки; если задан, draft и dedupe берутся из него.
-    draft — параметр сохранён для совместимости сигнатуры, в теле ни на что не влияет (черновик — производная Omni-ревью);
-    review — Omni-ревью черновика (эксперимент, ВЫКЛ по умолчанию).
-    mode — общий «Режим нарезки» (флоу): 'gigaam' (основной, цельный файл
-    GigaAM + LLM решает рез) или 'old' (Старый/Qwen/VAD). НЕ выбирает движок слуха —
-    движок всегда резолвится из active_omni (aicut.omni_local_engine()).
-    selfcheck/selfcheck_model — самопроверка стыков; ВЫКЛ по умолчанию с 2026-08-11.
-    В режиме gigaam (дефолт) omni_cut возвращается ДО блока селфчека, так что флаг
-    там не делал ничего, а галочка в UI обещала работу, которой не было. Путь жив
-    только у режима «Старый» и снаружи (CLI без --no-selfcheck); включить обратно —
-    задача из ROADMAP, а не забытый флаг.
+    draft — параметр сохранён для совместимости сигнатуры, в теле ни на что не влияет.
+    Самопроверка стыков, Omni-ревью и SSM убраны 2026-10-24 вместе с кодом: без вызова
+    их флаги и переключатели ничего не делали, поэтому в omni_cut они больше не передаются.
     speaker — профиль спикера (speakers/*.json): свои пороги нарезки под его
-    студию и говор; применяется в режиме gigaam.
+    студию и говор.
     dedupe — чистка дублей кодом: None = не передавать флаг (работает профиль
     спикера); явный bool перекрывает профиль спикера (см. omni_cut --dedupe/--no-dedupe)."""
     global CURPROC, CURWORK       # CURWORK тоже ПЕРЕПРИСВАИВАЕТСЯ ниже: без global он
@@ -317,8 +170,9 @@ def run_omnicut_job(outdir: str, pairs: list[list[str]], model: str | None = Non
             raw_stages["draft"] = draft
             if dedupe is not None:
                 raw_stages["dedupe"] = dedupe
-        # черновик — производная Omni-ревью, отдельной галки в интерфейсе нет
-        raw_stages["draft"] = bool(review)
+        # черновик был производной Omni-ревью (удалён 2026-10-24) — черновика
+        # на сервере нет; прежнее поведение сохраняем явно
+        raw_stages["draft"] = False
 
         norm_stages, _ = cutstages.normalize(raw_stages)
         os.makedirs(outdir, exist_ok=True)
@@ -332,7 +186,7 @@ def run_omnicut_job(outdir: str, pairs: list[list[str]], model: str | None = Non
         items_init(JOB, LOCK, [os.path.splitext(os.path.basename(cams_i[0]))[0] for cams_i in pairs])
 
         from core import aicut
-        k = aicut.cut_parallel_width(mode, review, len(pairs))
+        k = aicut.cut_parallel_width(len(pairs))
         # Чем РЕЖЕТ этот прогон — в подпись шага. Раньше там всегда стояло «Omni»,
         # хотя движок слуха берётся из active_cut_asr (может быть GigaAM).
         cut_engine = cut_engine_label(aicut.cut_asr_engine(emit=emit))
@@ -372,7 +226,7 @@ def run_omnicut_job(outdir: str, pairs: list[list[str]], model: str | None = Non
                 return
             stem = os.path.splitext(os.path.basename(cams_i[0]))[0]
             out_xml = os.path.join(outdir, f"{i:02d}_{stem}.xml")
-            emit("[{i}/{n}] {stem} — ИИ-нарезка ({engine} + LLM + SSM), ~5–10 мин",
+            emit("[{i}/{n}] {stem} — ИИ-нарезка ({engine} + LLM), ~5–10 мин",
                  i=i, n=len(pairs), stem=stem, engine=cut_engine)
             if not parallel:
                 set_progress(i, len(pairs), stem)
@@ -388,23 +242,16 @@ def run_omnicut_job(outdir: str, pairs: list[list[str]], model: str | None = Non
                         done_now = done_count
                     set_progress(done_now, len(pairs), ", ".join(active_stems))
             item_set(JOB, LOCK, stem, stage="cut")
-            cmd = module_cmd("omni_cut", "--ssm", "--out", out_xml)
+            cmd = module_cmd("omni_cut", "--out", out_xml)
             if not norm_stages.get("draft", False):
                 cmd += ["--no-draft"]
-            if not selfcheck:
-                cmd += ["--no-selfcheck"]
-            if review:
-                cmd += ["--omni-review"]
             if model:
                 cmd += ["--model", model]
-            # режим нарезки (mode) выбирает флоу: «old» — прежний (Qwen/VAD),
-            # «gigaam» — цельный файл GigaAM + LLM решает рез.
-            # движок, который СЛУШАЕТ звук, резолвится внутри omni_cut.py из active_omni.
-            cmd += ["--mode", mode]
-            # движок самопроверки стыков (Whisper / GigaAM / CTC другого языка)
-            cmd += ["--selfcheck-model", selfcheck_model]
             if speaker:
                 cmd += ["--speaker", speaker]
+            # прогонов решения: без флага omni_cut берёт число из настроек (cut_votes)
+            if votes:
+                cmd += ["--votes", str(votes)]
             # чистка дублей: явный флаг только когда задан явно (дефект 2),
             # чтобы без флага действовал профиль спикера
             explicit_dedupe = raw_stages.get("dedupe")
@@ -417,6 +264,10 @@ def run_omnicut_job(outdir: str, pairs: list[list[str]], model: str | None = Non
                 cmd += ["--no-refine"]
             if not norm_stages.get("breath", True):
                 cmd += ["--no-breath"]
+            if not norm_stages.get("edges", True):
+                cmd += ["--no-edges"]
+            if not norm_stages.get("voice", True):
+                cmd += ["--no-voice"]
             if norm_stages.get("pauses") == "off":
                 cmd += ["--no-pauses"]
             # Число камер — ДЛИНА ЭТОЙ пары, а не len(camdirs): в одной очереди бывают
@@ -474,6 +325,12 @@ def run_omnicut_job(outdir: str, pairs: list[list[str]], model: str | None = Non
                         _stall_mark(False)
                     line = raw.rstrip()
                     if not line:
+                        continue
+                    if line.startswith("STEP="):
+                        # Ход работы внутри клипа — в очередь, в лог не идёт (служебная строка).
+                        code = line[len("STEP="):].strip()
+                        if code in jobstate.ITEM_STEPS:
+                            item_set(JOB, LOCK, stem, step=code)
                         continue
                     if line.startswith("WORK_DIR="):
                         # omni_cut печатает свой temp-каталог: «Стоп» (taskkill /F,
@@ -604,6 +461,20 @@ def run_omnicut_job(outdir: str, pairs: list[list[str]], model: str | None = Non
         job_finish()
 
 
+def _votes_field(d: dict[str, Any]) -> int | None:
+    """Поле `votes` тела запроса: целое 1..3 — явный выбор «Кастома»; всё прочее
+    (нет поля, null, bool, строка не из цифр, 0 и 4+) — None: берётся настройка.
+    bool отсекаем отдельно: True у int проходит как 1 и молча снял бы голосование."""
+    raw = d.get("votes")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw if isinstance(raw, int) else str(raw).strip())
+    except (ValueError, TypeError):
+        return None
+    return val if 1 <= val <= 3 else None
+
+
 @bp.route("/api/omnicut_run", methods=["POST"])
 def api_omnicut_run() -> Response:
     d = request.get_json() or {}
@@ -613,7 +484,7 @@ def api_omnicut_run() -> Response:
             raise ReelsiError(umsg("no_result_dir", "Не задана папка результата"))
         pairs = build_pairs(d.get("camdirs") or [], d.get("pairs") or [])
         if not job_start(kind="cut", label="ИИ-нарезка"):
-            raise ReelsiError(umsg("busy", lock_owner_text("Уже выполняется")))
+            raise ReelsiError(umsg("busy", job_busy_text("Уже выполняется")))
         raw_stages = d.get("stages")
         if raw_stages is None:
             raw_stages = {}
@@ -624,23 +495,24 @@ def api_omnicut_run() -> Response:
         if not isinstance(raw_stages, dict):     # `"stages": 5` — не TypeError ниже
             raw_stages = {}
         try:
-            threading.Thread(target=run_omnicut_job,
-                             args=(outdir, pairs, jstr(d, "model") or None,
-                                   raw_stages.get("draft", False), d.get("selfcheck", False),
-                                   bool(d.get("review")), "gigaam",
-                                   jstr(d, "selfcheck_model") or "whisper:large-v3",
-                                   jstr(d, "speaker").strip() or None,
-                                   raw_stages.get("dedupe"),
-                                   raw_stages),
+            # Именованные аргументы: при позиционном вызове перепутанный порядок
+            # тихо отдаёт speaker в model, и ошибки не видно.
+            threading.Thread(target=job_thread(run_omnicut_job),
+                             kwargs=dict(outdir=outdir, pairs=pairs,
+                                         model=jstr(d, "model") or None,
+                                         draft=raw_stages.get("draft", False),
+                                         speaker=jstr(d, "speaker").strip() or None,
+                                         dedupe=raw_stages.get("dedupe"),
+                                         stages=raw_stages,
+                                         votes=_votes_field(d)),
                              daemon=True).start()
         except ReelsiError: raise
         except Exception:
             # Поток не родился (RuntimeError: can't start new thread) — отпускаем ровно
-            # то, что занял job_start: иначе лок и JOB["running"] висели бы до перезапуска
+            # то, что занял job_start: иначе JOB["running"] висел бы до перезапуска
             # сервера, и нарезка не запускалась бы вовсе. Образец — api/render.py.
             with LOCK:
                 JOB["running"] = False
-            _cross_lock_release()
             raise
         return jsonify(ok=True)
     except (ReelsiError, SystemExit) as e:
@@ -659,7 +531,7 @@ def api_draft_render() -> Response:
                                   path=xml_path))
         if not job_start(kind="draft", label="Черновик mp4"):
             raise ReelsiError(umsg("busy_other",
-                                   lock_owner_text("Уже выполняется другая задача")))
+                                   job_busy_text("Уже выполняется другая задача")))
     except (ReelsiError, SystemExit) as e:
         return jsonify(**umsg_err(e))
 
@@ -685,97 +557,120 @@ def api_draft_render() -> Response:
             job_finish()
 
     try:
-        threading.Thread(target=_run, daemon=True).start()
+        threading.Thread(target=job_thread(_run), daemon=True).start()
     except ReelsiError: raise
     except Exception:
-        # см. api_omnicut_run: поток не родился — отдаём лок и JOB["running"] обратно
+        # см. api_omnicut_run: поток не родился — отдаём JOB["running"] обратно
         with LOCK:
             JOB["running"] = False
-        _cross_lock_release()
         raise
     return jsonify(ok=True)
 
 
+def _tmp_targets() -> list[str]:
+    """Папки, чей <outdir>/_tmp чистят кнопка и tmp_info: папка результата КАЖДОГО профиля
+    спикера и папка вывода приложения.
+
+    ПОЧЕМУ не одна выбранная: у каждого спикера своя папка результата, и мусор лежит во
+    всех — кнопка чистила только текущую, а окно показывало «0 МБ» из-за прокси.
+    Цель берётся из профилей, а не из тела запроса: путь из тела уже однажды снёс бы
+    чужую папку (см. is_reelsi_target). Папка, не проходящая эту проверку (чужая, без
+    *.project.json), сюда не попадает. Дубли (одна папка в двух профилях) схлопываем."""
+    cands: list[str] = []
+    for prof in all_speakers().values():
+        od = prof.get("outdir")
+        if isinstance(od, str) and od.strip():
+            cands.append(od.strip().strip('"'))
+    cands.append(app_out_dir(DEFAULT_BASE))
+    out: list[str] = []
+    seen: set[str] = set()
+    for c in cands:
+        if not os.path.isdir(c):
+            continue
+        r = _paths.real(c)
+        key = os.path.normcase(r)
+        if key in seen or not is_reelsi_target(r, "outdir"):
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
+def _clean_one_folder(outdir: str, body: dict[str, Any]) -> int:
+    """Чистка одной папки результата по флагам запроса. Возвращает освобождённые байты."""
+    import shutil, glob
+    from core import draftrender
+    freed = draftrender.clean_tmp(outdir, emit=lambda *a: None,
+                                  proxies=bool(body.get("proxies")))
+    if body.get("drafts"):
+        for f in glob.glob(os.path.join(outdir, "*.draft.mp4")):
+            try:
+                freed += os.path.getsize(f)
+                os.remove(f)
+            except OSError:
+                pass  # файл исчез между обходом и удалением — освобождать нечего
+    if body.get("roto"):
+        rd = os.path.join(os.path.dirname(outdir.rstrip("\\/")) or outdir, "roto", "_cache")
+        for base in {rd, os.path.join(outdir, "roto", "_cache")}:
+            if os.path.isdir(base):
+                for root, _dirs, files in os.walk(base):
+                    for f in files:
+                        try:
+                            freed += os.path.getsize(os.path.join(root, f))
+                        except OSError:
+                            pass  # файл исчез между обходом и замером — в объём не попадёт
+                shutil.rmtree(base, ignore_errors=True)
+    return freed
+
+
 @bp.route("/api/clean_tmp", methods=["POST"])
 def api_clean_tmp() -> Response:
-    """Очистить временные файлы: <outdir>/_tmp (черновики-скрипты, ass, склейки
-    self-check) + черновые .draft.mp4; опционально кэш рото (roto=true — это КЭШ,
-    удаление = пересчёт RVM) и превью-прокси камер (proxies=true — тоже КЭШ, удаление =
-    пересборка по десятку секунд на файл камеры при следующем открытии предпросмотра)."""
+    """Очистить временные файлы во ВСЕХ папках результата (см. `_tmp_targets`): <outdir>/_tmp
+    (мусор и прокси-сироты; живые прокси — только при proxies=true), черновые .draft.mp4
+    (drafts=true) и кэш рото (roto=true — пересчёт RVM). Присланный `outdir` игнорируется:
+    цель берётся только из профилей и папки вывода приложения."""
     d = request.get_json() or {}
-    outdir = jstr(d, "outdir").strip().strip('"')
     try:
-        if not os.path.isdir(outdir):
-            raise ReelsiError(umsg("no_folder", f"Нет папки: {outdir}", path=outdir))
-        # Цель обязана быть папкой вывода Reelsi: до этой проверки
-        # присланный каталог уходил в draftrender.clean_tmp и в shutil.rmtree по
-        # roto/_cache — то есть кнопка «очистить» чистила любую папку на диске.
-        # Проверка стоит ДО обеих чисток: не прошла — ни _tmp, ни roto/_cache не
-        # трогаются, включая <родитель outdir>/roto/_cache.
-        if not is_reelsi_target(outdir, "outdir"):
-            raise ReelsiError(umsg("not_out_dir",
-                f"Это не папка вывода Reelsi: {outdir}", path=outdir))
-        try:
-            from core import draftrender
-            import shutil, glob
-            freed = 0
-            freed += draftrender.clean_tmp(outdir, emit=lambda *a: None,
-                                           proxies=bool(d.get("proxies")))
-            if d.get("drafts"):
-                for f in glob.glob(os.path.join(outdir, "*.draft.mp4")):
-                    try:
-                        freed += os.path.getsize(f)
-                        os.remove(f)
-                    except OSError:
-                        pass  # файл исчез между обходом и удалением — освобождать нечего
-            if d.get("roto"):
-                rd = os.path.join(os.path.dirname(outdir.rstrip("\\/")) or outdir, "roto", "_cache")
-                for base in {rd, os.path.join(outdir, "roto", "_cache")}:
-                    if os.path.isdir(base):
-                        for root, _dirs, files in os.walk(base):
-                            for f in files:
-                                try:
-                                    freed += os.path.getsize(os.path.join(root, f))
-                                except OSError:
-                                    pass  # файл исчез между обходом и замером — в объём не попадёт
-                        shutil.rmtree(base, ignore_errors=True)
-            return jsonify(ok=True, freed_mb=round(freed / 1e6, 1))
-        except ReelsiError: raise
-        except Exception as e:
-            raise ReelsiError(umsg("clean_tmp_failed", f"{type(e).__name__}: {e}",
-                                  err=f"{type(e).__name__}: {e}"))
+        folders: list[dict[str, Any]] = []
+        total = 0
+        for outdir in _tmp_targets():
+            freed = _clean_one_folder(outdir, d)
+            folders.append({"dir": outdir, "freed_mb": round(freed / 1e6, 1)})
+            total += freed
+        return jsonify(ok=True, freed_mb=round(total / 1e6, 1), folders=folders)
     except (ReelsiError, SystemExit) as e:
         return jsonify(**umsg_err(e))
+    except Exception as e:  # любой сбой чистки уходит в JSON-ответ с текстом, сервер не падает
+        return jsonify(**umsg_err(ReelsiError(umsg("clean_tmp_failed", f"{type(e).__name__}: {e}",
+                                                   err=f"{type(e).__name__}: {e}"))))
 
 
 @bp.route("/api/tmp_info")
 def api_tmp_info() -> Response:
-    """Что и сколько лежит в <outdir>/_tmp — чтобы кнопка очистки спрашивала по делу,
-    а не «удалить временные файлы?» вслепую."""
-    outdir = (request.args.get("outdir") or "").strip().strip('"')
+    """Что лежит в `_tmp` каждой папки результата: мусор, прокси-сироты (их уберёт очистка)
+    и живые прокси (их очистка оставляет). Параметр `outdir` больше не нужен: если прислан —
+    игнорируем. Итоги — суммы по папкам."""
     try:
-        if not os.path.isdir(outdir):
-            raise ReelsiError(umsg("no_folder", f"Нет папки: {outdir}", path=outdir))
-        try:
-            from core import draftrender
-            t = os.path.join(outdir, "_tmp")
-            total = 0
-            for root, _dirs, files in os.walk(t):
-                for f in files:
-                    try:
-                        total += os.path.getsize(os.path.join(root, f))
-                    except OSError:
-                        pass  # файл исчез между обходом и замером — в объём не попадёт
-            prox = draftrender.proxy_size(outdir)
-            return jsonify(ok=True, total_mb=round(total / 1e6, 1),
-                           proxy_mb=round(prox / 1e6, 1),
-                           other_mb=round((total - prox) / 1e6, 1))
-        except ReelsiError: raise
-        except Exception as e:
-            raise ReelsiError(umsg("tmp_info_failed", f"{type(e).__name__}: {e}",
-                                  err=f"{type(e).__name__}: {e}"))
+        from core import draftrender
+        folders: list[dict[str, Any]] = []
+        sums = {"other": 0, "orphan": 0, "live": 0}
+        for outdir in _tmp_targets():
+            cls = draftrender.classify_tmp(outdir)
+            row = {g: cls[g]["bytes"] for g in sums}
+            for g in sums:
+                sums[g] += row[g]
+            folders.append({"dir": outdir, "other_mb": round(row["other"] / 1e6, 1),
+                            "orphan_mb": round(row["orphan"] / 1e6, 1),
+                            "live_mb": round(row["live"] / 1e6, 1)})
+        return jsonify(ok=True, folders=folders,
+                       other_mb=round(sums["other"] / 1e6, 1),
+                       orphan_mb=round(sums["orphan"] / 1e6, 1),
+                       live_mb=round(sums["live"] / 1e6, 1))
     except (ReelsiError, SystemExit) as e:
         return jsonify(**umsg_err(e))
+    except Exception as e:  # любой сбой замера уходит в JSON-ответ с текстом, сервер не падает
+        return jsonify(**umsg_err(ReelsiError(umsg("tmp_info_failed", f"{type(e).__name__}: {e}",
+                                                   err=f"{type(e).__name__}: {e}"))))
 
 
 @bp.route("/api/cancel", methods=["POST"])
@@ -788,6 +683,14 @@ def api_cancel() -> Response:
         JOB["cancel"] = True
     if JOB["running"]:
         emit("⏹ Останавливаю… (текущий шаг может дорабатывать несколько секунд)")
+        # Вызовы этого задания в сервисе ресурсов — и ждущие в очереди, и бегущие: без
+        # `cancel_job` задание досчитало бы свою очередь. Метка — `sched_tag` (job_start).
+        tag = job_tag()
+        if tag:
+            try:
+                model_service.cancel_job(tag)
+            except Exception:
+                log.warning("сервис ресурсов не снял вызовы задания %s", tag, exc_info=True)
     # Рендер в AE живёт в своём RJOB и своим subprocess'ом — «Стоп» обязан убить
     # aerender с деревом, иначе процесс досчитает минуты в фоне.
     from .render import render_kill
@@ -821,46 +724,6 @@ def api_cancel() -> Response:
     except Exception:
         log.warning("Сбой отмены вызова aicut при cancel", exc_info=True)
     return jsonify(ok=True)
-
-
-@bp.route("/api/run", methods=["POST"])
-def api_run() -> Response:
-    d = request.get_json(silent=True) or {}
-    base = jstr(d, "base") or DEFAULT_BASE
-    outdir = jstr(d, "outdir").strip().strip('"')
-    try:
-        if not outdir:
-            raise ReelsiError(umsg("no_result_dir", "Не задана папка результата"))
-        camdirs = d.get("camdirs") or []
-        if not camdirs:
-            camdirs = [p for p in cams.find_cam_dirs(base)]
-        pairs = build_pairs(camdirs, d.get("pairs") or [])
-        # Если пришли stages, строим opts на сервере из единого контракта cutstages.
-        # Старое поле opts остаётся как fallback для обратной совместимости.
-        raw_stages = d.get("stages")
-        opts: Any
-        if raw_stages is not None and isinstance(raw_stages, dict):
-            thresholds = d.get("thresholds")
-            opts = cutstages.to_reelsi_opts(raw_stages, thresholds=thresholds)
-        else:
-            opts = d.get("opts")
-            if not isinstance(opts, dict):
-                raise ReelsiError(umsg("no_opts", "Нет параметров нарезки (opts)"))
-        if not job_start(kind="cut", label="Классическая нарезка"):
-            raise ReelsiError(umsg("busy", lock_owner_text("Уже выполняется")))
-        try:
-            threading.Thread(target=run_job, args=(base, outdir, pairs, opts),
-                             daemon=True).start()
-        except ReelsiError: raise
-        except Exception:
-            # см. api_omnicut_run: поток не родился — отдаём лок и JOB["running"] обратно
-            with LOCK:
-                JOB["running"] = False
-            _cross_lock_release()
-            raise
-        return jsonify(ok=True)
-    except (ReelsiError, SystemExit) as e:
-        return jsonify(**umsg_err(e))
 
 
 @bp.route("/api/status")
@@ -903,6 +766,4 @@ def api_cutstages() -> Response:
     return jsonify(
         stages=cutstages.STAGES,
         defaults=cutstages.DEFAULTS,
-        threshold_defaults=cutstages.DEFAULT_THRESHOLDS,
-        thresholds=cutstages.DEFAULT_THRESHOLDS,
     )

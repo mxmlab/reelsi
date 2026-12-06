@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 Maxim Si
-"""Сервис моделей: GigaAM, CED вздохов и голова `emo` грузятся ОДИН раз на машину.
+"""Сервис ресурсов: модели грузятся ОДИН раз на машину, внешние программы идут под арендой.
+
+Сервис моделей (GigaAM, CED вздохов, голова `emo` и остальные) вырос в сервис РЕСУРСОВ: он
+распределяет видеокарту и память между вызовами и программами, чтобы их параллелить. Планировщик —
+`core/resources.py`; здесь — приём запросов, слушатель, модели и аренды. Раздел «Сервис ресурсов»
+в `docs/ARCHITECTURE.md` — правила и чек-лист «Как добавить новую модель».
+
+История ниже (ЗАЧЕМ, DETACHED_PROCESS, выход на Linux, версия кода в адресе) остаётся: это грабли.
 
 ЗАЧЕМ. До сих пор каждый ролик нарезки был своим процессом: свой `import torch`,
 свой CUDA-контекст, своя загрузка весов GigaAM под файловым замком `.gpu` — и
@@ -10,14 +17,23 @@
 честно сериализовал ролики, но весил дороже, чем экономил: карта простаивала между
 участками, а веса читались с диска заново на каждый ролик.
 
-ЧТО ЗДЕСЬ. Долгоживущий процесс, ОДИН на машину: держит веса GigaAM в памяти и
-считает распознавание тем же кодом, что и нарезка
+ЧТО ЗДЕСЬ. Долгоживущий процесс, ОДИН на машину. Вызов модели проходит через планировщик
+(`core/resources.py`, `admit`): допуск по живой памяти, замеренной цене потребителя и
+запасу VRAM/RAM; незнакомый потребитель идёт один. Внешняя программа (After Effects,
+RoFormer, Omni, whisper.cpp, LM Studio) занимает ресурс арендой `Lease` (open/poll/close;
+без опроса 30 с аренду снимает сторож). Цена потребителя меряется на этой машине и лежит
+в профиле `<лок>.resprofile.json`: ключ профиля — карта, драйвер и устройство, сменилась
+карта — профиль учится заново. Вызовы и аренды помечены меткой задания (`job_scope`):
+«Стоп» снимает их `cancel_job`, а журнал задания пишет «жду ресурсы», пока вызов в очереди.
+Приоритеты: рендер AE выше сборки AE, сборка — выше остального; голова очереди держит
+младших, поэтому тяжёлый рендер не ждёт мелочи вечно.
+
+Держит веса GigaAM в памяти и считает распознавание тем же кодом, что и нарезка
 (`core.gigaam_cut.asr.transcribe_loaded` — общая функция «по готовой модели», без
 копии логики). Ролик нарезки приходит сюда за словами и НЕ берёт общий файловый
-замок: вместо него — слоты сервиса (сколько распознаваний идут разом). Замок
-`.gpu` остаётся другим тяжёлым участкам (RoFormer, Whisper субтитров, рендер) — и
-сервис перед каждым счётом сверяет свободную VRAM, чтобы чужой RoFormer и его не
-вытеснил.
+замок: вместо него — допуск планировщика. Файловый замок `.gpu` держат теперь только
+кодировщики NVIDIA (`codec_gpu_lock`); запасного пути без сервиса нет — отказ сервиса
+отдаётся ошибкой задачи.
 
 ВТОРАЯ ФАЗА: здесь же живут CED-tiny (голова вздохов) и голова `emo` (эмоция
 фразы). Обе раньше читались ЗАНОВО в каждом ролике: вздохи — в процессе нарезки
@@ -85,9 +101,12 @@
 тест) находил её там и свои веса не читал. Поэтому же веса, дочитанные после
 остановки, в кэш не публикуются (`_publish_model`).
 
-ВЫГРУЗКА ПРИ РЕНДЕРЕ. Рендеру модели не нужны, а видеопамять нужна ему: `run_render_job`
-перед стартом рендера зовёт `shutdown()`. Ошибка выгрузки — строка в журнале рендера,
-а не отказ рендера: карту в худшем случае займёт чужой процесс, но ролик выйдет.
+ВЫГРУЗКА ПРИ РЕНДЕРЕ. Сервис больше НЕ гасится перед рендером: рендер берёт аренды `ae_build`
+и `ae_render` (встроенный рендер — `web_render`) и ждёт допуска в очереди. Если рендеру не
+хватает видеопамяти, планировщик сам просит сервис выгрузить простаивающие модели
+(`_evict_idle` → `unload_models`, не чаще `EVICT_GAP_S`) — только когда ни один вызов сейчас не
+считает. Поэтому ручной выгрузки перед рендером не нужно, а веса модели вернутся по первому
+запросу.
 
 ПОЧЕМУ multiprocessing.connection, а не HTTP: это не публичный интерфейс, а
 внутренняя шина между двумя процессами на одной машине — `Listener`/`Client` уже
@@ -116,6 +135,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import hashlib
 import os
 import random
@@ -125,11 +145,12 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from multiprocessing import connection
 from multiprocessing.context import AuthenticationError
 from typing import Any, Callable, Iterator, Protocol, Sequence
 
-from core import device, embedder
+from core import device, embedder, resources
 from core import fileio, paths
 from core.app_meta import child_env, console_emit, env, wrap_emit
 from core.applog import get_logger
@@ -151,6 +172,16 @@ _SETTINGS_SUFFIX = ".modelsvc.json"
 # адрес там, где сервис его не писал: сдался бы по таймауту старта, а запущенный
 # им процесс жил бы до простоя и держал видеопамять (ровно этот дефект и был).
 ENV_STATE = "MODEL_SERVICE_STATE"
+# PID процесса-владельца (сервер интерфейса). Его ставит `webui.main` сразу после проверки порта, и дети
+# (нарезки и т.д.) наследуют его; сервис, заведённый ими, гаснет вместе с владельцем. Без неё
+# сервис жил до простоя (пять минут) и после перезапуска сервера держал видеопамять и очередь
+# с запросами мёртвого клиента (30.10). Пусто — владельца нет (нарезка из командной строки):
+# тогда сервис гаснет по простою, как раньше.
+ENV_OWNER = "MODEL_SERVICE_OWNER"
+# Время старта владельца (эпоха, секунды) — вторая мера к его PID. Номер после перезагрузки
+# достаётся чужому процессу, и без метки старта сервис считал бы его владельцем до простоя.
+# Ставится рядом с ENV_OWNER; нет метки — владелец опознаётся только по PID.
+ENV_OWNER_START = "MODEL_SERVICE_OWNER_START"
 
 
 def state_path_for(lock_path: str) -> str:
@@ -182,39 +213,64 @@ def _settings_path() -> str:
     return state_path()
 
 
+_PROFILE_SUFFIX = ".resprofile.json"
+
+
+def profile_path(lock_path: str | None = None) -> str:
+    """Файл профиля машины: цены и пределы потребителей, рядом с файлом состояния.
+
+    Тот же каталог и та же формула, что у `state_path_for`, только суффикс другой.
+    `lock_path` задан — профиль того лока (изолированный профиль, рабочая копия).
+    Не задан — файл состояния ЭТОГО процесса (`state_path`), а не сразу `JOB_LOCK_PATH`:
+    стенд с `REELSI_MODEL_SERVICE_STATE` иначе писал бы замеры в боевой профиль машины.
+    """
+    base = state_path_for(lock_path) if lock_path else state_path()
+    if base.endswith(_SETTINGS_SUFFIX):
+        base = base[: -len(_SETTINGS_SUFFIX)]
+    return base + _PROFILE_SUFFIX
+
+
 # --------------------------------------------------------------------------- #
-# Сколько распознаваний идут разом (слоты)
+# Сколько вызовов идут разом — решает планировщик (core/resources.py)
 # --------------------------------------------------------------------------- #
-# Сколько видеопамяти занимает ОДНО распознавание: веса головы `v3_ctc` плюс
-# рабочие буферы. `v3_ctc.ckpt` в кеше весов — 421 МиБ (замер файловой системы
-# 2026-10-08), округляем вверх с запасом на активации.
-# Больше одной головы в памяти сервис не держит: ключ кеша — имя головы, старая
-# выгружается при смене.
-ASR_VRAM_MIB = 512
+# Ни цены видеопамяти, ни числа слотов в коде больше нет: планировщик измеряет
+# цену каждого потребителя на этой машине и учит предел потоков (см. `profile_path`).
+# Жёсткое число врало бы на другой карте или драйвере. Запас видеопамяти — один,
+# у планировщика: здесь лишь имя-ссылка, его читают снаружи (`rembg_run`).
+VRAM_RESERVE_MIB = resources.VRAM_RESERVE_MIB
 
-# Запас, который обязан остаться СВОБОДНЫМ поверх цены слота. Чужой RoFormer,
-# Whisper субтитров и рендер замок `.gpu` берут и без нашей проверки — но взять
-# его они могут ровно в тот миг, когда мы уже считаем. На Windows переполнение
-# VRAM не даёт честной ошибки: оно вешает машину целиком, без внятного отказа
-# драйвера, поэтому 1 ГБ не «на всякий случай», а цена ошибки.
-VRAM_RESERVE_MIB = 1024
+# Потребитель, по пределу которого сервис отвечает на `ping` (поле `slots`).
+_PING_CONSUMER = "asr:v3_ctc"
 
-# Потолок и пол слотов: больше четырёх распознаваний на одной карте смысла не
-# имеют (счёт и так упирается в полосу памяти), ноль слотов — это отказ считать
-# вовсе, а нужен хотя бы один.
-MAX_SLOTS = 4
-MIN_SLOTS = 1
+# Метка задания (нарезка, рендер, …) у каждого вызова. Контекстная переменная, а не
+# глобал: две задачи в одном процессе не должны видеть метку друг друга. По умолчанию
+# берём из окружения: подпроцесс нарезки получает метку родителя без правки кода.
+_JOB_TAG_DEFAULT = os.environ.get("REELSI_JOB_TAG", "")
+_JOB: contextvars.ContextVar[str] = contextvars.ContextVar("reelsi_job", default=_JOB_TAG_DEFAULT)
 
-# Сколько ждём, если свободной VRAM под слот сейчас нет (занял чужой RoFormer).
-# Не падаем: владелец освободит карту сам, а распознавание — единственная дорога
-# к словам нарезки. Опрос редкий: чаще nvidia-smi дёргать незачем.
-VRAM_WAIT_S = 0.5
-VRAM_WAIT_REPORT_S = 30.0
+# Приёмники журнала заданий по метке (SV7b): куда писать строку «жду ресурсы», когда вызов
+# задания стоит в очереди сервиса. В контекст их класть нельзя: вызовы рото уходят из пула
+# потоков, а контекст нового потока пуст — метку туда тоже не доносит, поэтому приёмник
+# лежит в реестре под той же меткой, что и вызовы.
+_SINKS: dict[str, Callable[..., Any]] = {}
+# Момент последней строки «жду ресурсы» на МЕТКУ задания (monotonic). Общий на задание, а не на
+# сторожа: у каждого вызова свой сторож, и без общего счёта 22 вызова рендера дали бы 22 строки.
+# Меняется под тем же замком, что и `_SINKS`, и чистится вместе с ним (см. `job_scope`).
+_WAIT_NOTE_LAST: dict[str, float] = {}
+_SINKS_LOCK = threading.Lock()
+
+# Долгий вызов спрашивает сервис, ждёт ли его задание в очереди, через столько секунд…
+WAIT_NOTE_S = 20.0
+# …и пишет строку не чаще, чем раз в столько секунд, пока вызов не закончился.
+WAIT_NOTE_AGAIN_S = 60.0
 
 # Простой, после которого процесс сервиса завершается и отдаёт VRAM. Пять минут:
 # короткая нарезка (следующий ролик сразу) сервис не перезапускает, а забытый
 # процесс не держит карту до перезагрузки — её просят рендер и AE.
 DEFAULT_IDLE_S = 300.0
+# Как часто сторож простоя проверяет, жив ли владелец. Раз в ~2 с: смерть владельца гасит сервис
+# не позже чем через пару секунд, а `_pid_alive` (ctypes/`os.kill`) на каждом тике опрашивать незачем.
+OWNER_POLL_S = 2.0
 
 # Перемычки для замеров и тестов. `SLOTS`: замер «сколько слотов при такой
 # карте» и тест «N=1 ждёт, N=2 разом» — без пересчёта по живому железу. `IDLE`:
@@ -238,6 +294,7 @@ ENV_SUBST_REMBG = "MODEL_SERVICE_SUBST_REMBG"
 # Подмена `sentence_transformers` (эмбеддер базы вставок) — тем же путём: пакета в тестах
 # может не быть вовсе, а веса EmbeddingGemma тесты читать не должны.
 ENV_SUBST_EMB = "MODEL_SERVICE_SUBST_EMB"
+ENV_SUBST_AUTO = "MODEL_SERVICE_SUBST_AUTO"
 # Простой сессии фона, сек., для тестов: проверка выгрузки не ждёт минуту.
 ENV_REMBG_IDLE = "MODEL_SERVICE_REMBG_IDLE"
 
@@ -289,6 +346,32 @@ START_CLAIM_STALE_S = 60.0
 # Сторож процесса-владельца: на каждой проверке живости он ждёт столько и, если
 # сервис за это время не ответил «я жив», запускает новый.
 MONITOR_TIMEOUT_S = 30.0
+# Аренда без опроса дольше этого срока снимается сторожем сервиса: держатель умер (зависший
+# или снятый процесс), а аренда держала бы очередь вечно. Опрос держателя — втрое чаще.
+LEASE_TIMEOUT_S = 30.0
+LEASE_KEEPALIVE_S = 5.0
+# Открытие и опрос аренды не ждут допуска (ответ сразу), срок — только на случай зависшего сервиса.
+LEASE_CALL_TIMEOUT_S = 30.0
+# Служебные просьбы, которые зовёт кнопка «Стоп» и опрос статуса (`cancel`, `status`, закрытие аренды):
+# ответ сервиса короткий. Без своего срока они шли бы с TRANSCRIBE_TIMEOUT_S (900 с), и зависший
+# сервис держал бы «Стоп» четверть часа.
+CONTROL_TIMEOUT_S = 5.0
+# Потребители аренды и их приоритет. Приоритет из запроса не берём: его решает сервис.
+# Внешние программы (RoFormer, Omni, whisper.cpp) и встроенный рендер (`web_render`) — это та же
+# нагрузка на видеопамять и процессор, что AE: без аренды сервис не знает о ней и отдаёт карту
+# моделям. Приоритет у них обычный: очередь не должна обгонять рендер AE, но и ждать AE не обязана.
+LEASE_CONSUMERS = {
+    "ae_build": resources.PRIO_AE_BUILD,
+    "ae_render": resources.PRIO_AE_RENDER,
+    "web_render": resources.PRIO_AE_RENDER,
+    "roformer": resources.PRIO_DEFAULT,
+    "omni": resources.PRIO_DEFAULT,
+    "whisper_cpp": resources.PRIO_DEFAULT,
+    # Локальная LLM в LM Studio (`llm.hold_local_model`): занимает видеопамять, пока идёт её запрос.
+    # Без аренды сервис не знал бы о ней и выделил бы карту поверх неё или выгрузил бы модель
+    # из-под запроса (раньше это делал `unload_ours` соседнего задания).
+    "lmstudio": resources.PRIO_DEFAULT,
+}
 
 # Метка версии формата файла адреса: старый/чужой формат — не наш сервис.
 SETTINGS_VERSION = 1
@@ -306,7 +389,7 @@ class ServiceUnavailable(RuntimeError):
     """Сервис моделей недоступен: не стартовал, упал, ответил отказом.
 
     Отдельный класс, а не `RuntimeError` вообще: наверх это уходит ОДНОЙ веткой
-    (нарезка считает локально и пишет причину), и отличить «сервиса нет» от
+    (вызывающий отдаёт ошибку задачи с причиной), и отличить «сервиса нет» от
     «модель не загрузилась» вызывающему нужно без разбора текста.
     """
 
@@ -384,7 +467,18 @@ def model_device_cfg() -> str:
 # устройство: их правка — тоже «сервис другой версии». Свой файл — через
 # `core.paths`: папку модуля в ядре не считает от `__file__` никто, кроме него.
 _FINGERPRINT_MODULES = ("core.breath", "core.emphasis", "core.device", "core.gigaam_cache",
-                        "core.gigaam_cut.asr", "core.rembg_run", "core.embedder")
+                        "core.gigaam_cut.asr", "core.rembg_run", "core.embedder",
+                        "core.roto", "core.headtrack",
+                        # распознавание субтитров и второго прохода нарезки (`asr_words`):
+                        # правка окон, голов или загрузки Whisper/CTC — тоже «сервис другой версии»
+                        "core.transcribe", "core.ctc_asr", "core.gigaam_subs",
+                        # выравнивание текста по звуку (`align_full`): правка wav2vec2 — та же версия
+                        "core.falign",
+                        # автозвук (`vad`, `squim`, `sidon`): правка цепочки — тоже «сервис другой версии»,
+                        # иначе уже поднятый сервис отвечал бы старым кодом обработчиков
+                        "core.voice_auto",
+                        # FireRedVAD (`frvad`): правка счёта или разбора весов — тоже «сервис другой версии»
+                        "core.frvad")
 
 
 def _fingerprint_files() -> list[str]:
@@ -438,83 +532,142 @@ def device_free_vram_mib() -> int | None:
     return device.free_vram_mib()
 
 
-def device_nvidia_free_mib() -> int | None:
-    """Свободная видеопамять через `nvidia-smi`, БЕЗ импорта torch (см. `model_cap`)."""
-    free = getattr(device, "nvidia_free_mib", None)
-    return int(free()) if callable(free) else None
+def _free_ram_mib() -> int | None:
+    """Свободная оперативная память, МиБ; None — psutil нет или не ответил (мера неизвестна).
+
+    psutil — не обязательная зависимость сервиса: без него планировщик просто не
+    проверяет оперативную память (видеопамять он проверяет всё равно).
+    """
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        return int(psutil.virtual_memory().available) // (1024 * 1024)
+    except Exception:  # psutil не ответил — память «неизвестна» (None), планировщик тогда RAM не проверяет
+        return None
 
 
-def slot_count(free_mib: int | None = None, device: str | None = None) -> int:
-    """Сколько распознаваний сервис считает разом.
+def _consumer_loaded(consumer: str) -> bool:
+    """Загружены ли веса потребителя: от этого зависит, платит ли вызов разовую цену загрузки.
 
-    На карте — по свободной видеопамяти и цене одного распознавания:
-    `free // (512 + 1024)`, но не меньше 1 и не больше 4. Нижняя граница не
-    прихоть: карта может быть занята чужим RoFormer, и «ноль слотов» означал бы
-    отказ считать вовсе — лучше подождать и посчитать, чем не посчитать никогда.
+    Ключи — те же, что у планировщика (`asr:<голова>`, `ced`, `emo`, `vad`, `squim`,
+    `sidon`, `frvad`, `rembg:<имя>`, `embed`, `rvm`, `rvm_head`, `whisper:<размер>`,
+    `ctc:<модель>`, `gigaam_subs:<голова>`, `falign`). Неизвестный ключ — True: разовой
+    загрузки для него не знаем, и считать её незачем.
+    """
+    if consumer in ("rvm", "rvm_head"):
+        # Модель RVM — один кэш `roto._MODEL` на процесс: его делят оба потребителя.
+        from core import roto
+        return roto._MODEL is not None
+    if consumer.startswith("whisper:"):
+        from core import transcribe
+        return transcribe.model_loaded(consumer[len("whisper:"):])
+    if consumer.startswith("ctc:"):
+        from core import ctc_asr
+        return ctc_asr.model_loaded(consumer[len("ctc:"):])
+    if consumer == "falign":
+        from core import falign
+        return falign._MODEL is not None
+    with _models_lock:
+        # Субтитры GigaAM берут голову из того же кэша `_models`, что и `asr:` (см. `_asr_run`):
+        # загружена голова — значит, вызов дешёвый, и так же, как у `asr:`.
+        if consumer.startswith("gigaam_subs:"):
+            return consumer[len("gigaam_subs:"):] in _models
+        if consumer.startswith("asr:"):
+            return consumer[len("asr:"):] in _models
+        if consumer.startswith("rembg:"):
+            return consumer[len("rembg:"):] in _rembg_sessions
+        if consumer == "ced":
+            return bool(_ced_models)
+        if consumer == "emo":
+            return bool(_emo_models)
+        if consumer == "frvad":
+            return bool(_frvad_models)
+        if consumer == "embed":
+            return bool(_emb_models)
+        # Silero загружен, если есть свободный экземпляр: иначе следующий вызов читает веса заново.
+        if consumer == "vad":
+            return bool(_auto_free["vad"])
+        if consumer in ("squim", "sidon"):
+            return bool(_auto_models[consumer])
+    return True
 
-    На процессоре карты нет вовсе, и мерить нечего: слотов — половина логических
-    ядер (GigaAM на CPU ест одно ядро на распознавание, вторую половину оставляем
-    остальной нарезке), но не больше четырёх.
 
-    `free_mib=None` — мера берётся у железа (`core.device.free_vram_mib`); None
-    оттуда значит «мерить нечего» (CI, мак) и потому потолка нет: 4.
-    `device` — то же число для НАЗВАННОГО устройства: им интерфейс показывает
-    потолок роликов, не поднимая сервис и не зная ничего о его состоянии (см.
-    `model_cap`). None — устройство берётся у этого процесса.
+# Потолок Whisper: один вызов за раз. Это корректность, а не ресурсы: `faster-whisper`
+# (CTranslate2) из нескольких потоков разом на одной модели — путь, который не проверяли.
+# Снимать только после проверки, и тогда вместе с тестом на два параллельных вызова.
+WHISPER_CAP = 1
+
+# Рендер строго один: правило владельца (2026-10-02) — «не надо больше 1 рендора, следи за рам…
+# свап не должен вообще заполняться». Планировщик мог выучить предел 2 по замерам (проба после
+# трёх замеров), и на машине с большей памятью проверка памяти пропустила бы второй рендер:
+# After Effects забирает всю память, что ему дают, дальше подкачка и износ SSD. Это решение
+# владельца, а не цена ресурса, поэтому потолок жёсткий и стоит выше перемычки слотов, как Whisper.
+# Снимать только по слову владельца.
+RENDER_CAPS = {"ae_render": 1, "web_render": 1}
+
+
+def _fixed_cap(consumer: str) -> int | None:
+    """Потолок, который не сдвигают ни перемычка слотов, ни выученный предел профиля; нет — None."""
+    if consumer.startswith("whisper:"):
+        return WHISPER_CAP
+    return RENDER_CAPS.get(consumer)
+
+
+def _consumer_cap(consumer: str) -> int | None:
+    """Перемычка `REELSI_MODEL_SERVICE_SLOTS`: число вызовов разом для всех потребителей; нет — None.
+
+    Фиксированные потолки (`_fixed_cap`: Whisper, рендер) стоят ВЫШЕ перемычки: число слотов
+    их не меняет.
+    """
+    fixed = _fixed_cap(consumer)
+    if fixed is not None:
+        return fixed
+    own = _env_int(ENV_SLOTS)
+    return None if own is None else max(1, own)
+
+
+def _read_profile(dev: str) -> resources.Profile:
+    """Профиль машины для устройства `dev` — без torch и без запуска сервиса.
+
+    Ключ берём для названного устройства: подпись в настройках (`model_cap`) и
+    сервис на одной машине читают один файл и сходятся на одном числе.
+    """
+    prof = resources.Profile(profile_path(), resources.machine_key(dev))
+    prof.load()
+    return prof
+
+
+def _slots_from(dev: str, prof: resources.Profile) -> int:
+    """Сколько распознаваний идёт разом: предел распознавания из профиля, сжатый по процессору.
+
+    Перемычка `ENV_SLOTS` сильнее профиля (замеры и тесты). Профиля или замеров нет — 1:
+    сервис начинает с одного вызова и поднимает предел сам, по замерам. На процессоре
+    вызовы делят те же ядра, поэтому больше половины ядер не даём (как в планировщике).
     """
     own = _env_int(ENV_SLOTS)
     if own is not None:
-        return max(MIN_SLOTS, min(MAX_SLOTS, own))
-    dev = _service_device() if device is None else device
+        return max(1, own)
+    limits = [int(v["limit"]) for name, v in prof.snapshot().items() if name.startswith("asr:")]
+    slots = max(limits, default=1)
     if dev == "cpu":
-        cores = os.cpu_count() or 2
-        return max(MIN_SLOTS, min(MAX_SLOTS, cores // 2))
-    free = device_free_vram_mib() if free_mib is None else free_mib
-    if free is None:
-        return MAX_SLOTS
-    return max(MIN_SLOTS, min(MAX_SLOTS, int(free) // (ASR_VRAM_MIB + VRAM_RESERVE_MIB)))
+        slots = min(slots, max(1, (os.cpu_count() or 2) // 2))
+    return slots
 
 
-def vram_fits(free_mib: int | None = None, need_mib: int = ASR_VRAM_MIB) -> bool:
-    """Хватает ли свободной VRAM на слот с запасом.
+def slot_count(free_mib: int | None = None, device: str | None = None) -> int:
+    """Сколько распознаваний сервис считает разом — по профилю машины, а не по константам.
 
-    `need_mib` — цена модели, которую собираются считать: распознавание и вздохи
-    стоят `ASR_VRAM_MIB`, эмбеддер — свой `embedder.VRAM_MIB` (он крупнее).
-    Мера неизвестна (None) — считаем, что хватает: гадать по незнанию и ждать
-    чужой RoFormer, которого нет, хуже, чем попробовать и получить честный OOM.
-    Мера 0 — «карты нет» по договору `core.device` — тоже пропускаем: на CPU и
-    маке VRAM ни при чём.
+    Предел берётся из профиля `profile_path()` для ключа машины (`resources.machine_key`):
+    максимум `limit` по потребителям `asr:*`. Профиля нет — 1. Перемычка `ENV_SLOTS` — её число.
+
+    `free_mib` больше не участвует в расчёте (предел теперь из профиля машины), параметр
+    оставлен для вызывающих. `device` — устройство, для которого считаем (по умолчанию —
+    устройство этого процесса); его интерфейс называет, не поднимая сервис.
     """
-    if _service_device() == "cpu":
-        return True
-    free = device.free_vram_mib() if free_mib is None else free_mib
-    if free in (None, 0):
-        return True
-    return int(free) >= need_mib + VRAM_RESERVE_MIB
-
-
-def wait_for_vram(emit: Callable[..., Any] = console_emit,
-                  fits: Callable[[], bool] | None = None,
-                  sleep: Callable[[float], None] = time.sleep) -> None:
-    """Ждать, пока на карте освободится место под слот. Не падать — ждать.
-
-    Сервис живёт дольше одного ролика: карту в это время берут вздохи, RoFormer
-    или рендер (они по-прежнему ходят под файловым замком `.gpu`, и сервис их не
-    видит). Отказать в распознавании из-за чужого участка значило бы уронить
-    нарезку на ровном месте — а ждать честно: владелец карту отпустит.
-    """
-    check = fits if fits is not None else vram_fits
-    if check():
-        return
-    took = 0.0
-    warned = False
-    while not check():
-        if not warned and took >= VRAM_WAIT_REPORT_S:
-            warned = True
-            emit("сервис моделей: карта занята, жду свободной видеопамяти "
-                 "({sec}с) — распознавание встанет в очередь", sec=int(took))
-        sleep(VRAM_WAIT_S)
-        took += VRAM_WAIT_S
+    dev = _service_device() if device is None else device
+    return _slots_from(dev, _read_profile(dev))
 
 
 # --------------------------------------------------------------------------- #
@@ -949,12 +1102,28 @@ _models: dict[str, Any] = {}
 # каждом шаге, то есть ровно то, от чего сервис и заведён.
 _ced_models: dict[str, Any] = {}
 _emo_models: dict[str, Any] = {}
+# Сессия FireRedVAD — одна на машину (ключ — коммит весов), отдельным кешем: модель крошечная,
+# но выгрузка голов GigaAM (`_models`) не должна её трогать, а сброс — `unload_models`.
+_frvad_models: dict[str, Any] = {}
 # Эмбеддер базы вставок — ОДНА модель на машину (ключ — имя модели), отдельным кешем:
 # сложи его в `_models`, и переключение «распознавание -> эмбеддинг» выгружало бы веса головы.
 _emb_models: dict[str, Any] = {}
 # Сессии фона по имени модели: одна модель за раз (см. `_publish_model`), выгрузка — по
 # простою сессии (`_Service._rembg_idle_unload`) или `unload_models()`.
 _rembg_sessions: dict[str, Any] = {}
+# Модели автозвука (PESQ, Sidon) — по кешу на вид: `_publish_model` чистит свой словарь, и общий
+# кеш на две модели выгружал бы их друг за другом на каждом шаге. У Sidon в кеше только веса.
+_auto_models: dict[str, dict[str, Any]] = {"squim": {}, "sidon": {}}
+# Silero VAD — ПУЛ экземпляров, не один объект: у jit-модели внутри скрытые состояния RNN
+# (`reset_states`), и два вызова разом на одном объекте роняли процесс (замер 30.10: код 139,
+# `ntdll.dll 0xc0000374`). Экземпляр на время вызова отдаёт только `_auto_instance`, свободные
+# лежат здесь. Своего потолка у пула нет: сколько экземпляров живёт, решает планировщик тем,
+# сколько вызовов пустил разом. Squim в пул не входит: состояния у него нет, один общий объект
+# безопасен (замер 30.10).
+_auto_free: dict[str, list[Any]] = {"vad": []}
+# Поколение пула: `unload_models` его меняет. Экземпляр, выданный до выгрузки, в пул после неё
+# не возвращается — иначе выгрузка «не выгрузила» бы его.
+_auto_epoch = 0
 # Прогоны фона — строго по одному на машину; замок держит и открытие сессии (новая арена
 # при идущем прогоне — то же переполнение). Замер на железе (BiRefNet, две просьбы разом):
 # один прогон берёт ~8.5–9 ГБ арены, потолок 10 ГиБ не держит двух, а слот сервиса (до 4
@@ -998,8 +1167,8 @@ def _loaded_model(head: str, stopped: threading.Event | None = None) -> Any:
     """Модель головы `head`, загруженная ОДИН раз (веса читаются с диска при первом
     распознавании и живут до простоя или `unload()`).
 
-    Загрузка идёт через тот же `gigaam.load_model(..., download_root=...)`, что и
-    раньше: папку весов выбирает единственное место — `core.gigaam_cache.gigaam_dir`.
+    Загрузка идёт через `load_head` (`core.gigaam_cut.asr`): он единственный зовёт
+    `gigaam.load_model` с `download_root`, папку весов выбирает `core.gigaam_cache.gigaam_dir`.
     `stopped` — флаг остановки сервиса: если он выставлен, дочитанные веса в общий
     кэш не попадают (`_publish_model`), но этому запросу модель ещё послужит.
     """
@@ -1012,9 +1181,8 @@ def _loaded_model(head: str, stopped: threading.Event | None = None) -> Any:
             model = _models.get(head)
             if model is not None:
                 return model
-        import gigaam
-        from core.gigaam_cache import gigaam_dir
-        fresh = gigaam.load_model(head, download_root=gigaam_dir())
+        from core.gigaam_cut.asr import load_head
+        fresh = load_head(head)
         # Две головы разом на карту не влезают, а ключ кеша — имя головы: старую
         # выгружаем, иначе при переключении головы память копилась бы.
         _publish_model(_models, head, fresh, stopped)
@@ -1027,13 +1195,89 @@ def unload_models() -> None:
     Чистим ВСЕ кеши, а не только головы GigaAM: `unload()` зовёт шаг рендера, и
     оставленный CED или `emo` держал бы видеопамять, которую просят рендер и AE.
     """
+    global _auto_epoch
     with _models_lock:
         _models.clear()
         _ced_models.clear()
         _emo_models.clear()
+        _frvad_models.clear()
         _emb_models.clear()
         _rembg_sessions.clear()
+        for cache in _auto_models.values():
+            cache.clear()
+        for free in _auto_free.values():
+            free.clear()
+        _auto_epoch += 1
+    # RVM держит свой кэш в `core.roto`: рендеру нужна вся карта, а не только головы GigaAM.
+    from core import roto
+    roto.release()
+    # Whisper и CTC держат кэши в своих модулях (`asr_words`): та же причина — карта целиком.
+    from core import ctc_asr, transcribe
+    transcribe.release_model()
+    ctc_asr.release_model()
+    # Модель выравнивания (wav2vec2, `align_full`) — тоже в карте: рендеру она не нужна.
+    from core import falign
+    falign.release_model()
     _free_torch()
+
+
+def _load_auto_model(kind: str) -> Any:
+    """Прочитать модель автозвука: настоящую или подмену из `ENV_SUBST_AUTO` (тесты)."""
+    subst = _env_str(ENV_SUBST_AUTO)
+    if subst:
+        return _exec_module(subst).load_model(kind)
+    from core import voice_auto
+    return voice_auto.load_model(kind)
+
+
+def _loaded_auto(kind: str, stopped: threading.Event | None = None) -> Any:
+    """Модель автозвука вида `kind` в памяти сервиса: читается один раз (как CED и `emo`)."""
+    cache = _auto_models[kind]
+    with _models_lock:
+        got = cache.get(kind)
+        if got is not None:
+            return got
+    with _models_load_lock:
+        with _models_lock:
+            got = cache.get(kind)
+            if got is not None:
+                return got
+        fresh = _load_auto_model(kind)
+        _publish_model(cache, kind, fresh, stopped)
+    return fresh
+
+
+def _auto_take(kind: str) -> Any:
+    """Свободный экземпляр из пула или None. Вынут из пула — до возврата его никто не получит."""
+    with _models_lock:
+        free = _auto_free[kind]
+        return free.pop() if free else None
+
+
+@contextlib.contextmanager
+def _auto_instance(kind: str, stopped: threading.Event | None = None) -> Iterator[Any]:
+    """Дверь к модели с состоянием (Silero): на весь вызов — свой экземпляр, потом в пул.
+
+    Нет свободного — читаем новый под `_models_load_lock`, как и остальные веса; там же
+    перепроверка, потому что за время ожидания замка свободный мог вернуться в пул. Это
+    чтение и есть загрузка для планировщика (`_consumer_loaded` смотрит на пул).
+    В пул экземпляр возвращается, только если пул не выгружали с его выдачи и сервис не
+    остановлен (как в `_publish_model`), иначе он остался бы в памяти после выгрузки.
+    """
+    with _models_lock:
+        epoch = _auto_epoch
+    model = _auto_take(kind)
+    if model is None:
+        with _models_load_lock:
+            model = _auto_take(kind)
+            if model is None:
+                model = _load_auto_model(kind)
+    try:
+        yield model
+    finally:
+        with _models_lock:
+            if epoch == _auto_epoch and (stopped is None or not stopped.is_set()):
+                _auto_free[kind].append(model)
 
 
 def _loaded_ced(stopped: threading.Event | None = None) -> Any:
@@ -1057,6 +1301,28 @@ def _loaded_ced(stopped: threading.Event | None = None) -> Any:
                 return got
         fresh = breath.load_ced()
         _publish_model(_ced_models, key, fresh, stopped)
+    return fresh
+
+
+def _loaded_frvad(stopped: threading.Event | None = None) -> Any:
+    """Сессия FireRedVAD в памяти сервиса: ключ — коммит весов, читается один раз.
+
+    Сессия на процессоре (карту не занимает). Коммит в ключе нарочно: новые веса — новая
+    версия, и сервис обязан прочитать их, а не отдать вероятности старой моделью.
+    """
+    from core import frvad
+    key = frvad.COMMIT
+    with _models_lock:
+        got = _frvad_models.get(key)
+        if got is not None:
+            return got
+    with _models_load_lock:
+        with _models_lock:                    # за время ожидания могли открыть её же
+            got = _frvad_models.get(key)
+            if got is not None:
+                return got
+        fresh = frvad.load_session()
+        _publish_model(_frvad_models, key, fresh, stopped)
     return fresh
 
 
@@ -1328,8 +1594,130 @@ def transcribe_loaded(head: str, wav_path: str,
     return asr_transcribe(model, wav_path, emit=emit)
 
 
+# Распознавание субтитров и второго прохода нарезки: три движка, три потребителя планировщика.
+# Ключ — `<движок>:<модель>`: цена и предел учатся отдельно для каждой модели (Whisper
+# large-v3 не делит учёт с medium, CTC-модель одного языка — с моделью другого).
+_ASR_KINDS = ("whisper", "gigaam", "ctc")
+_ASR_CONSUMER = {"whisper": "whisper:%s", "gigaam": "gigaam_subs:%s", "ctc": "ctc:%s"}
+# Что из опций клиента доходит до движка. Остальное не пускаем: ключ `model` в опциях
+# перебил бы загруженную модель, а неизвестное имя уронило бы вызов с TypeError.
+_ASR_OPTS = {"whisper": ("lang", "device", "compute_type"), "gigaam": (), "ctc": ("device",)}
+
+
+def _asr_run(kind: str, model: str, wav: str, opts: dict[str, Any],
+             emit: Callable[..., Any], stopped: threading.Event | None = None) -> list[dict[str, Any]]:
+    """Счёт распознавания в процессе сервиса — ТЕМИ ЖЕ функциями, что у локального пути.
+
+    Копии логики здесь нет: окна, пороги, головы и пунктуацию считают `transcribe`,
+    `gigaam_cut` и `ctc_asr` там же, где считали раньше. Сервис лишь решает, сколько
+    таких счётов идёт разом, и держит веса между вызовами.
+    """
+    kept = {k: v for k, v in opts.items() if k in _ASR_OPTS[kind]}
+    if kind == "whisper":
+        from core import transcribe
+        # `release_model` здесь НЕ зовём: модель держит сервис до простоя или выгрузки
+        # (`unload_models`). Выгрузку по ошибке памяти делает сам `transcribe` — это его путь.
+        return transcribe.transcribe(wav, model_size=model, emit=emit, **kept)
+    if kind == "gigaam":
+        from core import gigaam_cut, gigaam_subs
+        # Веса головы — из кэша сервиса (`_loaded_model`), а не грузим на каждый вызов: прежний
+        # `transcribe_words_whole` без `model` читал их заново и выгружал, и сервис платил бы
+        # чтение весов за каждый ролик. Тот же кэш, что у `asr:`, — голова одна на обоих.
+        _install_subst_from_env()          # подмена — перед ЛЮБЫМ чтением весов (как у `_breath`)
+        _text, words = gigaam_cut.transcribe_words_whole(wav, emit=emit, model_name=model,
+                                                         model=_loaded_model(model, stopped))
+        return gigaam_subs.to_contract(words)
+    from core import ctc_asr
+    # release=False: модель остаётся в кэше сервиса; иначе кэш не нужен и каждый вызов
+    # грузил бы веса заново — ровно то, ради чего сервис заведён.
+    return ctc_asr.transcribe(wav, model, device=str(kept.get("device") or "cuda"),
+                              emit=emit, release=False)
+
+
+def _cancelled_reply() -> dict[str, Any]:
+    """Ответ на вызов, снятый «Стопом» своего задания. Клиент отличает его по `cancelled`."""
+    return {"ok": False, "error": "cancelled", "cancelled": True}
+
+
+# Флаг «клиент ушёл» текущего запроса. Ставит `_Service.handle` на время обработки; дверь
+# `_admit` берёт его отсюда и отдаёт планировщику. Контекстная переменная, а не аргумент: обработчики
+# (`_rembg`, `_sidon`, …) получают только payload, и тащить флаг через все сигнатуры незачем.
+_GONE: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "reelsi_client_gone", default=None)
+
+
+def _owner_pid() -> int:
+    """PID сервера-владельца из окружения; 0 — владельца нет (гаснем по простою)."""
+    raw = _env_str(ENV_OWNER)
+    if not raw:
+        return 0
+    try:
+        return int(raw)
+    except ValueError:
+        return 0
+
+
+def _owner_start() -> float | None:
+    """Время старта владельца из окружения; None — метки нет или она испорчена."""
+    raw = _env_str(ENV_OWNER_START)
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _owner_alive(pid: int, started: float | None) -> bool:
+    """Владелец жив: номер жив и, если известна метка старта, это тот же процесс.
+
+    Номер сам по себе после перезагрузки мог достаться другому процессу — тогда сервис
+    жил бы до простоя. Метку сверяем с тем же допуском, что и адрес сервиса. Если время
+    старта живого процесса прочитать не удалось, решаем по PID: сбой чтения не доказывает
+    чужой процесс, а гасить сервис из-за него незачем.
+    """
+    if not _pid_alive(pid):
+        return False
+    if started is None:
+        return True
+    actual = _process_create_time(pid)
+    return actual is None or abs(float(actual) - started) <= PROCESS_START_TOLERANCE_S
+
+
+def _send(conn: Any, reply: Any) -> None:
+    """Ответ клиенту — только если он ещё на связи.
+
+    Запрос, чей клиент ушёл, ответа не ждёт: отправка в закрытое соединение лишь даёт сбой,
+    и в журнале он выглядел бы как ошибка сервиса. Исключение отправки глушит `handle`.
+    """
+    gone = _GONE.get()
+    if gone is not None and gone.is_set():
+        return
+    conn.send(reply)
+
+
+def _watch_client(conn: Any, gone: threading.Event, done: threading.Event) -> None:
+    """Сторож соединения: клиент закрыл сокет — поднять `gone`, пока обработчик ещё работает.
+
+    У соединения на один запрос после приёма запроса клиент ничего не шлёт: если сокет
+    «читается», значит, клиент его закрыл (EOF). Ошибка `poll` до того, как обработчик
+    закончил, — тоже обрыв: клиента по этому сокету уже не достать. Ошибка ПОСЛЕ `done`
+    — это наше же закрытие соединения, сторож просто выходит.
+    """
+    while not done.is_set():
+        try:
+            if conn.poll(0.5):
+                gone.set()
+                return
+        except (OSError, EOFError):
+            if not done.is_set():
+                gone.set()
+            return
+
+
 class _Service:
-    """Слушатель сервиса: соединения, слоты, простой.
+    """Слушатель сервиса: соединения, планировщик вызовов, простой.
 
     Один экземпляр на процесс. Запускается в СВОЁМ потоке (`serve_thread`), и это
     не украшение: ожидание простоя и закрытие слушателя из того же потока, что
@@ -1342,14 +1730,37 @@ class _Service:
         self.port = int(port)
         self.authkey = authkey
         self.idle_s = DEFAULT_IDLE_S if idle_s is None else float(idle_s)
-        # Слоты считаем один раз на старте: карта, занятая на момент запуска
-        # сервиса, — это карта, на которой и предстоит считать.
-        self.slots = slot_count() if slots is None else max(MIN_SLOTS, min(MAX_SLOTS, int(slots)))
+        # `slots` — число вызовов разом для ВСЕХ потребителей (тесты, стенд); не задан —
+        # предел, который планировщик учит по замерам этой машины.
+        self._slots_cap = None if slots is None else max(1, int(slots))
         self.emit = wrap_emit(emit)
-        self._sem = threading.Semaphore(self.slots)
-        self._active = 0
+        # Профиль машины: цены и пределы потребителей. Ключ — устройство и железо, при
+        # смене карты или драйвера профиль учится заново (см. `resources.machine_key`).
+        device_name = _service_device()
+        self._profile_key = resources.machine_key(device_name)
+        self._profile = resources.Profile(profile_path(), self._profile_key)
+        # Замеры больше всей карты отбрасываем при загрузке: профиль на диске переживает
+        # перезапуски, и запись 30.10 (16 680 МБ на карте 16 376) иначе жила бы в нём вечно.
+        self._profile.load(max_mib=device.vram_total_mib())
+        self._sched = resources.Scheduler(
+            self._profile, device=device_name,
+            free_vram=device_free_vram_mib, free_ram=_free_ram_mib,
+            loaded=_consumer_loaded, cap=self._cap_for, on_wait=self._report_wait,
+            evict=self._evict_idle,
+            # Цена вызова — по видеопамяти СВОЕГО процесса (чужая нарезка в неё не попадает).
+            own_vram=lambda: device.own_vram_mib(),
+            total_vram=device.vram_total_mib)
         self._last_used = time.monotonic()
         self._lock = threading.Lock()
+        # Аренды под внешние программы: id → (билет, момент последнего опроса). Под `_lock`.
+        self._leases: dict[str, tuple[resources.Ticket, float]] = {}
+        # Модели LM Studio, которые держали аренды: имя → момент закрытия последней аренды
+        # (0.0, пока ни одна не закрыта). Выгрузка идёт только по этим именам — чужие модели
+        # пользователя сюда не попадают никогда. Под `_lock`.
+        self._lm_resident: dict[str, float] = {}
+        # Аренда → модель LM Studio, если аренду открыли с `meta.model`. Пока запись есть,
+        # модель занята и под выгрузку не попадает. Под `_lock`.
+        self._lease_models: dict[str, str] = {}
         self._listener: Any = None
         self._accept_thread: threading.Thread | None = None
         self._monitor_thread: threading.Thread | None = None
@@ -1365,6 +1776,10 @@ class _Service:
         # стоит в очереди или вырезает: иначе сессия ушла бы из-под вырезки.
         self._rembg_busy = 0
         self._rembg_last = time.monotonic()
+        # PID владельца (сервер интерфейса) из окружения, 0 — владельца нет. По нему сторож
+        # простоя гасит сервис, когда владелец ушёл (см. `_monitor_idle`).
+        self._owner = _owner_pid()
+        self._owner_started = _owner_start()
 
     # --- учёт рабочих потоков --------------------------------------------- #
     def _start_worker(self, target: Callable[..., Any], *args: Any) -> threading.Thread:
@@ -1391,86 +1806,205 @@ class _Service:
 
     # --- обработка одного соединения -------------------------------------- #
     def handle(self, conn: Any) -> None:
-        """Запрос-ответ по одному соединению. Соединение короткое: один запрос."""
+        """Запрос-ответ по одному соединению. Соединение короткое: один запрос.
+
+        Простой отсчитывается от ПОСЛЕДНЕГО запроса (`_last_used` в `finally`), а не от
+        старта: иначе сервис, поднятый и потом проработавший пять минут, гас бы в первую же
+        паузу и заново читал веса. `ping` и будильник `stop()` срока не продлевают: каждый
+        клиент шлёт `ping` перед каждым вызовом, и учёт пингов держал бы сервис вечно.
+        """
+        touch = False                 # учитывать ли соединение в простое (см. `finally`)
+        # Клиент ушёл — поднимает сторож (`_watch_client`); «обработчик кончил» — `done`, по нему сторож выходит.
+        gone = threading.Event()
+        done = threading.Event()
+        watch: threading.Thread | None = None     # сторож соединения, если заведён
+        gone_token = _GONE.set(gone)
         try:
             cmd, payload = conn.recv()
+            touch = cmd not in (WAKE_COMMAND, "ping")
+            if touch:
+                # Метка и при ПРИХОДЕ: запрос, который дольше срока простоя, пока не виден планировщику
+                # (между допуском и выходом), иначе монитор принял бы сервис за простаивающий и погасил
+                # его посреди просьбы. Без этой метки гонка ловилась под нагрузкой.
+                self._touch()
+                # Сторож только у рабочих команд: `ping` и будильник ответа не ждут, и сторож на них
+                # был бы лишним потоком на каждый пинг.
+                watch = threading.Thread(target=_watch_client, args=(conn, gone, done),
+                                         name="client-watch", daemon=True)
+                watch.start()
             if cmd == WAKE_COMMAND:
                 # Будильник `stop()`: отвечать нечего — он и не ждёт ответа.
                 # Ветка отдельная, чтобы будильник не попал в «неизвестную команду»
                 # и не оставил в журнале лишнюю строку на каждом выходе сервиса.
                 return
             if cmd == "ping":
-                conn.send({"ok": True, "slots": self.slots, "busy": self._busy()})
+                _send(conn, {"ok": True, "slots": self._sched.effective_limit(_PING_CONSUMER),
+                             "busy": self._busy()})
             elif cmd == "transcribe":
-                conn.send(self._transcribe(payload))
+                _send(conn, self._transcribe(payload))
+            elif cmd == "asr_words":
+                _send(conn, self._asr_words(payload))
             elif cmd == "breath":
-                conn.send(self._breath(payload))
+                _send(conn, self._breath(payload))
             elif cmd == "emo":
-                conn.send(self._emo(payload))
+                _send(conn, self._emo(payload))
+            elif cmd == "vad":
+                _send(conn, self._vad(payload))
+            elif cmd == "frvad":
+                _send(conn, self._frvad(payload))
+            elif cmd == "squim":
+                _send(conn, self._squim(payload))
+            elif cmd == "sidon":
+                _send(conn, self._sidon(payload))
             elif cmd == "rembg":
-                conn.send(self._rembg(payload))
+                _send(conn, self._rembg(payload))
             elif cmd == "embed_text":
-                conn.send(self._embed_text(payload))
+                _send(conn, self._embed_text(payload))
             elif cmd == "embed_image":
-                conn.send(self._embed_image(payload))
+                _send(conn, self._embed_image(payload))
+            elif cmd == "rvm_mask":
+                _send(conn, self._rvm_mask(payload))
+            elif cmd == "rvm_head":
+                _send(conn, self._rvm_head(payload))
+            elif cmd == "align_full":
+                _send(conn, self._align_full(payload))
+            elif cmd == "lease_open":
+                _send(conn, self._lease_open(payload))
+            elif cmd == "lease_poll":
+                _send(conn, self._lease_poll(payload))
+            elif cmd == "lease_close":
+                _send(conn, self._lease_close(payload))
             elif cmd == "load":
-                conn.send(self._preload(payload))
+                _send(conn, self._preload(payload))
             elif cmd == "stats":
-                conn.send({"ok": True, **_memory_stats()})
+                _send(conn, {"ok": True, **_memory_stats()})
+            elif cmd == "cancel":
+                # Снять все вызовы задания: ждущие уйдут с отказом, бегущие увидят флаг.
+                job = str((payload or {}).get("job") or "")
+                _send(conn, {"ok": True, "n": self._sched.cancel_job(job)})
+            elif cmd == "status":
+                _send(conn, {"ok": True, **self._sched.status()})
+            elif cmd == "profile":
+                _send(conn, {"ok": True, "consumers": self._profile.snapshot(),
+                             "key": self._profile_key})
             elif cmd == "unload":
                 unload_models()
-                conn.send({"ok": True})
+                _send(conn, {"ok": True})
             elif cmd == "shutdown":
                 # Ответ ДО остановки: клиент должен узнать, что просьба принята,
                 # а не гадать по оборванному соединению.
-                conn.send({"ok": True})
+                _send(conn, {"ok": True})
                 self.stop()
             else:
-                conn.send({"ok": False, "error": "неизвестная команда: %r" % (cmd,)})
+                _send(conn, {"ok": False, "error": "неизвестная команда: %r" % (cmd,)})
         except (EOFError, OSError):
             pass              # клиент ушёл (таймаут, «Стоп») — отвечать некому
         except Exception as ex:                      # чужой сбой не должен ронять сервис
             with contextlib.suppress(Exception):
                 conn.send({"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)})
         finally:
+            done.set()                # сторож соединения выходит по сроку одного опроса
+            if watch is not None:
+                # Ждём сторожа ДО закрытия сокета. Закрыть сокет, пока другой поток стоит в `poll`
+                # на нём, на Windows рвёт соединение (RST) вместе с уже отправленным ответом: клиент
+                # получал «connection forcibly closed» вместо ответа, и 18 тестов сервиса падали.
+                watch.join(timeout=2.0)
+            _GONE.reset(gone_token)
+            if touch:
+                self._touch()
             with contextlib.suppress(Exception):
                 conn.close()
 
-    def _busy(self) -> int:
-        """Сколько распознаваний идёт прямо сейчас (для ответа на `ping`)."""
-        with self._lock:
-            return self._active
-
     @contextlib.contextmanager
-    def _slot(self) -> Iterator[None]:
-        """Слот сервиса: не больше `slots` работ разом, счёт `_active` — для `ping`.
+    def _admit(self, consumer: str, payload: Any, *, units: float = 1.0) -> Iterator[resources.Ticket]:
+        """Единая дверь допуска обработчиков: метка задания из запроса и флаг «клиент ушёл».
 
-        Слот берётся ДО проверки VRAM: иначе два запроса разом оба увидели бы
-        свободную память и оба пошли бы считать.
+        Все вызовы моделей идут сюда, а не в `self._sched.admit` напрямую: отключившийся клиент
+        снимается в одном месте (см. `handle`, `_watch_client`). Снятие по уходу клиента пишем
+        в журнал: иначе его не отличить от отказа счёта, а в журнале сервиса это разные события.
         """
-        self._sem.acquire()
-        with self._lock:
-            self._active += 1
+        gone = _GONE.get()
         try:
-            yield
-        finally:
-            with self._lock:
-                self._active -= 1
-            self._sem.release()
+            with self._sched.admit(consumer, job=self._job_of(payload), units=units,
+                                   abort=gone) as ticket:
+                yield ticket
+        except resources.Cancelled:
+            if gone is not None and gone.is_set():
+                self.emit("клиент отключился — снимаю {consumer}", consumer=consumer)
+            raise
+
+    def _touch(self) -> None:
+        """Отметить момент последнего запроса: от него отсчитывается простой (`_idle_expired`)."""
+        with self._lock:
+            self._last_used = time.monotonic()
+
+    def _cap_for(self, consumer: str) -> int | None:
+        """Потолок потребителя: фиксированный (`_fixed_cap`: Whisper, рендер) — всегда; остальным
+        `slots` из конструктора сильнее перемычки `ENV_SLOTS`."""
+        fixed = _fixed_cap(consumer)
+        if fixed is not None:
+            return fixed
+        if self._slots_cap is not None:
+            return self._slots_cap
+        return _consumer_cap(consumer)
+
+    def _report_wait(self, ticket: resources.Ticket, waited: float) -> None:
+        """Долгое ожидание в очереди — строка в журнал сервиса (карта занята, зависшая очередь)."""
+        self.emit("сервис ресурсов: {consumer} ждёт память {sec} с — карта занята",
+                  consumer=ticket.consumer, sec=int(waited))
+
+    def _busy(self) -> int:
+        """Сколько вызовов идёт прямо сейчас (для ответа на `ping`)."""
+        return len(self._sched.status()["running"])
+
+    def _job_of(self, payload: Any) -> str:
+        """Метка задания из запроса: её ставит клиент (`job_scope`), по ней `cancel` снимает вызовы."""
+        return str((payload or {}).get("job") or "")
 
     def _transcribe(self, payload: Any) -> dict[str, Any]:
-        """Распознавание под слотом: не больше `slots` разом, с проверкой VRAM."""
+        """Распознавание через планировщик: допуск по памяти и пределу `asr:<голова>`."""
         head = str((payload or {}).get("head") or "")
         wav = str((payload or {}).get("wav") or "")
         if not head or not wav:
             return {"ok": False, "error": "нужны head и wav"}
-        with self._slot():
-            try:
-                wait_for_vram(emit=self.emit)
+        key = "asr:" + head
+        try:
+            with self._admit(key, payload) as ticket:
+                if not _consumer_loaded(key):
+                    ticket.mark_load()
                 words = transcribe_loaded(head, wav, emit=self.emit, stopped=self._stopped)
-                return {"ok": True, "words": list(words)}
-            except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
-                return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+            return {"ok": True, "words": list(words)}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+
+    def _asr_words(self, payload: Any) -> dict[str, Any]:
+        """Распознавание слов субтитров и второго прохода нарезки — через планировщик.
+
+        Допуск по памяти и предел учит планировщик отдельно для каждой модели (см. `_ASR_CONSUMER`).
+        Whisper идёт по одному (`WHISPER_CAP`), GigaAM грузит веса на каждый вызов (см.
+        `_consumer_loaded`), веса Whisper и CTC держатся в кэше между вызовами.
+        Ошибка счёта уходит ответом `ok: False`, сервис не падает.
+        """
+        pl = payload or {}
+        kind = str(pl.get("kind") or "")
+        model = str(pl.get("model") or "")
+        wav = str(pl.get("wav") or "")
+        opts = pl.get("opts") or {}
+        if kind not in _ASR_KINDS or not model or not wav or not isinstance(opts, dict):
+            return {"ok": False, "error": "нужны wav, kind (whisper|gigaam|ctc), model и opts"}
+        consumer = _ASR_CONSUMER[kind] % model
+        try:
+            with self._admit(consumer, payload) as ticket:
+                if not _consumer_loaded(consumer):
+                    ticket.mark_load()
+                words = _asr_run(kind, model, wav, opts, self.emit, self._stopped)
+            return {"ok": True, "words": list(words)}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
 
     def _breath(self, payload: Any) -> dict[str, Any]:
         """Вздохи: вероятности CED-tiny по границам окон — под слотом, как счёт слов.
@@ -1489,16 +2023,19 @@ class _Service:
         if not wav or not spans:
             return {"ok": False, "error": "нужны wav и spans"}
         _install_subst_from_env()
-        with self._slot():
-            try:
-                wait_for_vram(emit=self.emit)
+        try:
+            with self._admit("ced", payload) as ticket:
+                if not _consumer_loaded("ced"):
+                    ticket.mark_load()
                 from core import breath
                 probs = breath.ced_probs(breath.read_mono(wav),
                                          [(float(a), float(b)) for a, b in spans],
                                          ced=_loaded_ced(self._stopped))
-                return {"ok": True, "probs": [[float(x) for x in row] for row in probs]}
-            except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
-                return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+            return {"ok": True, "probs": [[float(x) for x in row] for row in probs]}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
 
     def _emo(self, payload: Any) -> dict[str, Any]:
         """Эмоция окна звука: вероятности головы `emo` — под слотом, модель в сервисе.
@@ -1511,21 +2048,115 @@ class _Service:
         if window is None or sr <= 0:
             return {"ok": False, "error": "нужны window и sr"}
         _install_subst_from_env()
-        with self._slot():
-            try:
-                wait_for_vram(emit=self.emit)
+        try:
+            with self._admit("emo", payload) as ticket:
+                if not _consumer_loaded("emo"):
+                    ticket.mark_load()
                 from core import emphasis
                 probs = emphasis.emotion_probs(window, _loaded_emo(self._stopped), sr)
-                return {"ok": True, "probs": {str(k): float(v) for k, v in probs.items()}}
-            except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
-                return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+            return {"ok": True, "probs": {str(k): float(v) for k, v in probs.items()}}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+
+    def _vad(self, payload: Any) -> dict[str, Any]:
+        """Детектор речи (Silero) по файлу: отрезки в секундах — через планировщик (модель лёгкая)."""
+        wav = str((payload or {}).get("wav") or "")
+        if not wav:
+            return {"ok": False, "error": "нужен wav"}
+        _install_subst_from_env()
+        try:
+            with self._admit("vad", payload) as ticket:
+                if not _consumer_loaded("vad"):
+                    ticket.mark_load()
+                from core import voice_auto
+                with _auto_instance("vad", self._stopped) as vad:
+                    segs = voice_auto.vad_wav(vad, wav)
+            return {"ok": True, "segments": segs}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+
+    def _frvad(self, payload: Any) -> dict[str, Any]:
+        """Вероятность речи по кадрам 10 мс (FireRedVAD) по файлу — через планировщик.
+
+        Счёт — `core.frvad.frame_probs`, тот же, что у локального пути: сервис лишь держит
+        сессию. Ответ — списком чисел: float32 -> float -> float32 переводится точно.
+        """
+        wav = str((payload or {}).get("wav") or "")
+        if not wav:
+            return {"ok": False, "error": "нужен wav"}
+        _install_subst_from_env()
+        try:
+            with self._admit("frvad", payload) as ticket:
+                if not _consumer_loaded("frvad"):
+                    ticket.mark_load()
+                from core import frvad
+                probs = frvad.frame_probs(_loaded_frvad(self._stopped), wav)
+            return {"ok": True, "p": [float(x) for x in probs]}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+
+    def _squim(self, payload: Any) -> dict[str, Any]:
+        """PESQ по окнам файла (Squim) — через планировщик."""
+        wav = str((payload or {}).get("wav") or "")
+        windows = list((payload or {}).get("windows") or [])
+        if not wav or not windows:
+            return {"ok": False, "error": "нужны wav и windows"}
+        _install_subst_from_env()
+        try:
+            with self._admit("squim", payload) as ticket:
+                if not _consumer_loaded("squim"):
+                    ticket.mark_load()
+                from core import voice_auto
+                pesq = voice_auto.squim_wav(_loaded_auto("squim", self._stopped), wav,
+                                            [[float(a), float(b)] for a, b in windows])
+            return {"ok": True, "pesq": pesq}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+
+    def _sidon(self, payload: Any) -> dict[str, Any]:
+        """Восстановление Sidon файла в `out` (48 кГц): предел и память — у планировщика.
+
+        Снятие «Стоп» между кусками: `before_piece` зовёт `raise_if_cancelled` билета,
+        и снятый вызов бросает `Cancelled` до следующего куска, а не дорабатывает файл.
+        """
+        wav = str((payload or {}).get("wav") or "")
+        out = str((payload or {}).get("out") or "")
+        if not wav or not out:
+            return {"ok": False, "error": "нужны wav и out"}
+        _install_subst_from_env()
+        from core import voice_auto
+        try:
+            with self._admit("sidon", payload) as ticket:
+                if not _consumer_loaded("sidon"):
+                    ticket.mark_load()
+                # VAD — из пула на весь вызов (по нему Sidon режет куски). Веса Sidon общие,
+                # а состояние — у сессии этого вызова: два Sidon разом не делят `_cache`.
+                with _auto_instance("vad", self._stopped) as vad:
+                    sec = voice_auto.sidon_wav(
+                        vad, _loaded_auto("sidon", self._stopped).session(),
+                        wav, out, emit=self.emit,
+                        before_piece=lambda: ticket.raise_if_cancelled())
+            return {"ok": True, "sec": float(sec)}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
 
     def _rembg(self, payload: Any) -> dict[str, Any]:
-        """Снятие фона: сессия модели в сервисе, вырезка — под слотом.
+        """Снятие фона: сессия модели в сервисе, вырезка — через планировщик.
 
-        `wait_for_vram` здесь НЕ зовём нарочно: устройство решено при открытии сессии
-        (видеокарта или процессор, см. `rembg_run.open_session`), а ждать чужой RoFormer
-        ради фона незачем. Счётчик просьб (`_rembg_busy`) растёт с самого входа, ДО слота:
+        Память проверяет планировщик по замеренной цене арены (потребитель `rembg:<имя>`),
+        отдельной проверки здесь нет: устройство решено при открытии сессии (видеокарта
+        или процессор, см. `rembg_run.open_session`). Счётчик просьб (`_rembg_busy`)
+        растёт с самого входа, ДО допуска:
         пока просьба стоит в очереди, выгрузка по простою её сессию не тронет.
         `note` — причина процессора только в ответе на просьбу, которая открыла сессию:
         как в локальном пути, одна строка в журнале на открытие, а не на каждую картинку.
@@ -1540,7 +2171,10 @@ class _Service:
             self._rembg_last = time.monotonic()
         try:
             from core import rembg_run
-            with self._slot():
+            key = "rembg:" + name
+            with self._admit(key, payload) as ticket:
+                if not _consumer_loaded(key):
+                    ticket.mark_load()
                 # Открытие и прогон — под замком прогонов: арена одна на карту (см. `_rembg_run_lock`).
                 with _rembg_run_lock:
                     try:
@@ -1551,6 +2185,8 @@ class _Service:
                         raise
             return {"ok": True, "png": png, "gpu": bool(on_gpu),
                     "note": why if opened else ""}
+        except resources.Cancelled:
+            return _cancelled_reply()
         except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
             return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
         finally:
@@ -1559,10 +2195,10 @@ class _Service:
                 self._rembg_last = time.monotonic()
 
     def _embed_text(self, payload: Any) -> dict[str, Any]:
-        """Векторы текстов эмбеддером — под слотом, с проверкой VRAM по ЦЕНЕ МОДЕЛИ.
+        """Векторы текстов эмбеддером — через планировщик: цена модели замеряется на этой машине.
 
-        Цена — `embedder.VRAM_MIB`, а не `ASR_VRAM_MIB`: эмбеддер крупнее распознавания,
-        и проверка по малой цене пустила бы его на карту, где под него нет места.
+        Эмбеддер крупнее распознавания: его цену планировщик берёт из профиля (замер первого
+        вызова), а не из общей константы, поэтому на карте без места он ждёт, а не лезет.
         `kind` (query/document) проверяет `embedder.encode_texts`: неизвестный — ошибка ответа.
         """
         texts = (payload or {}).get("texts")
@@ -1572,29 +2208,37 @@ class _Service:
         if not texts:
             return {"ok": True, "vecs": []}
         _install_subst_from_env()
-        with self._slot():
-            try:
-                wait_for_vram(emit=self.emit, fits=lambda: vram_fits(need_mib=embedder.VRAM_MIB))
+        try:
+            with self._admit("embed", payload) as ticket:
+                if not _consumer_loaded("embed"):
+                    ticket.mark_load()
                 model = _loaded_embedder(self._stopped)
-                return {"ok": True, "vecs": embedder.encode_texts(model, texts, kind)}
-            except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
-                return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+                vecs = embedder.encode_texts(model, texts, kind)
+            return {"ok": True, "vecs": vecs}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
 
     def _embed_image(self, payload: Any) -> dict[str, Any]:
-        """Векторы картинок эмбеддером (байты JPEG/PNG) — тот же слот и та же цена VRAM, что у текста."""
+        """Векторы картинок эмбеддером (байты JPEG/PNG) — тот же потребитель `embed`, что у текста."""
         images = (payload or {}).get("images")
         if not isinstance(images, list) or not all(isinstance(b, bytes) for b in images):
             return {"ok": False, "error": "нужен список images (байты)"}
         if not images:
             return {"ok": True, "vecs": []}
         _install_subst_from_env()
-        with self._slot():
-            try:
-                wait_for_vram(emit=self.emit, fits=lambda: vram_fits(need_mib=embedder.VRAM_MIB))
+        try:
+            with self._admit("embed", payload) as ticket:
+                if not _consumer_loaded("embed"):
+                    ticket.mark_load()
                 model = _loaded_embedder(self._stopped)
-                return {"ok": True, "vecs": embedder.encode_images(model, images)}
-            except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
-                return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+                vecs = embedder.encode_images(model, images)
+            return {"ok": True, "vecs": vecs}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
 
     def _rembg_idle_unload(self) -> bool:
         """Выгрузить сессию фона, если без просьб она простояла `rembg_run.IDLE_S`. True — выгрузили.
@@ -1629,21 +2273,207 @@ class _Service:
         head = str((payload or {}).get("head") or "")
         ced = bool((payload or {}).get("ced"))
         emo = bool((payload or {}).get("emo"))
-        if not head and not ced and not emo:
-            return {"ok": False, "error": "нужна голова, ced или emo"}
+        frvad_on = bool((payload or {}).get("frvad"))
+        if not head and not ced and not emo and not frvad_on:
+            return {"ok": False, "error": "нужна голова, ced, emo или frvad"}
         _install_subst_from_env()
-        with self._slot():
-            try:
-                wait_for_vram(emit=self.emit)
+        key = "ced" if ced else "emo" if emo else "frvad" if frvad_on else "asr:" + head
+        try:
+            with self._admit(key, payload) as ticket:
+                if not _consumer_loaded(key):
+                    ticket.mark_load()      # прогрев — это и есть загрузка весов
                 if ced:
                     _loaded_ced(self._stopped)
                 elif emo:
                     _loaded_emo(self._stopped)
+                elif frvad_on:
+                    _loaded_frvad(self._stopped)
                 else:
                     _loaded_model(head, self._stopped)
-                return {"ok": True}
-            except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
-                return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+            return {"ok": True}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # ошибка уходит вызывающему в ответе {ok: False, error}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+
+    def _rvm_mask(self, payload: Any) -> dict[str, Any]:
+        """Маска рото одного куска — через планировщик, потребитель `rvm`.
+
+        Цену куска (видеопамять, оперативная память, время) планировщик мерит на этой машине,
+        поэтому сколько кусков идёт разом, решает он, а не клиент. Энкодер пишет во временный
+        файл, итоговая маска появляется только целой (см. `roto.alpha_for_video`).
+        `Cancelled` — свой или `resources` — значит «Стоп» задания: ответ `cancelled`.
+        """
+        from core import roto
+        from core.xml2ae.parse import Cancelled as XmlCancelled
+        pl = payload or {}
+        video = str(pl.get("video") or "")
+        out = str(pl.get("out") or "")
+        n_frames = int(pl.get("n_frames") or 0)
+        if not video or not out or n_frames <= 0:
+            return {"ok": False, "error": "нужны video, out и n_frames"}
+        try:
+            with self._admit("rvm", payload, units=float(n_frames)) as ticket:
+                if roto._MODEL is None:
+                    ticket.mark_load()
+                got = roto.alpha_for_video(
+                    video, out, bottom_pct=float(pl.get("bottom_pct") or 0.0),
+                    device=pl.get("device") or None, seq_chunk=pl.get("seq_chunk") or None,
+                    emit=self.emit, start=float(pl.get("start") or 0.0),
+                    n_frames=n_frames, cancel=ticket.cancelled)
+            if got is None:
+                return {"ok": True, "mask": None}
+            return {"ok": True, "mask": got[0], "f": got[1]}
+        except (resources.Cancelled, XmlCancelled):
+            return _cancelled_reply()
+        except Exception as ex:  # отказ уходит ответом {ok: False}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+
+    def _rvm_head(self, payload: Any) -> dict[str, Any]:
+        """Трек головы по участкам — через планировщик, потребитель `rvm_head`.
+
+        Клиент шлёт по одному слитому участку: рекуррентное состояние RVM обнуляется на каждом
+        участке (см. `headtrack.track`), поэтому склейка участков равна одному проходу.
+        Модель общая с `rvm`, выгрузку по окончании вызова не делаем (`release=False`).
+        """
+        from core import headtrack, roto
+        from core.xml2ae.parse import Cancelled as XmlCancelled
+        pl = payload or {}
+        video = str(pl.get("video") or "")
+        ranges = [(float(a), float(b)) for a, b in (pl.get("ranges") or [])]
+        fps = int(pl.get("fps") or 10)
+        # Головы подкаста (`heads`) — тот же трек, но с макушками в каждом кадре: модель та же,
+        # меняется только то, что берём из маски, поэтому идёт через ту же очередь `rvm_head`.
+        heads = bool(pl.get("heads"))
+        if not video or not ranges:
+            return {"ok": False, "error": "нужны video и ranges"}
+        units = float(sum((b - a) * fps for a, b in ranges))
+        try:
+            with self._admit("rvm_head", payload, units=max(units, 1.0)) as ticket:
+                if roto._MODEL is None:
+                    ticket.mark_load()
+                track = headtrack.track(video, ranges, emit=self.emit, cancel=ticket.cancelled,
+                                        fps=fps, release=False, heads=heads,
+                                        device=pl.get("device") or None)
+            return {"ok": True, "track": track}
+        except (resources.Cancelled, XmlCancelled):
+            return _cancelled_reply()
+        except Exception as ex:  # отказ уходит ответом {ok: False}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+
+    def _align_full(self, payload: Any) -> dict[str, Any]:
+        """Выравнивание полного текста по звуку (wav2vec2) — через планировщик, потребитель `falign`.
+
+        Счёт тот же, что был у локального пути: `gigaam_cut.align_full` грузит модель через
+        `core.falign.get_model`, а та кэширует её в процессе. Значит, веса живут в сервисе
+        между роликами, а не читаются на каждое выравнивание.
+        """
+        pl = payload or {}
+        wav = str(pl.get("wav") or "")
+        text = str(pl.get("text") or "")
+        if not wav or not text:
+            return {"ok": False, "error": "нужны wav и text"}
+        try:
+            with self._admit("falign", payload) as ticket:
+                if not _consumer_loaded("falign"):
+                    ticket.mark_load()
+                from core import gigaam_cut
+                words = gigaam_cut.align_full(wav, text, emit=self.emit)
+            return {"ok": True, "words": list(words)}
+        except resources.Cancelled:
+            return _cancelled_reply()
+        except Exception as ex:  # отказ уходит ответом {ok: False}, сервис не падает
+            return {"ok": False, "error": "%s: %s" % (type(ex).__name__, ex)}
+
+    def _evict_idle(self, consumer: str) -> None:
+        """Выгрузить простаивающие веса моделей, чтобы дать место ждущей голове очереди.
+
+        Зовёт планировщик, и только когда бегущих билетов нет (см. `Scheduler._await`): значит,
+        ни одна модель сейчас не считает и её веса можно убрать. Проверку «среди бегущих нет
+        модели» здесь не повторяем: она требовала бы замка планировщика, а он уже взят вызывающим.
+        """
+        self.emit("выгружаю простаивающие модели под {consumer}", consumer=consumer)
+        unload_models()
+        # Модели LM Studio: только те, что держали аренды этого процесса, и только без открытой
+        # аренды — занятую запросом не трогаем. Импорт ленивый: `llm` сам импортирует этот модуль.
+        from core.aicut import llm
+        with self._lock:
+            busy = set(self._lease_models.values())
+            idle = [m for m in self._lm_resident if m not in busy]
+        for model in idle:
+            self.emit("выгружаю модель LM Studio {model} под {consumer}", model=model, consumer=consumer)
+            llm.unload_model(model)
+            with self._lock:
+                self._lm_resident.pop(model, None)
+
+    # --- аренды ресурсов под внешние программы (After Effects) ------------ #
+    def _lease_open(self, payload: Any) -> dict[str, Any]:
+        """Открыть аренду: ответ сразу, ожидание допуска — в потоке аренды планировщика.
+
+        Разрешены только потребители из `LEASE_CONSUMERS`: остальное — отказ, а не молчаливый
+        допуск (аренда без приоритета и учёта была бы дырой в очереди).
+        """
+        consumer = str((payload or {}).get("consumer") or "")
+        prio = LEASE_CONSUMERS.get(consumer)
+        if prio is None:
+            return {"ok": False, "error": "аренда не выдаётся потребителю %r" % (consumer,)}
+        units = float((payload or {}).get("units") or 1.0)
+        t = self._sched.open(consumer, job=self._job_of(payload), priority=prio, units=units)
+        lease = uuid.uuid4().hex
+        meta = (payload or {}).get("meta")
+        model = str(meta.get("model") or "") if isinstance(meta, dict) else ""
+        with self._lock:
+            self._leases[lease] = (t, time.monotonic())
+            if model:
+                # Запись в `_lease_models` ставим под тем же замком, что и саму аренду: выгрузка
+                # под чужую нужду видит модель занятой с момента выдачи аренды клиенту.
+                self._lease_models[lease] = model
+                self._lm_resident.setdefault(model, 0.0)
+        return {"ok": True, "lease": lease, "state": t.state()}
+
+    def _lease_poll(self, payload: Any) -> dict[str, Any]:
+        """Состояние аренды; заодно это «я жив» — сторож продлевает аренду по опросу."""
+        lease = str((payload or {}).get("lease") or "")
+        with self._lock:
+            entry = self._leases.get(lease)
+            if entry is None:
+                # Неизвестная: закрыта или снята сторожем. Держатель узнает это по состоянию.
+                return {"ok": True, "state": "closed"}
+            self._leases[lease] = (entry[0], time.monotonic())
+        return {"ok": True, "state": entry[0].state()}
+
+    def _lease_close(self, payload: Any) -> dict[str, Any]:
+        """Отпустить аренду. Закрытие идёт ВНЕ замка: планировщик ждёт выхода потока аренды."""
+        lease = str((payload or {}).get("lease") or "")
+        with self._lock:
+            entry = self._leases.pop(lease, None)
+            self._release_lm(lease)
+        if entry is not None:
+            self._sched.close(entry[0])
+        return {"ok": True}
+
+    def _release_lm(self, lease: str) -> None:
+        """Аренда закрыта: если она держала модель LM Studio, запомнить момент закрытия. Под `_lock`."""
+        model = self._lease_models.pop(lease, None)
+        if model is not None:
+            self._lm_resident[model] = time.monotonic()
+
+    def _expire_leases(self) -> None:
+        """Снять аренды, которые не опрашивались дольше LEASE_TIMEOUT_S: держатель умер.
+
+        Без этого мёртвый клиент держал бы очередь вечно, а сервис не уходил бы по простою.
+        """
+        now = time.monotonic()
+        with self._lock:
+            dead = [(lease, t) for lease, (t, seen) in self._leases.items()
+                    if now - seen > LEASE_TIMEOUT_S]
+            for lease, _t in dead:
+                del self._leases[lease]
+                self._release_lm(lease)
+        for _lease, t in dead:
+            self._sched.close(t)
+            self.emit("сервис ресурсов: аренда {consumer} не опрашивалась {sec}с — снимаю",
+                      consumer=t.consumer, sec=LEASE_TIMEOUT_S)
 
     # --- цикл слушателя --------------------------------------------------- #
     def _listener_socket(self) -> Any:
@@ -1805,9 +2635,24 @@ class _Service:
                 listener.close()
 
     def _monitor_idle(self, poll_s: float = 0.2) -> None:
-        """Завершить сервис после простоя (счёт не идёт и срок вышел)."""
+        """Завершить сервис после простоя (счёт не идёт и срок вышел) или вместе с владельцем.
+
+        Владелец — отдельная причина выхода: сервер ушёл, а его запросы никто не заберёт. Без
+        проверки такой сервис жил до простоя (пять минут) и держал видеопамять и очередь (30.10).
+        Владельца нет (нарезка из командной строки) — выход только по простою, как раньше.
+        """
+        owner_checked = time.monotonic()
         while not self._stopped.wait(poll_s):
             self._rembg_idle_unload()
+            self._expire_leases()
+            if self._owner and time.monotonic() - owner_checked >= OWNER_POLL_S:
+                owner_checked = time.monotonic()
+                if not _owner_alive(self._owner, self._owner_started):
+                    self.emit("сервер-владелец {pid} завершился — гашу сервис", pid=self._owner)
+                    # Снимаем всё, что стоит в очереди или считается: владелец их не заберёт.
+                    self._sched.cancel_all()
+                    self.stop()
+                    return
             if self._idle_expired():
                 self.emit("сервис моделей: простой {sec}с — завершаюсь, "
                           "видеопамять свободна", sec=int(self.idle_s))
@@ -1815,10 +2660,19 @@ class _Service:
                 return
 
     def _idle_expired(self) -> bool:
-        """Пора завершаться? Нет — если идёт счёт или не истёк срок простоя."""
+        """Пора завершаться? Нет — если идёт вызов, ждёт очередь или не истёк срок простоя.
+
+        Ждущий в очереди вызов — тоже работа: планировщик держит его минутами, пока карта
+        занята. Считать его «простоем» значило бы выгрузить сервис из-под ждущего клиента.
+        Открытая аренда — тоже работа: AE остался бы без учёта, а следующий вызов увидел бы
+        пустую карту, хотя рендер уже занял её.
+        """
         with self._lock:
-            active, last = self._active, self._last_used
-        return active == 0 and (time.monotonic() - last) >= self.idle_s
+            last = self._last_used
+            leased = bool(self._leases)
+        if leased:
+            return False
+        return self._sched.idle() and (time.monotonic() - last) >= self.idle_s
 
     def stop(self) -> None:
         """Остановить сервис: цикл приёма выйдет, процесс завершится сам.
@@ -1949,7 +2803,7 @@ def _request(cmd: str, data: dict[str, Any], payload: Any = None,
     на гонку старта: слушатель мог ещё не подняться (мы только что прочитали файл
     адреса), а спустя миг он уже принимает. Больше двух попыток при мёртвом порте
     — это уже ожидание того, чего не будет: вызывающий должен быстро узнать
-    «сервиса нет» и уйти на запасной путь.
+    «сервиса нет» и отдать ошибку задачи.
 
     Таймаут один на попытку, а не на весь цикл: иначе мёртвый порт, потративший
     срок на первую попытку, получал бы вторую с уже истёкшим сроком и висел бы
@@ -2034,6 +2888,14 @@ def _spawn() -> subprocess.Popen[Any]:
     # ребёнке мог бы дать другой лок (тогда клиент ждал бы адрес впустую).
     env = child_env()
     env[_hint_env(ENV_STATE)] = _settings_path()
+    # Владелец наследуется через окружение, но передаём явно: сервис, заведённый этим процессом,
+    # обязан гаснуть вместе с тем же владельцем, даже если окружение ребёнка собрано не из os.environ.
+    owner = _owner_pid()
+    if owner:
+        env[_hint_env(ENV_OWNER)] = str(owner)
+        started = _owner_start()
+        if started is not None:
+            env[_hint_env(ENV_OWNER_START)] = repr(started)
     return subprocess.Popen(module_cmd("model_service", "--serve"), env=env,
                             cwd=paths.root(),
                             **kwargs)
@@ -2153,8 +3015,8 @@ def ensure_started(timeout: float = START_TIMEOUT_S, path: str | None = None) ->
        (`_claim_start`) и запускаем процесс, ожидая адрес, записанный ПОСЛЕ его
        старта; не взяли заявку — сервис уже поднимает кто-то другой, ждём его адрес
        (два сервиса на одну карту — это два CUDA-контекста и две копии весов);
-    3. новый сервис адреса не дал (упал на старте) → False, нарезка считает
-       локально.
+    3. новый сервис адреса не дал (упал на старте) → False: вызывающий получает
+       `ServiceUnavailable` и отдаёт ошибку задачи (запасного счёта в процессе нет).
 
     Мёртвый сервис мы НЕ ищем по имени процесса и не убиваем: «файл есть, порт
     молчит» — это оставшийся от аварии файл, а не живой сосед (процессы по имени
@@ -2273,42 +3135,143 @@ def _spawn_and_wait(path: str, deadline: float) -> bool:
     return True
 
 
+@contextlib.contextmanager
+def job_scope(tag: str, emit: Callable[..., Any] | None = None) -> Iterator[None]:
+    """Метка задания на время блока: каждый вызов сервиса из него несёт её в `payload["job"]`.
+
+    По метке `cancel_job` снимает все вызовы задания разом («Стоп»). Метка — контекстная
+    переменная, поэтому параллельные задачи в одном процессе друг друга не видят.
+
+    `emit` — приёмник журнала задания (как `emit(line, **vars)`): в него уходит строка
+    «жду ресурсы», когда вызов задания стоит в очереди сервиса. Без приёмника — молчим.
+    """
+    key = str(tag or "")
+    token = _JOB.set(key)
+    if emit is not None and key:
+        with _SINKS_LOCK:
+            _SINKS[key] = emit
+    try:
+        yield
+    finally:
+        if emit is not None and key:
+            with _SINKS_LOCK:
+                _SINKS.pop(key, None)
+                _WAIT_NOTE_LAST.pop(key, None)
+        _JOB.reset(token)
+
+
+def _job_sink(tag: str) -> Callable[..., Any] | None:
+    """Приёмник журнала задания по метке; None — задание своего приёмника не объявило."""
+    with _SINKS_LOCK:
+        return _SINKS.get(tag)
+
+
+def _wait_watch(tag: str, sink: Callable[..., Any], done: threading.Event) -> None:
+    """Пока вызов задания не закончился (`done`), сообщать в журнал, что он ждёт очереди.
+
+    Зачем. Ожидание в очереди сервиса выглядит в журнале задания как зависание: строк нет,
+    а вызов стоит. Поэтому после `WAIT_NOTE_S` спрашиваем сервис: если у задания есть ЖДУЩИЙ
+    билет — пишем, кто его держит и сколько впереди. Сервис не ответил или билета нет —
+    молчим: строка «жду» не должна обманывать, что очередь есть, когда её нет."""
+    delay = WAIT_NOTE_S
+    while not done.wait(delay):
+        delay = WAIT_NOTE_AGAIN_S
+        try:
+            st = service_status()
+            if not st:
+                continue                       # сервиса нет — молчим
+            queue = list(st.get("waiting") or [])
+            pos = next((i for i, t in enumerate(queue) if str(t.get("job") or "") == tag), None)
+            if pos is None:
+                continue                       # билет уже допущен или не ждёт — не врём
+            # Проверка и запись момента — под одним замком: сторожа одной метки идут параллельно.
+            now = time.monotonic()
+            with _SINKS_LOCK:
+                last = _WAIT_NOTE_LAST.get(tag)
+                if last is not None and now - last < WAIT_NOTE_AGAIN_S:
+                    continue
+                _WAIT_NOTE_LAST[tag] = now
+            sink("жду ресурсы: {consumer} в очереди сервиса (впереди {n})",
+                 consumer=str(queue[pos].get("consumer") or ""), n=pos)
+        except Exception:  # noqa: BLE001 — строка ожидания необязательна: сбой не должен ронять вызов
+            log.debug("строка ожидания ресурсов не записана", exc_info=True)
+
+
+def current_job() -> str:
+    """Метка задания, действующая в этом месте кода ('' — без метки)."""
+    return _JOB.get()
+
+
 def call(cmd: str, payload: Any = None, timeout: float = TRANSCRIBE_TIMEOUT_S,
          ensure: bool = True, deadline: float | None = None,
-         raise_on_error: bool = True) -> dict[str, Any]:
+         raise_on_error: bool = True, watch: bool = False) -> dict[str, Any]:
     """Выполнить команду сервиса. `ServiceUnavailable` — если его нет или он отказал.
 
     Перед запросом — `ping`: он дешёвый и отличает живой сервис от мёртвого файла
-    адреса. Без него клиент уходил бы на запасной путь только по таймауту счёта
-    (до 900 с) — то есть «Стоп» и упавший сервис подвешивали нарезку.
+    адреса. Без него клиент ждал бы таймаута счёта (до 900 с) — то есть «Стоп» и упавший
+    сервис подвешивали бы нарезку.
 
     `raise_on_error=False`: сервис жив и ответил `ok: False` — ответ отдаётся вызывающему,
-    он решает, что это значит. Отказ счёта — ошибка, а не «сервиса нет»: запасной путь тут вреден.
+    он решает, что это значит. Отказ счёта — ответ сервиса, а не его отсутствие: считать
+    такой вызов в процессе клиента нельзя (тот же сбой повторился бы и занял видеопамять).
+
+    Метка задания (`job_scope`) ставится в копию `payload`, если в нём её нет: чужой словарь
+    не трогаем. Просьбы без словаря (`stats`, `status`) метки не получают.
+
+    `watch` (и долгий срок, `timeout >= RVM_TIMEOUT_S`) — пока вызов идёт, следить за его
+    ожиданием в очереди и писать строку в приёмник задания (см. `_wait_watch`). Без приёмника
+    или без метки следить не за чем — не следим.
     """
+    if isinstance(payload, dict) and "job" not in payload and current_job():
+        payload = {**payload, "job": current_job()}
     path = _settings_path()
     data = read_settings(path)
     if not _settings_alive(data, timeout=PING_TIMEOUT_S):
         if not ensure or (deadline is not None and time.monotonic() > deadline):
             raise ServiceUnavailable("сервис моделей не запущен")
+        # Срок живости — START_TIMEOUT_S от начала этого шага, а не один ping. Только что
+        # поднятый сервис под шестью клиентами 30.10 пропустил единственный ping в 3 с и отказал
+        # клипу, хотя был жив: клипы сняли свои билеты, рендер остался без трека головы.
+        # Тот же цикл — и когда первый ping упал у уже живого сервиса: ensure_started
+        # подключится к нему и вернёт True.
+        started_at = time.monotonic()
         if not ensure_started(path=path):
             raise ServiceUnavailable("сервис моделей не стартовал")
         data = read_settings(path)
-        if not _settings_alive(data, timeout=PING_TIMEOUT_S):
-            raise ServiceUnavailable("сервис моделей не отвечает после старта")
-    resp = _request(cmd, data or {}, payload, timeout=timeout)
+        while not _settings_alive(data, timeout=PING_TIMEOUT_S):
+            if time.monotonic() - started_at >= START_TIMEOUT_S:
+                raise ServiceUnavailable("сервис моделей не отвечает после старта")
+            time.sleep(0.15)
+            data = read_settings(path)
+    tag = str(payload.get("job") or "") if isinstance(payload, dict) else ""
+    sink = _job_sink(tag) if tag and (watch or timeout >= RVM_TIMEOUT_S) else None
+    done = threading.Event()
+    if sink is not None:
+        threading.Thread(target=_wait_watch, args=(tag, sink, done),
+                         name="svc-wait", daemon=True).start()
+    try:
+        resp = _request(cmd, data or {}, payload, timeout=timeout)
+    finally:
+        done.set()
+    if resp.get("cancelled"):
+        # Снят «Стопом» своего задания: сервис жив и ответил, отказа счёта нет. Это не
+        # «сервиса нет», поэтому и `raise_on_error` здесь ни при чём: вызывающий обязан
+        # остановиться, а не считать модель в своём процессе (см. `_cancelled_reply`).
+        from core.xml2ae.parse import Cancelled
+        raise Cancelled()
     if not resp.get("ok") and raise_on_error:
         raise ServiceUnavailable(str(resp.get("error") or "сервис моделей отказал"))
     return resp
 
 
 def transcribe(wav_path: str, head: str) -> list[dict[str, Any]] | None:
-    """Слова из сервиса: `list` — посчитано, None — сервиса нет (запасной путь).
+    """Слова из сервиса: `list` — посчитано, None — сервиса нет.
 
     Форма ответа — ровно `[{w,start,end}]`, как у локального распознавания:
     нарезка не должна знать, откуда пришли слова.
 
-    `None` вместо исключения нарочно: вызывающий (ролик нарезки) обязан уметь
-    посчитать сам, и разбирать, почему именно сервиса не оказалось, ему не нужно.
+    `None` вместо исключения нарочно: вызывающий (ролик нарезки) сам превращает отсутствие
+    сервиса в ошибку задачи, и разбирать, почему именно сервиса не оказалось, ему не нужно.
     """
     try:
         resp = call("transcribe", {"wav": wav_path, "head": head})
@@ -2316,6 +3279,205 @@ def transcribe(wav_path: str, head: str) -> list[dict[str, Any]] | None:
         return None
     words = resp.get("words")
     return list(words) if isinstance(words, list) else None
+
+
+def asr_words(wav: str, kind: str, model: str,
+              opts: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Слова распознавания из сервиса: `kind` — `whisper` | `gigaam` | `ctc`.
+
+    `model` — размер Whisper, голова GigaAM или id CTC-модели. Форма ответа — ровно как у
+    локального счёта (`[{w,start,end}]`), поэтому вызывающий не знает, где считали.
+
+    `ServiceUnavailable` — сервиса нет или он не ответил: вызывающий отдаёт ошибку задачи.
+    `Cancelled` — «Стоп» задания: считать у себя нельзя (см. `call`). Отказ счёта — это
+    `RuntimeError`, а не повод считать в своём процессе: тот же сбой повторился бы и занял
+    видеопамять второй раз.
+    """
+    resp = call("asr_words", {"wav": os.path.abspath(wav), "kind": kind, "model": model,
+                              "opts": dict(opts or {})},
+                timeout=RVM_TIMEOUT_S, raise_on_error=False)
+    if not resp.get("ok"):
+        raise RuntimeError(str(resp.get("error") or "сервис распознавания отказал"))
+    words = resp.get("words")
+    if not isinstance(words, list):
+        raise RuntimeError("сервис распознавания не отдал слова")
+    return words
+
+
+# Срок одного куска рото и трека головы. Ожидание в очереди сервиса входит в срок: сервис
+# сам решает, сколько кусков считать разом, и ждущий кусок может простоять долго. «Стоп»
+# снимает вызов раньше — через `cancel_job`, а не истечением срока.
+RVM_TIMEOUT_S = 6 * 3600
+
+
+def rvm_mask(video: str, out: str, start: float, n_frames: int, bottom_pct: float,
+             device: str | None, job: str, seq_chunk: int | None = None) -> tuple[str, float] | None:
+    """Маска одного куска рото: `(путь, f)`; None — маска пустая.
+
+    `job` передаётся ЯВНО, а не берётся из контекста: куски уходят из рабочих потоков пула,
+    а метка задания (`job_scope`) — контекстная переменная и в новый поток не переходит.
+    `ServiceUnavailable` — сервиса нет (кусок считает вызывающий); `Cancelled` — снят «Стопом».
+    """
+    resp = call("rvm_mask", {"video": os.path.abspath(video), "out": os.path.abspath(out),
+                             "start": float(start), "n_frames": int(n_frames),
+                             "bottom_pct": float(bottom_pct), "device": device or None,
+                             "seq_chunk": seq_chunk, "job": job},
+                timeout=RVM_TIMEOUT_S, raise_on_error=False)
+    if not resp.get("ok"):
+        raise RuntimeError(str(resp.get("error") or "сервис RVM отказал"))
+    mask = resp.get("mask")
+    if mask is None:
+        return None
+    return str(mask), float(resp.get("f") or 0.0)
+
+
+def rvm_head(video: str, ranges: Sequence[Sequence[float]], fps: int, device: str | None,
+             job: str, heads: bool = False) -> dict[str, Any]:
+    """Трек головы по участкам `ranges` — тот же словарь, что у `headtrack.track`.
+
+    `heads=True` — с макушками в каждом кадре (головы подкаста), как у `headtrack.track(heads=True)`.
+    Ошибки те же, что у `rvm_mask`: `ServiceUnavailable` и `Cancelled` пробрасываются.
+    """
+    resp = call("rvm_head", {"video": os.path.abspath(video),
+                             "ranges": [[float(a), float(b)] for a, b in ranges],
+                             "fps": int(fps), "device": device or None, "job": job,
+                             "heads": bool(heads)},
+                timeout=RVM_TIMEOUT_S, raise_on_error=False)
+    if not resp.get("ok"):
+        raise RuntimeError(str(resp.get("error") or "сервис RVM отказал"))
+    track = resp.get("track")
+    if not isinstance(track, dict):
+        raise ServiceUnavailable("сервис моделей не отдал трек головы")
+    return track
+
+
+def align_full(wav: str, text: str) -> list[dict[str, Any]]:
+    """Пословные тайминги полного текста по звуку — считает сервис (`gigaam_cut.align_full`).
+
+    Форма ответа — та же, что у локального выравнивания: `[{w,start,end}]`.
+    `ServiceUnavailable` — сервиса нет: выравнивает вызывающий в своём процессе.
+    """
+    resp = call("align_full", {"wav": os.path.abspath(wav), "text": text},
+                timeout=RVM_TIMEOUT_S, raise_on_error=False)
+    if not resp.get("ok"):
+        raise RuntimeError(str(resp.get("error") or "сервис выравнивания отказал"))
+    words = resp.get("words")
+    if not isinstance(words, list):
+        raise RuntimeError("сервис выравнивания не отдал слова")
+    return words
+
+
+class Lease:
+    """Аренда ресурсов под внешнюю программу (After Effects): `with Lease("ae_render", job=...)`.
+
+    ЗАЧЕМ. Программа вне сервиса, но её запуск сервис обязан учитывать: пока аренда открыта,
+    его фоновый замер видит расход памяти AE, а очередь держит приоритет рендера. Нет сервиса —
+    аренда «выдана сразу» (`offline`): задание работает, как работало до сервиса.
+
+    Состояния: `waiting` (ждёт допуска), `granted` (выдана), `cancelled` (снята «Стопом» задания
+    или сторожем), `closed` (отпущена). Пока аренда открыта, её опрашивает поток `_keep_alive`
+    раз в LEASE_KEEPALIVE_S — иначе сторож сервиса снимет её через LEASE_TIMEOUT_S.
+    """
+
+    def __init__(self, consumer: str, job: str = "", units: float = 1.0,
+                 meta: dict[str, Any] | None = None, required: bool = False) -> None:
+        self.consumer = consumer
+        self.job = job or current_job()        # по метке задания «Стоп» снимает аренду
+        self.units = float(units)
+        # `required` — программа без сервиса не запускается вовсе (whisper.cpp, Omni): без сервиса
+        # она шла бы без учёта и без защиты карты. Остальные аренды (AE, рендер) работают без
+        # сервиса намеренно и `required` не ставят.
+        self.required = bool(required)
+        # Сведения для сервиса: у LM Studio — `model`, чтобы сервис знал, какую модель можно
+        # выгрузить, когда понадобилась видеопамять (см. `_Service._evict_idle`).
+        self.meta: dict[str, Any] = dict(meta or {})
+        self.lease_id = ""
+        self.state = "waiting"
+        self.offline = False
+        self._stop = threading.Event()
+
+    def open(self) -> Lease:
+        """Открыть аренду; сервис поднимется, если его нет. Нет сервиса — выдана сразу."""
+        try:
+            resp = call("lease_open", {"consumer": self.consumer, "job": self.job,
+                                       "units": self.units, "meta": self.meta},
+                        timeout=LEASE_CALL_TIMEOUT_S)
+        except ServiceUnavailable as ex:
+            if self.required:
+                # Программа без сервиса не стартует: иначе она заняла бы карту мимо учёта.
+                raise ReelsiError(umsg("lease_no_service",
+                                       "сервис моделей не запустился — {what} не запущен",
+                                       what=self.consumer)) from ex
+            log.warning("аренда %s: сервиса нет — работаю без неё (%s)", self.consumer, ex)
+            self.offline = True
+            self.state = "granted"
+            return self
+        self.lease_id = str(resp.get("lease") or "")
+        self.state = str(resp.get("state") or "waiting")
+        threading.Thread(target=self._keep_alive, name="lease-keepalive", daemon=True).start()
+        return self
+
+    def poll(self) -> str:
+        """Опросить аренду (заодно это «я жив») и вернуть её состояние. Без сервиса — `granted`."""
+        if self.offline:
+            return "granted"
+        if not self.lease_id:
+            return self.state
+        try:
+            resp = call("lease_poll", {"lease": self.lease_id}, ensure=False,
+                        timeout=LEASE_CALL_TIMEOUT_S)
+        except ServiceUnavailable as ex:
+            # Сервис пропал вместе с арендой: дальше работаем без неё, как без сервиса.
+            log.warning("аренда %s: сервис пропал — работаю без неё (%s)", self.consumer, ex)
+            self.offline = True
+            self.state = "granted"
+            return self.state
+        self.state = str(resp.get("state") or "closed")
+        return self.state
+
+    def wait(self, cancel: Callable[[], bool] | None = None, every: float = 1.0) -> bool:
+        """Ждать выдачи. True — выдана; False — снята, отпущена или «Стоп» (тогда вызывающий закроет).
+
+        Аренду при «Стопе» здесь не закрываем: решает вызывающий, он же знает, что ещё отменить.
+        """
+        while True:
+            if cancel is not None and cancel():
+                return False
+            st = self.poll()
+            if st == "granted":
+                return True
+            if st in ("cancelled", "closed"):
+                return False
+            time.sleep(every)
+
+    def close(self) -> None:
+        """Отпустить аренду. Ошибки сети глушатся: отпустить уже пропавшее — не отказ."""
+        self._stop.set()
+        lease, self.lease_id = self.lease_id, ""
+        self.state = "closed"
+        if not lease or self.offline:
+            return
+        try:
+            call("lease_close", {"lease": lease}, ensure=False, timeout=CONTROL_TIMEOUT_S)
+        except (ServiceUnavailable, OSError) as ex:
+            log.warning("аренда %s: не отпустилась (%s)", self.consumer, ex)
+
+    def _keep_alive(self) -> None:
+        """Опрашивать аренду, пока она открыта и не снята: иначе сторож сервиса её снимет."""
+        while not self._stop.wait(LEASE_KEEPALIVE_S):
+            if self.poll() in ("cancelled", "closed"):
+                return                          # снята на сервисе — опрашивать больше нечего
+
+    def __enter__(self) -> Lease:
+        self.open()
+        if not self.wait():
+            self.close()
+            from core.xml2ae.parse import Cancelled     # как у `call`: снятое — не отказ счёта
+            raise Cancelled()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 def unload() -> bool:
@@ -2335,7 +3497,7 @@ def breath_probs(wav_path: str, spans: Sequence[tuple[float, float]]) -> Any:
     """Вероятности CED по границам окон (`wav_path`) — массив, считает сервис.
 
     `ServiceUnavailable` — сервиса нет или он отказал: вызывающему (детектору
-    вздохов) это сигнал считать в своём процессе и взять файловый замок `.gpu`.
+    вздохов) это ошибка задачи: веса CED в своём процессе не читаются, запасного счёта нет.
     Форма ответа — та же матрица `(len(spans), num_labels)`, что у локального
     счёта: нарезка не должна знать, откуда пришли числа.
     """
@@ -2360,6 +3522,74 @@ def emotion_probs(window: Any, sr: int) -> dict[str, float]:
     if not isinstance(probs, dict):
         raise ServiceUnavailable("сервис моделей не отдал вероятности эмоций")
     return {str(k): float(v) for k, v in probs.items()}
+
+
+SIDON_TIMEOUT_S = 4 * 3600.0    # счёт целого клипа может идти долго; у счёта есть потолок
+
+
+def _auto_call(cmd: str, payload: dict[str, Any], timeout: float, what: str) -> dict[str, Any]:
+    """Просьба автозвука сервису — по образцу `remove_bg`.
+
+    Сервис не поднят, не ответил или оборвал соединение — `ServiceUnavailable` (вызывающий
+    считает сам). Сервис ЖИВ и ответил `{ok: False}` — `ReelsiError`: локальный запасной путь
+    здесь открыл бы вторую копию модели (Sidon — ~1 ГБ весов) рядом с занятой картой.
+    Пути уходят абсолютными: сервис живёт в своей рабочей папке, относительный путь у него
+    указывал бы в никуда.
+    """
+    resp = call(cmd, payload, timeout=timeout, raise_on_error=False)
+    if not resp.get("ok"):
+        err = str(resp.get("error") or "сервис моделей отказал")
+        raise ReelsiError(umsg("voice_auto_failed", "автозвук: {what} не посчитан — {err}",
+                               what=what, err=err))
+    return resp
+
+
+def vad_segments(wav_path: str) -> list[tuple[float, float]]:
+    """Отрезки речи файла (секунды), считает сервис.
+
+    `ServiceUnavailable` — сервиса нет; `ReelsiError` — сервис ответил отказом.
+    """
+    resp = _auto_call("vad", {"wav": os.path.abspath(wav_path)}, TRANSCRIBE_TIMEOUT_S, "детектор речи")
+    segs = resp.get("segments")
+    if not isinstance(segs, list):
+        raise ServiceUnavailable("сервис моделей не отдал отрезки речи")
+    return [(float(a), float(b)) for a, b in segs]
+
+
+def frvad_probs(wav_path: str) -> Any:
+    """Вероятность речи по кадрам 10 мс (FireRedVAD, со сдвигом), считает сервис. Ошибки — как у `vad_segments`.
+
+    Массив float32 длиной `len(звук) // 160`: счёт тот же, что `core.frvad.frame_probs`
+    локально, и числа сходятся побайтно (тест `test_frvad_через_сервис_равен_локальному`).
+    """
+    # Свой код ошибки, а не общий автозвуковый: FireRedVAD к автозвуку не относится.
+    resp = call("frvad", {"wav": os.path.abspath(wav_path)}, timeout=TRANSCRIBE_TIMEOUT_S, raise_on_error=False)
+    if not resp.get("ok"):
+        err = str(resp.get("error") or "сервис моделей отказал")
+        raise ReelsiError(umsg("frvad_failed", "детектор речи FireRedVAD не посчитан — {err}", err=err))
+    probs = resp.get("p")
+    if not isinstance(probs, list):
+        raise ServiceUnavailable("сервис моделей не отдал вероятности речи (FireRedVAD)")
+    import numpy as np
+    return np.asarray(probs, dtype="float32")
+
+
+def squim_pesq(wav_path: str, windows: Sequence[Sequence[float]]) -> list[float]:
+    """PESQ по окнам файла, считает сервис. Ошибки — как у `vad_segments`."""
+    resp = _auto_call("squim", {"wav": os.path.abspath(wav_path),
+                                "windows": [[float(a), float(b)] for a, b in windows]},
+                      TRANSCRIBE_TIMEOUT_S, "PESQ")
+    pesq = resp.get("pesq")
+    if not isinstance(pesq, list):
+        raise ServiceUnavailable("сервис моделей не отдал PESQ")
+    return [float(x) for x in pesq]
+
+
+def sidon_restore(wav_path: str, out_path: str) -> float:
+    """Восстановить речь файла Sidon в `out_path` (48 кГц); секунды. Ошибки — как у `vad_segments`."""
+    resp = _auto_call("sidon", {"wav": os.path.abspath(wav_path), "out": os.path.abspath(out_path)},
+                      SIDON_TIMEOUT_S, "Sidon")
+    return float(resp.get("sec") or 0.0)
 
 
 def remove_bg(img: bytes, model: str) -> dict[str, Any]:
@@ -2410,33 +3640,32 @@ def embed_images(images: Sequence[bytes]) -> list[list[float]]:
     return [[float(x) for x in row] for row in vecs]
 
 
-def preload_breath() -> bool:
-    """Прочитать веса CED в сервисе заранее. False — сервиса нет (считаем локально).
+def preload_breath() -> None:
+    """Прочитать веса CED в сервисе заранее. Сервиса нет или он не прочитал веса — `ServiceUnavailable`.
 
-    Прогрев и проверка готовности — одно и то же действие: если сервис жив и веса
-    CED у него в памяти, детектор вздохов ролика не будет ждать чтения весов и не
-    возьмёт файловый замок. Отказ (нет весов, нет transformers) — тот же False:
-    нарезка уходит на прежний путь, под `.gpu`, и говорит причину в журнал.
+    Прогрев и проверка готовности — одно и то же действие: если сервис жив и веса CED у него в
+    памяти, детектор вздохов ролика не будет ждать чтения весов. Причину отказа (нет весов, нет
+    transformers) отдаём наверх: запасного пути нет (30.10) — нарезка падает понятной ошибкой,
+    а CED в своём процессе под `.gpu` не считает.
     """
-    try:
-        call("load", {"ced": True})
-    except ServiceUnavailable:
-        return False
-    return True
+    call("load", {"ced": True})
 
 
-def preload_emo() -> bool:
-    """Прочитать голову `emo` в сервисе заранее. False — сервиса нет (считаем здесь).
+def preload_emo() -> None:
+    """Прочитать голову `emo` в сервисе заранее. Сервиса нет или он не прочитал веса — `ServiceUnavailable`.
 
-    Одна дверь у расчёта силы жёлтых: модель эмоций держит сервис, и повторный
-    расчёт не платит за чтение весов и `import torch` (раньше `load_emo_model` шёл
-    на каждый расчёт и `release_emo` — сразу после).
+    Одна дверь у расчёта силы жёлтых: модель эмоций держит сервис, и повторный расчёт не платит
+    за чтение весов и `import torch`. Запасного пути нет (30.10): причину отказа отдаём наверх.
     """
-    try:
-        call("load", {"emo": True})
-    except ServiceUnavailable:
-        return False
-    return True
+    call("load", {"emo": True})
+
+
+def preload_frvad() -> None:
+    """Прочитать сессию FireRedVAD в сервисе заранее (веса — из кеша, при нужде скачиваются).
+
+    Сервиса нет или он не открыл сессию — `ServiceUnavailable`/`ReelsiError`: причину отдаём наверх.
+    """
+    call("load", {"frvad": True})
 
 
 def preload(head: str) -> bool:
@@ -2487,6 +3716,42 @@ def shutdown() -> bool:
     return True
 
 
+def cancel_job(job: str) -> int | None:
+    """Снять все вызовы задания `job`: ждущие уйдут с отказом, бегущие увидят флаг. Число или None.
+
+    `ensure=False`: нажатие «Стоп» не должно поднимать сервис ради пустого списка. None —
+    сервиса нет (отменять нечего).
+    """
+    try:
+        resp = call("cancel", {"job": str(job)}, ensure=False, timeout=CONTROL_TIMEOUT_S)
+    except ServiceUnavailable:
+        return None
+    n = resp.get("n")
+    return int(n) if isinstance(n, int) else 0
+
+
+def service_status() -> dict[str, Any] | None:
+    """Бегущие и ждущие вызовы сервиса (`running`, `waiting`); None — сервиса нет.
+
+    Для журнала и диагностики: по нему видно, какое задание держит карту.
+    """
+    try:
+        resp = call("status", ensure=False, timeout=CONTROL_TIMEOUT_S)
+    except ServiceUnavailable:
+        return None
+    return {"running": list(resp.get("running") or []),
+            "waiting": list(resp.get("waiting") or [])}
+
+
+def profile_snapshot() -> dict[str, Any] | None:
+    """Профиль машины: цены и пределы потребителей и ключ машины; None — сервиса нет."""
+    try:
+        resp = call("profile", ensure=False)
+    except ServiceUnavailable:
+        return None
+    return {"consumers": dict(resp.get("consumers") or {}), "key": str(resp.get("key") or "")}
+
+
 def service_alive() -> bool:
     """Живой ли сервис (для диагностики и тестов)."""
     return _settings_alive(read_settings(_settings_path()))
@@ -2512,7 +3777,8 @@ def model_cap() -> dict[str, Any]:
         `pick_device` (cuda -> mps -> cpu), но без torch: карту видно `nvidia-smi`.
         До этого здесь стоял безусловный `cpu`, и на машине с видеокартой подпись
         обещала процессор, тогда как сервис считал на карте;
-      - видеопамять для слотов берётся у `nvidia-smi` (`device_nvidia_free_mib`).
+      - слоты и потребители — из профиля машины (`_read_profile`): файл без torch и без
+        сервиса, тем же ключом, что у сервиса.
     """
     chosen = _device_override() or model_device_cfg()
     if chosen != device.DEVICE_AUTO:
@@ -2532,12 +3798,10 @@ def model_cap() -> dict[str, Any]:
             log.warning("устройство для подписи статуса не определено (%s), показываю cpu", type(e).__name__)
             dev = "cpu"
     auto = chosen == device.DEVICE_AUTO
-    if dev == "cpu":
-        return {"device": dev, "slots": slot_count(device=dev),
-                "auto": auto, "setting": chosen}
-    free = device_nvidia_free_mib()
-    return {"device": dev, "slots": slot_count(free_mib=free, device=dev),
-            "auto": auto, "setting": chosen}
+    # Слоты и потребители — из профиля машины: файл читается без torch и без сервиса.
+    prof = _read_profile(dev)
+    return {"device": dev, "slots": _slots_from(dev, prof),
+            "auto": auto, "setting": chosen, "consumers": prof.snapshot()}
 
 
 def engine_head(engine: str) -> str:
@@ -2618,7 +3882,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--idle", type=float, default=None,
                         help="простой до завершения, с (по умолчанию %(default)s)")
     parser.add_argument("--slots", type=int, default=None,
-                        help="сколько распознаваний разом (по умолчанию — по VRAM)")
+                        help="потолок одновременных вызовов (по умолчанию — предел из профиля машины)")
     args = parser.parse_args(list(sys.argv[1:]) if argv is None else list(argv))
     if args.stop:
         _cli_out("остановлен" if shutdown() else "сервиса не было")
@@ -2664,7 +3928,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                            # сервис отвечал бы старым кодом, а выбранный «процессор» не
                            # применялся бы до конца простоя.
                            "build": _code_fingerprint(),
-                           "device": _service_device()})
+                           "device": _service_device(),
+                           # Владелец — по нему клиенты и сторож видят, чей это сервис; 0 — владельца нет.
+                           "owner": _owner_pid()})
     try:
         # Слушатель уже открыт (`open_listener` выше), и сторож простоя заводится
         # ВМЕСТЕ с циклом приёма (`run_threads`). Без сторожа процесс не выходил по

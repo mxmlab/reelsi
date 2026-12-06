@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+﻿# SPDX-License-Identifier: AGPL-3.0-or-later
 # Reelsi - Windows installation.
 #
 #   powershell -ExecutionPolicy Bypass -File reelsi\install.ps1
@@ -121,7 +121,7 @@ if ($cuda) {
 }
 
 Step "Installing dependencies"
-& $py -m pip install -r (Join-Path $here "requirements.txt")
+& $py -m pip install -r (Join-Path $here "requirements.txt") -c (Join-Path $here "constraints.txt")
 
 if (-not $NoOptional) {
     Step "Optional dependencies (skip with -NoOptional)"
@@ -129,8 +129,34 @@ if (-not $NoOptional) {
     # Intentionally without -ErrorAction Stop: gigaam pulls from git and fails
     # for users without git in PATH. That is not a reason to abort installation.
     $ErrorActionPreference = "Continue"
-    & $py -m pip install -r (Join-Path $here "requirements-optional.txt")
+    & $py -m pip install -r (Join-Path $here "requirements-optional.txt") -c (Join-Path $here "constraints.txt")
     $ErrorActionPreference = "Stop"
+}
+
+Step "Модели автозвука"
+# Скачиваем заранее (~2 ГБ), а не посреди первой работы. Сбой — предупреждение, установка не падает.
+Say "Скачиваю модели автозвука (~2 ГБ)…"
+Push-Location $here
+try { & $py -m core.voice_auto --prefetch } finally { Pop-Location }
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  ВНИМАНИЕ: модели автозвука не скачались — докачаются при первом браке или при запуске сервера." -ForegroundColor Yellow
+}
+# onnxruntime (FireRedVAD) ставим, только если не импортируется ни он, ни onnxruntime-gpu: два пакета
+# в одном окружении конфликтуют (core/ort_gpu.py). Stderr не глушим: при [Stop] он стал бы ошибкой.
+& $py -c "import onnxruntime" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Say "Ставлю onnxruntime (FireRedVAD)…"
+    & $py -m pip install onnxruntime -c (Join-Path $here "constraints.txt")
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  ВНИМАНИЕ: onnxruntime не поставился — ступень «Голос» нарезки не запустится." -ForegroundColor Yellow
+    }
+}
+# FireRedVAD (детектор речи ступени «Голос»): веса 2.4 МБ, сбой — предупреждение, установка не падает.
+Say "Скачиваю веса FireRedVAD (2.4 МБ)…"
+Push-Location $here
+try { & $py -m core.frvad --prefetch } finally { Pop-Location }
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  ВНИМАНИЕ: веса FireRedVAD не скачались — скачаются при первой нарезке." -ForegroundColor Yellow
 }
 
 Step "Verification"

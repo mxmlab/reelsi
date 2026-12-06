@@ -147,6 +147,13 @@ CUT_DEFAULTS = {
     # Умолчание False: в подсказке cutstages зафиксировано,
     # что умной модели чистка дублей только вредит (режет перечисления и роли).
     "dedupe":     False,
+    # --- нижний предел порога тишины от уровня речи (дБ ниже речи; None = выключено) ---
+    "speech_rel_db": None,
+    # --- края по звуку (ступень «Края по звуку»; значения стенда vadbench, 28.10) ---
+    "edge_db":       22.0,   # дБ ниже опоры речи: тише — не речь
+    "edge_pad_head": 0.045,  # сек: воздух перед первым словом куска
+    "edge_pad_tail": 0.16,   # сек: хвост после последнего слова куска
+    "edge_hole":     0.30,   # сек: участок без речи внутри куска длиннее — вырезаем
 }
 
 # Человекочитаемые подписи для UI (порядок = порядок полей в модалке)
@@ -224,19 +231,22 @@ def _check_voice_fx(raw: Any) -> None:
     """
     if not isinstance(raw, dict):
         raise ValueError("поле voice_fx должно быть объектом")
-    unknown = [k for k in raw if k not in ("denoise", "vst", "cut", "final")]
+    unknown = [k for k in raw if k not in ("denoise", "vst", "cut", "final", "auto")]
     if unknown:
         raise ValueError("неизвестные ключи voice_fx: " + ", ".join(sorted(str(k) for k in unknown)))
     dn = raw.get("denoise")
     if dn is not None:
         if not isinstance(dn, dict):
             raise ValueError("поле voice_fx.denoise должно быть объектом")
-        bad_dn = [k for k in dn if k not in ("on", "engine", "atten_db", "mix")]
+        bad_dn = [k for k in dn if k not in ("on", "engine", "atten_db", "mix", "auto_off")]
         if bad_dn:
             raise ValueError("неизвестные ключи voice_fx.denoise: "
                              + ", ".join(sorted(str(k) for k in bad_dn)))
         if "on" in dn and not isinstance(dn["on"], bool):
             raise ValueError("voice_fx.denoise.on должен быть true/false")
+        # Служебный флаг автозвука (см. _keep_auto_off): только true/false.
+        if "auto_off" in dn and not isinstance(dn["auto_off"], bool):
+            raise ValueError("voice_fx.denoise.auto_off должен быть true/false")
         if "engine" in dn:
             # Импорт внутри функции: core.voicefx сам импортирует speakers на
             # уровне модуля, и встречный импорт сверху был бы кольцом. Список
@@ -274,7 +284,7 @@ def _check_voice_fx(raw: Any) -> None:
                     raise ValueError(f"voice_fx.vst[{i}].{key} должен быть строкой")
             if "on" in item and not isinstance(item["on"], bool):
                 raise ValueError(f"voice_fx.vst[{i}].on должен быть true/false")
-    for key in ("cut", "final"):
+    for key in ("cut", "final", "auto"):
         if key in raw and not isinstance(raw[key], bool):
             raise ValueError(f"voice_fx.{key} должен быть true/false")
 
@@ -363,8 +373,38 @@ def _check_frame(raw: Any) -> dict[str, dict[str, float]]:
     return frame.check_frames(raw)
 
 
-def save(name: str | None, data: Any) -> tuple[str, str]:
-    """Записать профиль. Возвращает (ключ, путь)."""
+def _keep_auto_off(path: str, d: dict[str, Any]) -> None:
+    """Флаг `voice_fx.denoise.auto_off` переживает запись, которая его не знает.
+
+    Его ставит автозвук (брак → шумодав выключен один раз), и ни одна панель его не показывает:
+    копия профиля в интерфейсе флага не несёт. Без этого любое сохранение из панели стёрло бы
+    «шумодав уже выключал автозвук», и следующий брак выключил бы шумодав, включённый
+    пользователем обратно. Поэтому флаг берётся с диска, пока сама запись его не меняет.
+    """
+    raw_vfx = d.get("voice_fx")
+    vfx: dict[str, Any] = raw_vfx if isinstance(raw_vfx, dict) else {}
+    raw_dn = vfx.get("denoise")
+    dn: dict[str, Any] = raw_dn if isinstance(raw_dn, dict) else {}
+    if dn.get("auto_off") is True:
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        return
+    old_vfx = old.get("voice_fx") if isinstance(old, dict) else None
+    old_dn = old_vfx.get("denoise") if isinstance(old_vfx, dict) else None
+    if not isinstance(old_dn, dict) or old_dn.get("auto_off") is not True:
+        return
+    d["voice_fx"] = {**vfx, "denoise": {**dn, "auto_off": True}}
+
+
+def save(name: str | None, data: Any, *, file_key: str | None = None) -> tuple[str, str]:
+    """Записать профиль. Возвращает (ключ, путь).
+
+    `file_key` — имя файла, когда профиль уже лежит на диске под ним (запись правки
+    одного поля); без него файл назван по имени/ярлыку, как и раньше.
+    """
     if not isinstance(data, dict):
         raise ValueError("профиль должен быть объектом")
     d = copy.deepcopy(data)
@@ -373,6 +413,18 @@ def save(name: str | None, data: Any) -> tuple[str, str]:
     unknown = [k for k in cut if k not in CUT_DEFAULTS]
     if unknown:
         raise ValueError("неизвестные пороги: " + ", ".join(sorted(unknown)))
+    rel = cut.get("speech_rel_db")
+    if rel is not None and (isinstance(rel, bool) or not isinstance(rel, (int, float))
+                            or not 5 <= rel <= 40):
+        raise ValueError("speech_rel_db: число от 5 до 40 или пусто (выключено)")
+    # Края по звуку: числа в разумных границах. Без проверки опечатка «2.2» вместо 22
+    # молча дала бы порог «тишина всё», и край уехал бы на весь клип.
+    for k, lo, hi in (("edge_db", 10, 40), ("edge_pad_head", 0, 0.3),
+                      ("edge_pad_tail", 0, 0.3), ("edge_hole", 0.1, 2)):
+        if k in cut:
+            v = cut[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+                raise ValueError(f"{k}: число от {lo} до {hi}")
     if "inserts" in d:
         ins = d["inserts"]
         if not isinstance(ins, dict):
@@ -423,8 +475,9 @@ def save(name: str | None, data: Any) -> tuple[str, str]:
         else:
             d["voice_db"] = _check_voice_db(d["voice_db"])
     os.makedirs(SPEAKER_DIR, exist_ok=True)
-    key = _key(name or d["label"])
+    key = file_key or _key(name or d["label"])
     path = os.path.join(SPEAKER_DIR, key + ".json")
+    _keep_auto_off(path, d)
     # newline="\r\n" — как в прежней прямой записи: профиль читается и на Windows,
     # и в git-диффе; перевод строки тут часть формата, а не оформление
     atomic_text_write(path, json.dumps(d, ensure_ascii=False, indent=1, sort_keys=True),

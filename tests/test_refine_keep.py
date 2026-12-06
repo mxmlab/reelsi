@@ -23,6 +23,8 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 from core import gigaam_cut as gc  # noqa: E402
+from core import speakers  # noqa: E402
+from core.gigaam_cut import tune as gt  # noqa: E402
 
 SR = 16000
 
@@ -244,3 +246,78 @@ def test_log_line_reports_hole_price(tmp_path):
                    emit=lambda l, **k: lines.append(l))
     line = [l for l in lines if "дыр вырезано" in l]
     assert line and "(hole_min=0.95)" in line[0] and "дыр вырезано 0" in line[0], lines
+
+
+# --- speech_rel_db: нижний предел порога «тихо» от уровня речи (27.10) ---
+# Клип: слово (тон, −12.5 дБFS) · выдох на `exh` дБ к речи · тишина на `hush` дБFS.
+# Порог по полу шума (floor+12) у автоглушённого клипа ниже выдоха — выдох «звучит»,
+# край уходит за него. Ручка SPEECH_REL_DB поднимает порог до речи−N.
+
+def _noise_db(dur, level_db, seed):
+    x = np.random.RandomState(seed).randn(int(dur * SR))
+    return 10 ** (level_db / 20) * x / x.std()
+
+
+def _breath_clip(tmp_path, hush_db, exh_rel_db, name):
+    speech_db = 20 * np.log10(0.3 * np.sqrt((1 + 0.25) / 2))    # rms тона из tone()
+    a = np.concatenate([tone(1.0),
+                        _noise_db(0.12, speech_db + exh_rel_db, 3),
+                        _noise_db(0.6, hush_db, 4)])
+    path = str(tmp_path / name)
+    sf.write(path, a.astype(np.float32), SR)
+    return path, [{"w": "слово", "start": 0.0, "end": 1.0}]
+
+
+def _quiet(_l, **_k):
+    return None
+
+
+def test_speech_rel_off_matches_main(tmp_path):
+    """Ручка по умолчанию выключена, и результат тот же, что до правки.
+    Значения сняты с main (до добавления ручки) на тех же синтетических клипах."""
+    assert gt.SPEECH_REL_DB is None
+    p, words = _breath_clip(tmp_path, -72.5, -35.0, "real.wav")
+    keep, par = gc.refine_keep([(0.0, 1.72)], p, words=words, emit=_quiet)
+    assert keep == [(0.0, 1.15)] and par == [0], keep
+    p, words = _breath_clip(tmp_path, -37.5, -17.0, "low.wav")
+    keep, par = gc.refine_keep([(0.0, 1.72)], p, words=words, emit=_quiet)
+    assert keep == [(0.0, 1.03)] and par == [0], keep
+
+
+def test_speech_rel_stops_tail_before_breath(tmp_path, monkeypatch):
+    """С ручкой 20 хвост куска встаёт перед выдохом. Клип с малым запасом речи
+    (25 дБ над полом): здесь порог речи−20 ниже пола+12, и max() его удерживает.
+    Без max() порог опускается, выдох становится «звуком», хвост уезжает за него —
+    тогда этот тест падает."""
+    monkeypatch.setattr(gt, "SPEECH_REL_DB", 20.0)
+    lines = []
+    p, words = _breath_clip(tmp_path, -37.5, -17.0, "low.wav")
+    keep, _ = gc.refine_keep([(0.0, 1.72)], p, words=words,
+                             emit=lambda l, **k: lines.append(l))
+    assert keep and keep[-1][1] < 1.08, keep          # выдох 1.00–1.12 не взят
+    assert any("край по речи" in l for l in lines), lines
+
+
+def test_speech_rel_cuts_breath_at_real_margin(tmp_path, monkeypatch):
+    """Реальный случай: запас речи 60 дБ над полом (автоглушение опустило пол),
+    выдох на −35 дБ к речи. Без ручки выдох принимается за речь, с ручкой — нет."""
+    p, words = _breath_clip(tmp_path, -72.5, -35.0, "real.wav")
+    off, _ = gc.refine_keep([(0.0, 1.72)], p, words=words, emit=_quiet)
+    assert off[-1][1] > 1.12, off                     # без ручки: хвост за выдох
+    monkeypatch.setattr(gt, "SPEECH_REL_DB", 20.0)
+    on, _ = gc.refine_keep([(0.0, 1.72)], p, words=words, emit=_quiet)
+    assert on[-1][1] < 1.08, on
+
+
+def test_speech_rel_from_profile(tmp_path, monkeypatch):
+    """Профиль ставит ручку, а `apply_speaker(None)` возвращает её в None.
+    Заодно: save() отклоняет значение вне 5..40, а None (выключено) принимает."""
+    monkeypatch.setattr(speakers, "SPEAKER_DIR", str(tmp_path))
+    speakers.save("Выдох", {"cut": {"speech_rel_db": 20}})
+    prof = gc.apply_speaker("Выдох", emit=_quiet)
+    assert prof is not None and gt.SPEECH_REL_DB == 20.0
+    assert gc.apply_speaker(None, emit=_quiet) is None
+    assert gt.SPEECH_REL_DB is None
+    speakers.save("Выкл", {"cut": {"speech_rel_db": None}})
+    with pytest.raises(ValueError):
+        speakers.save("Много", {"cut": {"speech_rel_db": 60}})

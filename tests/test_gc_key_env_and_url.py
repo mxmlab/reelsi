@@ -30,6 +30,14 @@ from core.aicut import config as config  # noqa: E402
 import api  # noqa: E402
 
 
+def _eff(cfg, name):
+    """Профиль как он лежит на диске после переноса: ключ, адрес и заголовки — у подключения."""
+    prof = cfg["profiles"][name]
+    if prof.get("connection"):
+        return {**prof, **cfg["connections"][prof["connection"]]}
+    return prof
+
+
 @pytest.fixture
 def cfg_file(tmp_path, monkeypatch):
     p = tmp_path / "ai_config.json"
@@ -106,7 +114,8 @@ def test_save_profile_keeps_raw_env_key(client, cfg_file, monkeypatch):
 
     # Читаем ai_config.json с диска напрямую
     disk_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-    saved_key = disk_cfg["profiles"]["EnvProfile"]["api_key"]
+    # после переноса в подключения ключ лежит у подключения профиля
+    saved_key = _eff(disk_cfg, "EnvProfile")["api_key"]
     assert saved_key == "env:REELSI_TEST_KEY"
     assert "super-secret-real-token" not in cfg_file.read_text(encoding="utf-8")
 
@@ -161,19 +170,21 @@ def test_ai_config_get_env_key_and_key_env_ok(client, cfg_file, monkeypatch):
     cfg_file.write_text(json.dumps(disk_cfg, ensure_ascii=False), encoding="utf-8")
 
     res = client.get("/api/ai_config").get_json()
-    profs = res["profiles"]
+    # ключи живут у подключений (перенос из старого формата): проверяем их
+    conns = res["connections"]
 
     # Обычный ключ: замаскирован, key_env_ok нет
-    assert profs["test_normal"]["api_key"].startswith("•••")
-    assert "key_env_ok" not in profs["test_normal"]
+    normal = next(c for c in conns.values() if c["base_url"] == "https://example.com/v1")
+    assert normal["api_key"].startswith("•••")
+    assert "key_env_ok" not in normal
 
     # env:REELSI_SET_VAR: не замаскирован, key_env_ok == True
-    assert profs["EnvSet"]["api_key"] == "env:REELSI_SET_VAR"
-    assert profs["EnvSet"]["key_env_ok"] is True
+    env_set = next(c for c in conns.values() if c["api_key"] == "env:REELSI_SET_VAR")
+    assert env_set["key_env_ok"] is True
 
     # env:REELSI_UNSET_VAR: не замаскирован, key_env_ok == False
-    assert profs["EnvUnset"]["api_key"] == "env:REELSI_UNSET_VAR"
-    assert profs["EnvUnset"]["key_env_ok"] is False
+    env_unset = next(c for c in conns.values() if c["api_key"] == "env:REELSI_UNSET_VAR")
+    assert env_unset["key_env_ok"] is False
 
 
 # --------------------------------------------------------------------------- #
@@ -217,7 +228,7 @@ def test_save_profile_normalizes_base_url(client, cfg_file):
     assert res["ok"] is True
 
     disk_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-    assert disk_cfg["profiles"]["UrlTest"]["base_url"] == "https://api.myllm.com/v1"
+    assert _eff(disk_cfg, "UrlTest")["base_url"] == "https://api.myllm.com/v1"
 
 
 # --------------------------------------------------------------------------- #

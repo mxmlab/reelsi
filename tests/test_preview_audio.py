@@ -114,7 +114,7 @@ def test_pedalboard_is_declared_in_optional_requirements():
     txt = _read(ROOT / "requirements-optional.txt")
     lines = [ln.strip() for ln in txt.splitlines()]
     pkgs = [ln for ln in lines if ln and not ln.startswith("#")]
-    assert any(re.split(r"[<>=!]", ln, 1)[0].strip() == "pedalboard" for ln in pkgs), (
+    assert any(re.split(r"[<>=!]", ln, maxsplit=1)[0].strip() == "pedalboard" for ln in pkgs), (
         f"pedalboard не объявлен: {pkgs}")
     assert any(ln.lower().startswith("pedalboard") for ln in lines), "нет строки pedalboard"
 
@@ -235,7 +235,6 @@ def test_preview_proxy_route_has_no_audio_field(client, monkeypatch, tmp_path):
                         lambda p, h, allintra=False: ([], str(tmp_path)))
     monkeypatch.setattr(previewproxy, "_extra_proxy_plan",
                         lambda paths, h, tdir, allintra: [])
-    monkeypatch.setattr(previewproxy, "_cross_lock_release", lambda: None)
 
     d = client.post("/api/preview_proxy", json={"xml": str(xml)}).get_json()
     assert d.get("ok") is True, d
@@ -249,7 +248,6 @@ def test_run_preview_proxy_takes_only_the_video_plan(monkeypatch):
     from core import draftrender
 
     built: list[str] = []
-    monkeypatch.setattr(previewproxy, "_cross_lock_release", lambda: None)
     monkeypatch.setattr(draftrender, "build_preview_proxy",
                         lambda s, d, height=0, emit=None, progress=None: built.append(d))
     monkeypatch.setattr(draftrender, "RENDER_PROXY_RE", re.compile("^$"))
